@@ -153,7 +153,10 @@ impl ArtworkLoader {
         // Look for image files in the ZIP
         for i in 0..archive_len {
             if let Ok(mut file) = archive.by_index(i) {
-                let file_name = file.name().to_lowercase();
+                // An entry whose name cannot be decoded cannot match a game.
+                let Ok(file_name) = file.name().map(|name| name.to_lowercase()) else {
+                    continue;
+                };
 
                 // Check if this is an image file
                 if file_name.ends_with(".png")
@@ -227,4 +230,34 @@ pub enum ArtworkType {
     Title,
     Flyer,
     Pcb,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn zip_artwork_is_matched_by_entry_name_case_insensitively() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip_path = temp.path().join("pacman.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        writer
+            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"not an image").unwrap();
+        writer
+            .start_file("PACMAN.PNG", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"image bytes").unwrap();
+        writer.finish().unwrap();
+
+        let loader = ArtworkLoader::new();
+        assert_eq!(
+            loader.extract_from_zip(&zip_path, "pacman").as_deref(),
+            Some(b"image bytes".as_slice())
+        );
+        // A multi-entry archive must not fall back to an unrelated image.
+        assert_eq!(loader.extract_from_zip(&zip_path, "galaga"), None);
+    }
 }

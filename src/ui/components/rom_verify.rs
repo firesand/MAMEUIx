@@ -1101,11 +1101,16 @@ impl RomVerifyDialog {
         <h1>🔍 ROM Verification Report - CLRMamePro Lite</h1>
         <p>Generated on: "#,
         );
-        content.push_str(
-            &chrono::Utc::now()
-                .format("%Y-%m-%d %H:%M:%S UTC")
-                .to_string(),
-        );
+        let now = time::OffsetDateTime::now_utc();
+        content.push_str(&format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            now.year(),
+            u8::from(now.month()),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
+        ));
         content.push_str("</p></div>");
 
         content.push_str(&format!(

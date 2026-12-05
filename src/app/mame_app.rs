@@ -601,7 +601,13 @@ impl MameApp {
             .or_default();
 
         stats.play_count += 1;
-        stats.last_played = Some(chrono::Local::now().to_rfc3339());
+        // RFC 3339 in UTC. Formatting a UTC timestamp cannot fail for the
+        // current date range, so a failure only leaves the field unchanged.
+        if let Ok(now) =
+            time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)
+        {
+            stats.last_played = Some(now);
+        }
         stats.total_play_time += play_time;
 
         self.save_config();

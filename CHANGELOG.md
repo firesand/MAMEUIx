@@ -4,6 +4,12 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the locked dependency graph for advisories published since v0.1.8: `zip` 9.7 (the newest series that supports Rust 1.88), `zstd`, `url`, and `rustix`, and replaced three yanked releases.
+- Replaced the unmaintained `chrono` dependency with `time`; last-played timestamps are now stored in UTC.
+- Recorded three maintenance-only advisory exceptions for the `zvariant` crates merged into `zbus` 6; see `docs/DEPENDENCY_REVIEW.md`.
+
 ## [0.1.8] - 2026-09-05
 
 ### Added
