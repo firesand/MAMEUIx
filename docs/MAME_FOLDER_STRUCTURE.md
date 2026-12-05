@@ -70,7 +70,8 @@ Nama file gambar umumnya harus mengikuti short name ROM, misalnya
 
 ### INI & DAT Files
 
-- **Catver INI**: `catver.ini` untuk kategori game.
+- **Catver INI**: `catver.ini` untuk kategori game, atau file berformat folder
+  seperti `category.ini` dari MAME EXTRAs.
 - **History**: `history.xml`.
 - **MAME Info DAT**: `mameinfo.dat`.
 - **High Score DAT**: `hiscore.dat`.

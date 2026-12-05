@@ -1,9 +1,12 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-/// Loads game categories from a catver.ini file
+/// Sections of a folder-format file that configure a frontend's folder tree
+/// rather than list games.
+const FOLDER_SETTINGS_SECTIONS: [&str; 2] = ["FOLDER_SETTINGS", "ROOT_FOLDER"];
+
+/// Loads game categories from a `catver.ini` file, or from a folder-format
+/// file such as the `category.ini` distributed with the MAME EXTRAs.
 #[derive(Clone, Debug)]
 pub struct CategoryLoader {
     pub categories: HashMap<String, String>,
@@ -12,44 +15,18 @@ pub struct CategoryLoader {
 impl CategoryLoader {
     /// Creates a new CategoryLoader and loads categories from the specified file
     pub fn new(catver_path: &Path) -> Result<Self, std::io::Error> {
-        let mut categories = HashMap::new();
-
-        if catver_path.exists() {
-            let file = File::open(catver_path)?;
-            let reader = BufReader::new(file);
-            let mut in_category_section = false;
-
-            for line in reader.lines() {
-                let line = line?;
-                let trimmed = line.trim();
-
-                // Skip empty lines and comments
-                if trimmed.is_empty() || trimmed.starts_with(';') {
-                    continue;
-                }
-
-                // Check for section headers
-                if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                    in_category_section = trimmed == "[Category]";
-                    continue;
-                }
-
-                // Parse category entries
-                if in_category_section && let Some(equals_pos) = trimmed.find('=') {
-                    let game_name = trimmed[..equals_pos].trim();
-                    let category = trimmed[equals_pos + 1..].trim().to_string();
-                    // Store with lowercase key for case-insensitive lookup
-                    categories.insert(game_name.to_lowercase(), category);
-                }
-            }
-        } else {
+        if !catver_path.exists() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("catver.ini not found at: {:?}", catver_path),
             ));
         }
-
-        Ok(Self { categories })
+        // These files are not always valid UTF-8; a stray byte must not cost
+        // every category.
+        let bytes = std::fs::read(catver_path)?;
+        Ok(Self {
+            categories: parse_categories(&String::from_utf8_lossy(&bytes)),
+        })
     }
 
     /// Gets the category for a game by its name (case-insensitive)
@@ -92,6 +69,49 @@ impl CategoryLoader {
     }
 }
 
+/// Read the category of each game from either file format.
+///
+/// `catver.ini` has a `[Category]` section of `game=Category` lines. A
+/// folder-format file instead has one section per category, named after it,
+/// that lists its games one to a line. A `game=Category` line wins when a file
+/// has both.
+fn parse_categories(text: &str) -> HashMap<String, String> {
+    let mut categories = HashMap::new();
+    let mut listed = HashMap::new();
+    let mut section: Option<&str> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            section = Some(name);
+            continue;
+        }
+        match (section, trimmed.split_once('=')) {
+            (Some("Category"), Some((game, category))) => {
+                // Lowercase keys make the lookup case-insensitive.
+                categories.insert(game.trim().to_lowercase(), category.trim().to_string());
+            }
+            (Some(category), None) if !FOLDER_SETTINGS_SECTIONS.contains(&category) => {
+                listed
+                    .entry(trimmed.to_lowercase())
+                    .or_insert_with(|| category.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    for (game, category) in listed {
+        categories.entry(game).or_insert(category);
+    }
+    categories
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +145,62 @@ mod tests {
         assert_eq!(loader.get_category("pacman"), Some("Maze / Collect"));
         assert_eq!(loader.get_category("sf2"), Some("Fighter / Versus"));
         assert_eq!(loader.get_category("unknown"), None);
+    }
+
+    #[test]
+    fn folder_format_lists_each_game_under_its_category() {
+        // The layout of category.ini in the MAME EXTRAs, CRLF line ends included.
+        let categories = parse_categories(
+            "[FOLDER_SETTINGS]\r\nRootFolderIcon mame\r\nSubFolderIcon folder\r\n\r\n\
+             ;; CATEGORY.ini 0.289 / 21-Aug-26 / MAME 0.289 ;;\r\n\r\n\
+             [ROOT_FOLDER]\r\n\r\n\
+             [Arcade / Fortune Teller]\r\nhkuranai\r\n\r\n\
+             [Maze / Collect]\r\npacman\r\nPuckMan\r\n\r\n\
+             [Fighter / Versus]\r\nsf2\r\n",
+        );
+        assert_eq!(categories.len(), 4);
+        assert_eq!(categories["hkuranai"], "Arcade / Fortune Teller");
+        assert_eq!(categories["pacman"], "Maze / Collect");
+        assert_eq!(categories["puckman"], "Maze / Collect");
+        assert_eq!(categories["sf2"], "Fighter / Versus");
+        // The folder settings are not games.
+        assert!(!categories.contains_key("rootfoldericon mame"));
+    }
+
+    #[test]
+    fn a_category_assignment_wins_over_a_folder_listing() {
+        let categories = parse_categories(
+            "[Maze]\npacman\ngalaga\n\n\
+             [Category]\npacman=Maze / Collect\n\n\
+             [VerAdded]\npacman=0.26\ngalaga=0.26\n",
+        );
+        assert_eq!(categories["pacman"], "Maze / Collect");
+        assert_eq!(categories["galaga"], "Maze");
+        assert_eq!(categories.len(), 2);
+    }
+
+    #[test]
+    fn a_file_with_a_stray_byte_still_loads() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file
+            .write_all(b"[Maze / Collect]\npacman\n\xFFbroken\n[Fighter / Versus]\nsf2\n")
+            .unwrap();
+        temp_file.flush().unwrap();
+        let loader = CategoryLoader::new(temp_file.path()).unwrap();
+        assert_eq!(loader.get_category("pacman"), Some("Maze / Collect"));
+        assert_eq!(loader.get_category("sf2"), Some("Fighter / Versus"));
+    }
+
+    #[test]
+    #[ignore = "set MAMEUIX_TEST_EXTRAS to a MAME EXTRAs folder"]
+    fn extras_category_ini_assigns_a_category_to_known_games() {
+        let extras = std::path::PathBuf::from(
+            std::env::var("MAMEUIX_TEST_EXTRAS").expect("set MAMEUIX_TEST_EXTRAS"),
+        );
+        let loader = CategoryLoader::new(&extras.join("folders").join("category.ini")).unwrap();
+        assert!(loader.len() > 40_000, "{} games", loader.len());
+        assert_eq!(loader.get_category("pacman"), Some("Maze / Collect"));
+        assert_eq!(loader.get_category("sf2"), Some("Fighter / Versus"));
     }
 
     #[test]

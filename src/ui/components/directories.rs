@@ -527,12 +527,12 @@ impl DirectoriesDialog {
                                             );
                                             ui.colored_label(
                                                 SteamUi::WARNING,
-                                                "The catver.ini file is required to display game categories",
+                                                "A catver.ini or category.ini file is required to display game categories",
                                             );
                                             if Self::optional_file_field(
                                                 ui,
                                                 "Catver INI",
-                                                "Game category information (catver.ini)",
+                                                "Game category information (catver.ini or category.ini)",
                                                 &mut draft.catver_ini_path,
                                                 Some(&["ini"]),
                                                 &last_directories_snapshot,

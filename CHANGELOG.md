@@ -4,6 +4,10 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 
 ## [Unreleased]
 
+### Added
+
+- Categories are also read from a folder-format file such as the `category.ini` of the MAME EXTRAs, in addition to `catver.ini`.
+
 ### Changed
 
 - Updated the locked dependency graph for advisories published since v0.1.8: `zip` 9.7 (the newest series that supports Rust 1.88), `zstd`, `url`, and `rustix`, and replaced three yanked releases.

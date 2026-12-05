@@ -302,7 +302,7 @@ fn show_directories(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsA
         ui,
         "catver.ini",
         &mut app.config.catver_ini_path,
-        "Select catver.ini",
+        "Select catver.ini or category.ini",
         &[("INI files", &["ini"])],
         action,
         true,
