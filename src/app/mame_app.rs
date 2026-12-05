@@ -135,7 +135,9 @@ impl MameApp {
         RedesignTokens::install_fonts(&cc.egui_ctx);
 
         let force_redesign = std::env::args().any(|a| a == "--redesign");
-        let mut config = crate::config::load_config().unwrap_or_default();
+        let loaded = crate::config::load_config();
+        let config_notice = loaded.notice;
+        let mut config = loaded.config;
         if force_redesign {
             config.preferences.ui_shell = UiShellMode::RedesignPreview;
             println!("Redesign preview shell enabled (--redesign)");
@@ -210,6 +212,13 @@ impl MameApp {
         };
 
         // Category loading removed - this functionality is no longer needed
+
+        // Settings that could not be used as stored must not vanish silently.
+        // This is shown even when routine notifications are turned off.
+        if let Some(notice) = config_notice {
+            eprintln!("Configuration: {notice}");
+            app.notifications.error_detailed("Configuration", notice);
+        }
 
         // Initialize MAME finder dialog if needed
         if show_mame_finder {
@@ -2366,7 +2375,7 @@ mod tests {
                 assert_visible(&app, &state, &output, redesign);
                 assert_eq!(
                     crate::config::load_config()
-                        .unwrap()
+                        .config
                         .filter_settings
                         .hide_romless_systems,
                     expected_hide
@@ -2378,7 +2387,9 @@ mod tests {
         assert_visible(&app, &state, &output, false);
 
         // A fresh app state loaded from disk retains the same option.
-        let mut restarted = app_for_loading_test(crate::config::load_config().unwrap());
+        let reloaded = crate::config::load_config();
+        assert_eq!(reloaded.notice, None);
+        let mut restarted = app_for_loading_test(reloaded.config);
         restarted.games = games;
         restarted.loading_stage = LoadingStage::Complete;
         restarted.build_game_index();

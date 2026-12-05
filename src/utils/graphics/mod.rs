@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct GraphicsPreset {
     pub name: String,
     pub description: String,
@@ -12,8 +13,9 @@ pub struct GraphicsPreset {
     pub bgfx_options: BGFXOptions,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum BGFXBackend {
+    #[default]
     Auto,
     OpenGL,
     DirectX11,
@@ -25,6 +27,7 @@ pub enum BGFXBackend {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BGFXOptions {
     pub debug: bool,
     pub profile: bool,
@@ -36,7 +39,8 @@ pub struct BGFXOptions {
     pub saturation: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ShaderPreset {
     pub name: String,
     pub description: String,
@@ -46,6 +50,7 @@ pub struct ShaderPreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GraphicsConfig {
     pub presets: Vec<GraphicsPreset>,
     pub shader_presets: Vec<ShaderPreset>,

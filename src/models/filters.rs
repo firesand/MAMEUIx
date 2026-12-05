@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FilterSettings {
     pub search_text: String,
     pub search_mode: SearchMode, // New field for search mode
@@ -39,6 +40,7 @@ fn default_hide_romless_systems() -> bool {
 
 /// Filters for ROM availability status
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AvailabilityFilters {
     pub show_available: bool,
     pub show_unavailable: bool,
@@ -46,6 +48,7 @@ pub struct AvailabilityFilters {
 
 /// Filters for game working status
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatusFilters {
     pub show_working: bool,
     pub show_not_working: bool,
@@ -53,6 +56,7 @@ pub struct StatusFilters {
 
 /// Other miscellaneous filters
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct OtherFilters {
     pub show_favorites: bool,
     pub show_parents_only: bool,

@@ -251,6 +251,7 @@ pub enum RomSetType {
 
 // GameStats melacak statistik bermain untuk setiap game
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GameStats {
     pub play_count: u32,
     pub last_played: Option<String>,
@@ -259,6 +260,7 @@ pub struct GameStats {
 
 // VisibleColumns mengontrol kolom mana yang ditampilkan di game list
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VisibleColumns {
     pub game_name: bool,
     pub play_count: bool,
@@ -289,6 +291,7 @@ impl Default for VisibleColumns {
 
 // Preferences menyimpan semua opsi yang bisa dikonfigurasi user
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Preferences {
     // Window settings
     pub window_width: f32,
@@ -365,6 +368,7 @@ impl Default for Preferences {
 // BARU: PerformanceSettings - konfigurasi untuk optimasi performance
 // Struktur ini memungkinkan user fine-tune performance vs quality
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PerformanceSettings {
     // Virtual scrolling - hanya render items yang terlihat
     pub enable_virtual_scrolling: bool,
