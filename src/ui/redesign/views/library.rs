@@ -14,6 +14,10 @@ use std::collections::HashMap;
 // later without affecting the shared filter engine or the legacy shell.
 const SHOW_MANUFACTURER_FILTER: bool = false;
 
+/// What the search box covers, shown while it is empty.
+const SEARCH_HINT: &str = "Search title, maker, year or set…";
+const SEARCH_HINT_WITH_SHORTCUT: &str = "Search title, maker, year or set…  (Ctrl+F)";
+
 pub struct LibraryAction {
     pub open_detail: Option<usize>,
     pub toggle_favorite: Option<String>,
@@ -129,7 +133,7 @@ fn show_compact_toolbar(ui: &mut egui::Ui, state: &mut RedesignState) {
                 let search = ui.add_sized(
                     [search_width, 28.0],
                     egui::TextEdit::singleline(&mut state.search_text_buf)
-                        .hint_text("Search games…")
+                        .hint_text(SEARCH_HINT)
                         .font(egui::TextStyle::Body),
                 );
                 focus_search_if_requested(&search, state);
@@ -231,9 +235,11 @@ fn sync_filters_to_config(
     );
 }
 
-/// The redesign only exposes title search, collection, CHD, manufacturer, and
-/// decade controls. Clear legacy-only predicates so they cannot silently
-/// constrain the visible redesign library.
+/// The redesign only exposes one search box, collection, CHD, manufacturer,
+/// and decade controls. Clear legacy-only predicates so they cannot silently
+/// constrain the visible redesign library. The search box covers title, set
+/// name, manufacturer and year; that scope comes from the shell in use and is
+/// not stored, so the stored mode stays the plain title search.
 fn normalize_hidden_redesign_filters(fs: &mut FilterSettings) -> bool {
     let changed = fs.search_mode != SearchMode::GameTitle
         || fs.catver_category.is_some()
@@ -327,7 +333,7 @@ fn show_sidebar(
             let search = ui.add(
                 egui::TextEdit::singleline(&mut state.search_text_buf)
                     .desired_width(ui.available_width() - 24.0)
-                    .hint_text("Search games…  (Ctrl+F)")
+                    .hint_text(SEARCH_HINT_WITH_SHORTCUT)
                     .font(egui::TextStyle::Body),
             );
             focus_search_if_requested(&search, state);

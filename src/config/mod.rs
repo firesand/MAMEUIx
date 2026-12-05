@@ -811,6 +811,34 @@ mod tests {
     }
 
     #[test]
+    fn interface_size_defaults_to_normal_and_stays_within_bounds() {
+        use crate::models::{UI_SCALE_MAX, UI_SCALE_MIN};
+
+        // A file written before the setting existed.
+        let mut stored = canonical(&rich_config());
+        at(&mut stored, &["preferences"]).remove("ui_scale");
+        let parsed = parse_config(&toml::to_string(&stored).unwrap());
+        assert!(parsed.is_exact());
+        assert_eq!(parsed.config.preferences.ui_scale, 1.0);
+
+        for (written, used) in [
+            (1.5, 1.5),
+            (9.0, UI_SCALE_MAX),
+            (0.1, UI_SCALE_MIN),
+            (-3.0, UI_SCALE_MIN),
+            (f64::NAN, 1.0),
+        ] {
+            at(&mut stored, &["preferences"]).insert("ui_scale".into(), written.into());
+            let parsed = parse_config(&toml::to_string(&stored).unwrap());
+            assert_eq!(
+                parsed.config.preferences.clamped_ui_scale(),
+                used,
+                "{written}"
+            );
+        }
+    }
+
+    #[test]
     fn a_file_without_a_shell_choice_follows_the_dock_layout_flag() {
         for (dock_layout, shell) in [
             (false, UiShellMode::LegacyClassic),

@@ -1122,6 +1122,49 @@ mod tests {
     }
 
     #[test]
+    fn a_search_that_only_matches_a_clone_does_not_list_its_family() {
+        let games = vec![
+            hierarchy_game("bublbobl", "Taito", "1986", None),
+            hierarchy_game("bublcave", "bootleg", "2012", Some("bublbobl")),
+            hierarchy_game("ddonpach", "Cave", "1997", None),
+            hierarchy_game("ddonpachj", "Cave", "1997", Some("ddonpach")),
+        ];
+        let mut manager = GameIndexManager::new();
+        manager.enhanced_search = None;
+        manager.game_index = Some(GameIndex::build(games.clone(), HashSet::new()));
+        manager.set_search_all_fields(true);
+        let filters = FilterSettings {
+            search_text: "cave".to_string(),
+            ..FilterSettings::default()
+        };
+        manager.update_filtered_games_cache(
+            &games,
+            FilterCategory::All,
+            &filters,
+            &HashSet::new(),
+            None,
+        );
+
+        // The search itself finds the clone by its set name. The table lists
+        // families by their parent, and that clone's parent does not match,
+        // so today it is not shown: a known limit of searching here.
+        assert_eq!(manager.get_filtered_games(), &[1, 2, 3]);
+        assert_eq!(
+            build_table_rows(
+                &games,
+                manager.get_filtered_games(),
+                &HashSet::new(),
+                RedesignCollection::AllGames,
+                true,
+            ),
+            vec![TableRow::Parent {
+                index: 2,
+                clone_count: 1,
+            }]
+        );
+    }
+
+    #[test]
     fn missing_and_issue_rows_follow_the_sidebar_status_predicates() {
         let mut games = vec![
             hierarchy_game("missing", "Test", "1980", None),

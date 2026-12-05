@@ -8,6 +8,8 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 
 - Artwork and icons are read straight from the packs of the MAME EXTRAs: `snap.zip`, `titles.zip`, `cabinets.zip`, `flyers.zip`, `marquees.zip`, `pcb.zip`, and `icons.zip`. A location may be the pack itself, the folder that holds it, or the folder it would be extracted to. A folder of per-game files still works as before.
 - Categories are also read from a folder-format file such as the `category.ini` of the MAME EXTRAs, in addition to `catver.ini`.
+- An interface size setting makes all text, lists and pictures larger, from Normal (100%) to Maximum (200%). It is in the redesign's Appearance settings, and a size chosen with Ctrl + or Ctrl − in any shell is now remembered.
+- The redesign's search box matches the title, set name, manufacturer and year. Every word must be found, so "cave 1997" lists what Cave released in 1997. The legacy shells keep their explicit search modes.
 
 ### Changed
 

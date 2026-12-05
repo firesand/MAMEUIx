@@ -121,6 +121,10 @@ pub struct MameApp {
     // Protect globally identified chrome from duplicate rendering in one pass.
     toolbar_render_guard: PerPassRenderGuard,
 
+    // The interface size last handed to egui, to tell a change made with
+    // egui's own zoom shortcuts from one made in the settings.
+    applied_ui_scale: Option<f32>,
+
     pub dock_tree: DockState<DockTab>,
     pub hardware_filter: Option<HardwareFilter>,
     pub notifications: NotificationManager,
@@ -205,6 +209,7 @@ impl MameApp {
 
             // Theme management
             toolbar_render_guard: PerPassRenderGuard::default(),
+            applied_ui_scale: None,
             dock_tree: create_default_layout(),
             hardware_filter: HardwareFilter::load_from_config(&config),
             notifications: NotificationManager::new(),
@@ -323,6 +328,43 @@ impl MameApp {
                 self.notifications
                     .error_detailed("Launch failed", format!("{game_description}\n{error}"));
             }
+        }
+    }
+
+    /// Keep the interface size setting and egui's zoom in step. The setting is
+    /// handed to egui; a change made with egui's own shortcuts (Ctrl +, Ctrl -,
+    /// Ctrl 0) is taken back into the setting so that it is remembered.
+    /// Returns whether the setting changed and should be saved.
+    fn sync_ui_scale(&mut self, ctx: &egui::Context) -> bool {
+        // egui moves in steps of a tenth; anything smaller is rounding.
+        const SAME: f32 = 0.005;
+        let current = ctx.zoom_factor();
+        let changed_from_keyboard = self
+            .applied_ui_scale
+            .is_some_and(|applied| (current - applied).abs() > SAME);
+        if changed_from_keyboard {
+            self.config.preferences.ui_scale = current;
+        }
+        let wanted = self.config.preferences.clamped_ui_scale();
+        self.config.preferences.ui_scale = wanted;
+        if (current - wanted).abs() > SAME {
+            // Takes effect at the start of the next pass.
+            ctx.set_zoom_factor(wanted);
+        }
+        self.applied_ui_scale = Some(wanted);
+        changed_from_keyboard
+    }
+
+    /// The redesign has one search box and no field selector, so there a
+    /// search covers title, set name, manufacturer and year. The legacy shells
+    /// keep their explicit search modes. The stored filters are the same for
+    /// both, so changing shell alone has to refresh the results.
+    fn follow_shell_search_scope(&mut self) {
+        let all_fields = self.config.preferences.ui_shell == UiShellMode::RedesignPreview;
+        if self.game_index_manager.set_search_all_fields(all_fields) {
+            self.game_list.invalidate_cache();
+            self.game_list_view.invalidate_cache();
+            self.redesign_shell.state.mark_table_dirty();
         }
     }
 
@@ -786,6 +828,11 @@ impl eframe::App for MameApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Update performance monitor
         self.performance_manager.frame_start();
+
+        if self.sync_ui_scale(ctx) {
+            self.save_config();
+        }
+        self.follow_shell_search_scope();
 
         // Batch all state updates before rendering
         let mut needs_repaint = false;
@@ -1775,6 +1822,7 @@ mod tests {
             performance_manager: PerformanceManager::new(),
             dialog_manager: DialogManager::new(),
             toolbar_render_guard: PerPassRenderGuard::default(),
+            applied_ui_scale: None,
             dock_tree: create_default_layout(),
             hardware_filter: None,
             notifications: NotificationManager::new(),
@@ -1873,6 +1921,160 @@ mod tests {
         // configuration, which a unit test must not do.
         app.process_game_exits();
         assert!(app.config.game_stats.is_empty());
+    }
+
+    fn search_fixture(name: &str, title: &str, manufacturer: &str, year: &str) -> Game {
+        Game {
+            name: name.into(),
+            description: title.into(),
+            manufacturer: manufacturer.into(),
+            year: year.into(),
+            driver: "fixture.cpp".into(),
+            driver_status: "good".into(),
+            status: RomStatus::Available,
+            parent: None,
+            category: String::new(),
+            play_count: 0,
+            is_clone: false,
+            is_device: false,
+            is_bios: false,
+            controls: String::new(),
+            requires_chd: false,
+            requires_roms: true,
+            chd_name: None,
+            verification_status: None,
+        }
+    }
+
+    #[test]
+    fn the_redesign_search_box_covers_every_field_and_legacy_title_search_does_not() {
+        let mut app = app_for_loading_test(AppConfig::default());
+        app.games = vec![
+            search_fixture("ddonpach", "DoDonPachi", "Cave", "1997"),
+            search_fixture("cavelon", "Cavelon", "Jetsoft", "1983"),
+            search_fixture("sf2", "Street Fighter II", "Capcom", "1991"),
+        ];
+        app.build_game_index();
+        app.config.filter_settings.search_text = "cave".into();
+
+        app.config.preferences.ui_shell = UiShellMode::RedesignPreview;
+        app.follow_shell_search_scope();
+        app.update_filtered_games_cache();
+        assert_eq!(app.game_index_manager.get_filtered_games(), [0, 1]);
+
+        // The scope comes from the shell and is not stored: the file keeps a
+        // search mode that every version of the application can read.
+        assert_eq!(
+            app.config.filter_settings.search_mode,
+            SearchMode::GameTitle
+        );
+        let stored = toml::to_string(&app.config).unwrap();
+        assert!(stored.contains("search_mode = \"GameTitle\""), "{stored}");
+
+        // Changing shell alone refreshes the results of the same query.
+        app.config.preferences.ui_shell = UiShellMode::LegacyDock;
+        app.follow_shell_search_scope();
+        assert!(app.game_index_manager.is_cache_dirty());
+        app.update_filtered_games_cache();
+        assert_eq!(app.game_index_manager.get_filtered_games(), [1]);
+    }
+
+    #[test]
+    fn interface_size_follows_the_setting_and_remembers_keyboard_zoom() {
+        let mut config = AppConfig::default();
+        config.preferences.ui_scale = 1.5;
+        let mut app = app_for_loading_test(config);
+        let ctx = egui::Context::default();
+        // One pass in which the application looks at the size, as `update` does.
+        let pass = |app: &mut MameApp| {
+            let mut save = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                save = app.sync_ui_scale(ctx);
+            });
+            save
+        };
+
+        // The stored size is applied, and applying it is not a change to save.
+        assert!(!pass(&mut app));
+        assert!(!pass(&mut app));
+        assert_eq!(ctx.zoom_factor(), 1.5);
+
+        // A size chosen in the settings.
+        app.config.preferences.ui_scale = 2.0;
+        assert!(!pass(&mut app));
+        assert!(!pass(&mut app));
+        assert_eq!(ctx.zoom_factor(), 2.0);
+
+        // Ctrl + and Ctrl - change egui's zoom directly, before the
+        // application's pass. The new size is taken into the setting and
+        // reported for saving, once.
+        ctx.set_zoom_factor(1.7);
+        assert!(pass(&mut app));
+        assert_eq!(app.config.preferences.ui_scale, 1.7);
+        assert!(!pass(&mut app));
+        assert_eq!(ctx.zoom_factor(), 1.7);
+
+        // The keyboard can go far beyond what is usable; the setting cannot.
+        ctx.set_zoom_factor(0.3);
+        assert!(pass(&mut app));
+        assert_eq!(app.config.preferences.ui_scale, crate::models::UI_SCALE_MIN);
+        assert!(!pass(&mut app));
+        assert_eq!(ctx.zoom_factor(), crate::models::UI_SCALE_MIN);
+    }
+
+    #[test]
+    fn the_redesign_library_still_lists_games_at_the_largest_interface_size() {
+        fn has_text(shape: &egui::Shape, wanted: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains(wanted),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, wanted)),
+                _ => false,
+            }
+        }
+
+        let mut config = AppConfig::default();
+        config.preferences.ui_shell = UiShellMode::RedesignPreview;
+        config.preferences.ui_scale = crate::models::UI_SCALE_PRESETS
+            .iter()
+            .map(|(_, scale)| *scale)
+            .fold(1.0, f32::max);
+        let scale = config.preferences.ui_scale;
+        let mut app = app_for_loading_test(config);
+        app.loading_stage = LoadingStage::Complete;
+        app.games = vec![search_fixture("ddonpach", "DoDonPachi", "Cave", "1997")];
+        app.build_game_index();
+        let context = egui::Context::default();
+        crate::ui::redesign::fonts::install(&context);
+
+        // A 1200x800 pixel window: the larger everything is drawn, the fewer
+        // points there are to lay it out in.
+        let mut output = None;
+        for frame in 0..4 {
+            output = Some(context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0) / scale,
+                    )),
+                    time: Some(f64::from(frame) * 0.05),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.sync_ui_scale(ctx);
+                    app.follow_shell_search_scope();
+                    app.show_main_layout(ctx);
+                },
+            ));
+        }
+        assert_eq!(context.zoom_factor(), scale);
+        let output = output.unwrap();
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| has_text(&shape.shape, "DoDonPachi")),
+            "the game list is not drawn at {scale}x"
+        );
     }
 
     #[test]
