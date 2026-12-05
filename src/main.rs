@@ -8,6 +8,8 @@ mod config;
 mod embedded_shaders;
 mod mame;
 mod models;
+#[cfg(test)]
+mod testing;
 mod ui;
 mod utils;
 

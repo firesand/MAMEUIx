@@ -68,9 +68,16 @@ merged set mungkin tidak terdeteksi secara lengkap.
 Nama file gambar umumnya harus mengikuti short name ROM, misalnya
 `pacman.png` untuk `pacman.zip`.
 
+Gambar dan ikon juga dapat dibaca langsung dari paket MAME EXTRAs tanpa
+diekstrak: `snap.zip`, `titles.zip`, `cabinets.zip`, `flyers.zip`,
+`marquees.zip`, `pcb.zip`, dan `icons.zip`. Path boleh menunjuk ke file paket
+itu sendiri, ke folder yang berisi paket tersebut (misalnya folder EXTRAs),
+atau ke folder hasil ekstraknya (`snap` di samping `snap.zip`).
+
 ### INI & DAT Files
 
-- **Catver INI**: `catver.ini` untuk kategori game.
+- **Catver INI**: `catver.ini` untuk kategori game, atau file berformat folder
+  seperti `category.ini` dari MAME EXTRAs.
 - **History**: `history.xml`.
 - **MAME Info DAT**: `mameinfo.dat`.
 - **High Score DAT**: `hiscore.dat`.

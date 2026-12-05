@@ -4,9 +4,12 @@ unmaintained = "all"
 unsound = "all"
 unused-ignored-advisory = "deny"
 
-# Maintenance-only exceptions reviewed 2026-09-05; no security advisory is ignored.
+# Maintenance-only exceptions reviewed 2026-12-05; no security advisory is ignored.
 # See docs/DEPENDENCY_REVIEW.md for dependency paths and removal criteria.
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste is a build-time macro used by egui_dock 0.17 and image codecs. Track upstream migration; no patched paste version exists." },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser is required by egui 0.32/ab_glyph and the window decoration stack. Font sources here are bundled; replacing the GUI font stack needs a separate compatibility migration." },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5 was merged into zbus 6. zbus 5 is required by rfd 0.15 (ashpd portal file dialogs) and by accesskit_unix/atspi in egui 0.32. Remove when both paths use zbus >=6." },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4 was merged into zbus 6. Same zbus 5 dependency paths as RUSTSEC-2026-0370." },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5 was merged into zbus 6. Same zbus 5 dependency paths as RUSTSEC-2026-0370." },
 ]

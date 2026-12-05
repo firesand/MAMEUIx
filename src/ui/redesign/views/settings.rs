@@ -4,7 +4,7 @@ use super::super::tokens::RedesignTokens;
 use super::super::topbar::legacy_shell_switcher;
 use super::super::widgets::{card_frame, secondary_button, section_header, sidebar_row};
 use crate::app::MameApp;
-use crate::models::{MameExecutable, Theme, UiShellMode, VideoMode};
+use crate::models::{MameExecutable, Theme, UI_SCALE_PRESETS, UiShellMode, VideoMode};
 use crate::ui::components::mame_finder::MameFinderDialog;
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -302,7 +302,7 @@ fn show_directories(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsA
         ui,
         "catver.ini",
         &mut app.config.catver_ini_path,
-        "Select catver.ini",
+        "Select catver.ini or category.ini",
         &[("INI files", &["ini"])],
         action,
         true,
@@ -626,6 +626,11 @@ fn show_appearance(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsAc
     );
     ui.add_space(16.0);
 
+    show_interface_size(ui, app, action);
+    ui.add_space(18.0);
+
+    section_header(ui, "THEME");
+    ui.add_space(8.0);
     let column_count = adaptive_column_count(ui.available_width(), 156.0, 4);
     ui.columns(column_count, |cols| {
         let themes = [
@@ -658,6 +663,50 @@ fn show_appearance(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsAc
     );
     if action.style_changed && app.config.preferences.ui_shell != UiShellMode::RedesignPreview {
         action.save_config = true;
+    }
+}
+
+/// One zoom factor for the whole interface: text, lists and pictures grow
+/// together, in every shell and dialog.
+fn show_interface_size(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsAction) {
+    section_header(ui, "INTERFACE SIZE");
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(
+            "Makes all text, lists and pictures larger. Ctrl + and Ctrl − change it \
+             from anywhere, and Ctrl 0 returns to normal.",
+        )
+        .size(12.0)
+        .color(RedesignTokens::TEXT_MUTED),
+    );
+    ui.add_space(8.0);
+
+    let current = app.config.preferences.clamped_ui_scale();
+    ui.horizontal_wrapped(|ui| {
+        for (name, scale) in UI_SCALE_PRESETS {
+            let label = format!("{name}  {:.0}%", scale * 100.0);
+            let selected = (current - scale).abs() < 0.005;
+            if ui
+                .add(egui::Button::new(label).selected(selected))
+                .clicked()
+                && !selected
+            {
+                app.config.preferences.ui_scale = scale;
+                action.save_config = true;
+            }
+        }
+    });
+    // A size set from the keyboard need not be one of the named ones.
+    if !UI_SCALE_PRESETS
+        .iter()
+        .any(|(_, scale)| (current - scale).abs() < 0.005)
+    {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!("Current size: {:.0}%", current * 100.0))
+                .size(12.0)
+                .color(RedesignTokens::TEXT_MUTED),
+        );
     }
 }
 

@@ -749,8 +749,20 @@ fn table_icon_texture(
             return Some(texture.clone());
         }
 
-        app.queue_icon_load(game.name.clone());
-        ui.ctx().request_repaint();
+        // Many machines have no icon. One that is known to be missing is not
+        // asked for again; only then does a snapshot stand in for it. With
+        // on-demand loading turned off there is no icon to wait for.
+        if app.config.preferences.performance.enable_lazy_icons
+            && !app.icon_manager.is_known_missing(&game.name)
+        {
+            app.queue_icon_load(game.name.clone());
+            // A queued icon is started at the beginning of the next frame.
+            // Once it is being read, its arrival wakes the window by itself.
+            if !app.icon_manager.is_in_flight(&game.name) {
+                ui.ctx().request_repaint();
+            }
+            return None;
+        }
     }
 
     load_snapshot_thumbnail(ui.ctx(), state, game, app)
@@ -769,6 +781,14 @@ fn load_snapshot_thumbnail(
                 .load_artwork(ctx, rom_name, ArtworkType::Screenshot, &app.config)
         {
             return Some(texture);
+        }
+        // The parent's snapshot is only wanted once the game's own is known
+        // to be missing.
+        if state
+            .artwork_loader
+            .is_loading(rom_name, ArtworkType::Screenshot)
+        {
+            return None;
         }
     }
     None
@@ -1098,6 +1118,49 @@ mod tests {
                 },
                 TableRow::Clone { index: 1 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_search_that_only_matches_a_clone_does_not_list_its_family() {
+        let games = vec![
+            hierarchy_game("bublbobl", "Taito", "1986", None),
+            hierarchy_game("bublcave", "bootleg", "2012", Some("bublbobl")),
+            hierarchy_game("ddonpach", "Cave", "1997", None),
+            hierarchy_game("ddonpachj", "Cave", "1997", Some("ddonpach")),
+        ];
+        let mut manager = GameIndexManager::new();
+        manager.enhanced_search = None;
+        manager.game_index = Some(GameIndex::build(games.clone(), HashSet::new()));
+        manager.set_search_all_fields(true);
+        let filters = FilterSettings {
+            search_text: "cave".to_string(),
+            ..FilterSettings::default()
+        };
+        manager.update_filtered_games_cache(
+            &games,
+            FilterCategory::All,
+            &filters,
+            &HashSet::new(),
+            None,
+        );
+
+        // The search itself finds the clone by its set name. The table lists
+        // families by their parent, and that clone's parent does not match,
+        // so today it is not shown: a known limit of searching here.
+        assert_eq!(manager.get_filtered_games(), &[1, 2, 3]);
+        assert_eq!(
+            build_table_rows(
+                &games,
+                manager.get_filtered_games(),
+                &HashSet::new(),
+                RedesignCollection::AllGames,
+                true,
+            ),
+            vec![TableRow::Parent {
+                index: 2,
+                clone_count: 1,
+            }]
         );
     }
 

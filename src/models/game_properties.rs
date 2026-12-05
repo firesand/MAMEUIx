@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GameProperties {
     pub game_name: String,
     pub display: DisplayProperties,
@@ -13,6 +14,7 @@ pub struct GameProperties {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DisplayProperties {
     pub run_in_window: bool,
     pub start_out_maximized: bool,
@@ -84,6 +86,7 @@ impl std::fmt::Display for RotationMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AdvancedProperties {
     // OpenGL settings
     pub enable_glsl: bool,
@@ -113,6 +116,7 @@ pub enum GLSLFilter {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BGFXSettings {
     pub screen_chains: String,
     pub backend: BGFXBackend,
@@ -184,6 +188,7 @@ impl BGFXBackend {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScreenProperties {
     pub triple_buffering: bool,
     pub sync_to_monitor_refresh: bool,
@@ -204,12 +209,14 @@ pub struct ScreenProperties {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FrameSkipping {
     pub automatic: bool,
     pub draw_every_frame: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SoundProperties {
     pub sound_mode: SoundMode,
     pub use_samples: bool,
@@ -240,6 +247,7 @@ impl std::fmt::Display for SoundMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MiscProperties {
     pub num_screens: u8,
     pub screen_number: ScreenSelection,
@@ -255,16 +263,16 @@ pub struct MiscProperties {
     pub write_config: bool, // -writeconfig
     pub auto_save: bool,    // -autosave
     pub rewind: bool,       // -rewind
-    pub exit_after: bool,   // -exit_after
-    pub bilinear: bool,     // -bilinear
+    pub exit_after: bool,   // -exit_after_playback
+    pub bilinear: bool,     // -filter
     pub burnin: bool,       // -burnin
-    pub crop: bool,         // -crop
+    pub crop: bool,         // -artwork_crop
     // Core Input options
     pub multi_keyboard: bool,   // -multikeyboard
     pub multi_mouse: bool,      // -multimouse
     pub steady_key: bool,       // -steadykey
     pub ui_active: bool,        // -ui_active
-    pub offscreen_reload: bool, // -offscreen_reload
+    pub offscreen_reload: bool, // -offscreen_reload (rejected by MAME 0.289)
     pub contradictory: bool,    // -contradictory
     pub natural: bool,          // -natural
     // Core Debug options
@@ -303,6 +311,7 @@ pub enum ViewSelection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SDLDriverOptions {
     pub video_driver: Option<String>,  // x11, wayland, directfb, auto
     pub render_driver: Option<String>, // software, opengl, opengles2, auto
@@ -398,6 +407,7 @@ impl Default for SDLDriverOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OSDOptions {
     // Input Mapping
     pub ui_mode_key: Option<String>,

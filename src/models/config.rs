@@ -47,6 +47,7 @@ impl UiShellMode {
 
 // Window size and position settings for dialogs
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowSettings {
     pub width: f32,
     pub height: f32,
@@ -67,7 +68,8 @@ impl Default for WindowSettings {
 
 // MameExecutable represents a MAME emulator executable
 // Unlike simple paths, this contains metadata about each MAME version
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct MameExecutable {
     pub name: String,         // User-friendly name for this MAME version
     pub path: String,         // Full path to the executable
@@ -539,6 +541,7 @@ impl GameListColors {
 
 // Column width settings for the game list
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ColumnWidths {
     pub expand: f32,   // Expand/collapse arrow column
     pub favorite: f32, // Favorite star column
@@ -595,6 +598,7 @@ impl Default for ColumnWidths {
 
 // Helper struct for TOML serialization that skips None values
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct AppConfigToml {
     // MAME executable management
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -733,6 +737,14 @@ struct AppConfigToml {
     pub game_properties_window: WindowSettings,
 
     pub preferences: Preferences,
+}
+
+// A setting missing from a stored file takes the value a new installation
+// would have, so a file written before the setting existed still loads.
+impl Default for AppConfigToml {
+    fn default() -> Self {
+        AppConfig::default().to_toml()
+    }
 }
 
 // AppConfig is the main configuration struct that stores all settings

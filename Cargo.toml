@@ -27,8 +27,8 @@ image = { version = "0.25.6", features = ["png", "jpeg", "ico"] }
 rfd = "0.15.4"
 rayon = "1.10"
 num_cpus = "1.17"
-zip = "4.3"
-chrono = { version = "0.4.41", features = ["serde"] }
+zip = "9.0.5"
+time = { version = "0.3", features = ["formatting"] }
 quick-xml = "0.41"
 webbrowser = "1.2.2"
 fuzzy-matcher = "0.3.7"

@@ -397,6 +397,11 @@ fn load_game_artwork(
             if let Some(texture) = loader.load_artwork(ctx, rom_name, artwork_type, config) {
                 return Some(texture);
             }
+            // Wait for the answer before settling for the next choice, so
+            // that a lesser image does not flash up first.
+            if loader.is_loading(rom_name, artwork_type) {
+                return None;
+            }
         }
     }
     None

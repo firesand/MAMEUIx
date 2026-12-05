@@ -4,6 +4,7 @@
 
 use super::icon_performance_monitor::IconPerformanceMonitor;
 use crate::models::{AppConfig, IconInfo};
+use crate::utils::zip_pack::PackedFolder;
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -47,6 +48,10 @@ pub struct IconManager {
     in_flight: HashSet<(u64, String)>,
     generation: u64,
     load_settings: Option<(Option<PathBuf>, u32)>,
+    // Where the icons are: `<game>.ico` files in a folder, or the `icons.zip`
+    // of the MAME EXTRAs. Shared by the loading threads, which open the pack
+    // once.
+    icon_source: Option<Arc<PackedFolder>>,
 
     // Performance monitoring
     pub performance_monitor: IconPerformanceMonitor,
@@ -72,6 +77,7 @@ impl IconManager {
             in_flight: HashSet::new(),
             generation: 0,
             load_settings: None,
+            icon_source: None,
             performance_monitor: IconPerformanceMonitor::new(),
         }
     }
@@ -105,56 +111,61 @@ impl IconManager {
         }
     }
 
+    /// Whether loading this icon was tried and it does not exist.
+    pub fn is_known_missing(&self, rom_name: &str) -> bool {
+        self.icon_info
+            .get(rom_name)
+            .is_some_and(|info| !info.loaded)
+    }
+
+    /// Whether this icon is being read now.
+    pub fn is_in_flight(&self, rom_name: &str) -> bool {
+        self.in_flight
+            .contains(&(self.generation, rom_name.to_string()))
+    }
+
     /// Load icon from file system (thread-safe version)
     fn load_icon_from_file_threaded(
         generation: u64,
         rom_name: String,
-        icons_path: PathBuf,
+        source: &PackedFolder,
         icon_size: u32,
     ) -> IconLoadResult {
         let start_time = Instant::now();
-        // Try to load .ico file
-        let ico_path = icons_path.join(format!("{}.ico", rom_name));
+        // A loose .ico file in the folder, or the entry of that name in the pack.
+        if let Some(ico_data) = source.read(&format!("{rom_name}.ico"))
+            && let Ok(image) =
+                image::load_from_memory_with_format(&ico_data, image::ImageFormat::Ico)
+        {
+            // Convert to RGBA8
+            let rgba_image = image.to_rgba8();
 
-        if ico_path.exists() {
-            // Read the ico file
-            if let Ok(ico_data) = std::fs::read(&ico_path) {
-                // Try to load as ICO format
-                if let Ok(image) =
-                    image::load_from_memory_with_format(&ico_data, image::ImageFormat::Ico)
-                {
-                    // Convert to RGBA8
-                    let rgba_image = image.to_rgba8();
+            // Resize to configured icon size if needed
+            let resized = if rgba_image.width() != icon_size || rgba_image.height() != icon_size {
+                image::imageops::resize(
+                    &rgba_image,
+                    icon_size,
+                    icon_size,
+                    image::imageops::FilterType::Lanczos3,
+                )
+            } else {
+                rgba_image
+            };
 
-                    // Resize to configured icon size if needed
-                    let resized =
-                        if rgba_image.width() != icon_size || rgba_image.height() != icon_size {
-                            image::imageops::resize(
-                                &rgba_image,
-                                icon_size,
-                                icon_size,
-                                image::imageops::FilterType::Lanczos3,
-                            )
-                        } else {
-                            rgba_image
-                        };
+            let width = resized.width();
+            let height = resized.height();
+            let pixels = resized.into_raw();
 
-                    let width = resized.width();
-                    let height = resized.height();
-                    let pixels = resized.into_raw();
-
-                    let load_time = start_time.elapsed();
-                    return IconLoadResult {
-                        generation,
-                        rom_name,
-                        icon_data: Some(pixels),
-                        width,
-                        height,
-                        load_time: Some(load_time),
-                        success: true,
-                    };
-                }
-            }
+            let load_time = start_time.elapsed();
+            return IconLoadResult {
+                generation,
+                rom_name,
+                icon_data: Some(pixels),
+                width,
+                height,
+                load_time: Some(load_time),
+                success: true,
+            };
         }
 
         // Return empty result if loading failed
@@ -184,6 +195,8 @@ impl IconManager {
             .is_some_and(|old| old != &settings)
         {
             self.clear_cache();
+            // The old location's pack is closed once its last reader is done.
+            self.icon_source = None;
         }
         self.load_settings = Some(settings);
         self.process_icon_results(ctx);
@@ -277,6 +290,10 @@ impl IconManager {
         };
 
         let icon_size = config.icon_size;
+        let source = Arc::clone(
+            self.icon_source
+                .get_or_insert_with(|| Arc::new(PackedFolder::new(icons_path, "icons"))),
+        );
         let tx = if let Some(tx) = &self.icon_results_tx {
             tx.clone()
         } else {
@@ -291,12 +308,12 @@ impl IconManager {
                 continue;
             }
             let generation = self.generation;
-            let icons_path = icons_path.clone();
+            let source = Arc::clone(&source);
             let tx = tx.clone();
             let ctx = ctx.clone();
             let load_icon = move || {
                 let result =
-                    Self::load_icon_from_file_threaded(generation, rom_name, icons_path, icon_size);
+                    Self::load_icon_from_file_threaded(generation, rom_name, &source, icon_size);
                 if tx.send(result).is_ok() {
                     ctx.request_repaint();
                 }
@@ -520,6 +537,49 @@ mod tests {
         }
         assert!(manager.in_flight.is_empty());
         assert!(!manager.icon_info["slow"].loaded);
+    }
+
+    #[test]
+    fn icons_are_read_from_the_pack_in_the_configured_folder() {
+        use std::io::Write;
+
+        let mut icon = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(16, 16)
+            .write_to(&mut icon, image::ImageFormat::Ico)
+            .unwrap();
+        // The folder of the MAME EXTRAs, where icons come as `icons.zip`.
+        let extras = tempfile::tempdir().unwrap();
+        let mut writer =
+            zip::ZipWriter::new(std::fs::File::create(extras.path().join("icons.zip")).unwrap());
+        writer
+            .start_file("pacman.ico", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(icon.get_ref()).unwrap();
+        writer.finish().unwrap();
+
+        let config = AppConfig {
+            icons_path: Some(extras.path().to_path_buf()),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut manager = IconManager::new(&config);
+        manager.queue_icon_load("pacman".into(), true);
+        manager.queue_icon_load("galaga".into(), true);
+        manager.process_icon_queue(&ctx, &config, 60.0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while manager.icon_info.len() < 2 && Instant::now() < deadline {
+            manager.process_icon_results(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            manager.rom_icons["pacman"].size(),
+            [config.icon_size as usize; 2]
+        );
+        assert!(!manager.is_known_missing("pacman"));
+        // Most packs lack an icon for some machines; that is remembered.
+        assert!(manager.is_known_missing("galaga"));
+        assert!(!manager.is_in_flight("galaga"));
     }
 
     #[test]

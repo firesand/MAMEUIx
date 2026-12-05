@@ -251,6 +251,7 @@ pub enum RomSetType {
 
 // GameStats melacak statistik bermain untuk setiap game
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GameStats {
     pub play_count: u32,
     pub last_played: Option<String>,
@@ -259,6 +260,7 @@ pub struct GameStats {
 
 // VisibleColumns mengontrol kolom mana yang ditampilkan di game list
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VisibleColumns {
     pub game_name: bool,
     pub play_count: bool,
@@ -289,6 +291,7 @@ impl Default for VisibleColumns {
 
 // Preferences menyimpan semua opsi yang bisa dikonfigurasi user
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Preferences {
     // Window settings
     pub window_width: f32,
@@ -324,9 +327,34 @@ pub struct Preferences {
     /// Experimental Steam-inspired shell. When set to RedesignPreview, legacy layout is skipped.
     #[serde(default)]
     pub ui_shell: UiShellMode,
+
+    /// Size of the whole interface as a zoom factor; 1.0 is the normal size.
+    pub ui_scale: f32,
 }
 
+/// Bounds of the interface size. Beyond them the window stops being usable.
+pub const UI_SCALE_MIN: f32 = 0.8;
+pub const UI_SCALE_MAX: f32 = 2.5;
+
+/// Interface sizes offered by name in the settings.
+pub const UI_SCALE_PRESETS: [(&str, f32); 5] = [
+    ("Normal", 1.0),
+    ("Large", 1.25),
+    ("Larger", 1.5),
+    ("Huge", 1.75),
+    ("Maximum", 2.0),
+];
+
 impl Preferences {
+    /// The interface size, kept within usable bounds whatever was stored.
+    pub fn clamped_ui_scale(&self) -> f32 {
+        if self.ui_scale.is_finite() {
+            self.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
+        } else {
+            1.0
+        }
+    }
+
     /// Ensure ui_shell is always written to config.toml (not omitted as default).
     pub fn sync_legacy_layout_flag(&mut self) {
         self.use_dock_layout = self.ui_shell == UiShellMode::LegacyDock;
@@ -358,6 +386,7 @@ impl Default for Preferences {
             use_dock_layout: true,
             enable_toast_notifications: true,
             ui_shell: UiShellMode::default(),
+            ui_scale: 1.0,
         }
     }
 }
@@ -365,6 +394,7 @@ impl Default for Preferences {
 // BARU: PerformanceSettings - konfigurasi untuk optimasi performance
 // Struktur ini memungkinkan user fine-tune performance vs quality
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PerformanceSettings {
     // Virtual scrolling - hanya render items yang terlihat
     pub enable_virtual_scrolling: bool,

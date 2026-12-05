@@ -657,8 +657,8 @@ impl AdvancedMameSettingsDialog {
 
             Self::render_option_item(
                 ui,
-                "-exit_after",
-                "exit after recording/playback completes",
+                "-exit_after_playback",
+                "close the program at the end of playback",
                 |ui| {
                     if ui
                         .checkbox(&mut properties.miscellaneous.exit_after, "Enabled")
@@ -673,32 +673,9 @@ impl AdvancedMameSettingsDialog {
         ui.add_space(16.0);
 
         Self::render_option_group(ui, Some("Artwork Options"), |ui| {
-            Self::render_option_item(
-                ui,
-                "-bilinear",
-                "use bilinear filtering for artwork",
-                |ui| {
-                    if ui
-                        .checkbox(&mut properties.miscellaneous.bilinear, "Enabled")
-                        .changed()
-                    {
-                        *is_dirty = true;
-                    }
-                },
-            );
-
             Self::render_option_item(ui, "-burnin", "show burn-in effects", |ui| {
                 if ui
                     .checkbox(&mut properties.miscellaneous.burnin, "Enabled")
-                    .changed()
-                {
-                    *is_dirty = true;
-                }
-            });
-
-            Self::render_option_item(ui, "-crop", "crop artwork to game screen", |ui| {
-                if ui
-                    .checkbox(&mut properties.miscellaneous.crop, "Enabled")
                     .changed()
                 {
                     *is_dirty = true;
@@ -1075,14 +1052,15 @@ impl AdvancedMameSettingsDialog {
         ui.label("Configure artwork display settings");
         ui.add_space(16.0);
 
+        let crop = &mut self.properties.miscellaneous.crop;
+
         Self::render_option_group(ui, Some("Artwork Settings"), |ui| {
             Self::render_option_item(
                 ui,
                 "-artwork_crop",
                 "crop artwork so emulated screen image fills output screen/window in one axis",
                 |ui| {
-                    let mut crop = false;
-                    ui.checkbox(&mut crop, "Enabled");
+                    ui.checkbox(crop, "Enabled");
                 },
             );
 
@@ -1392,7 +1370,7 @@ impl AdvancedMameSettingsDialog {
             Self::render_option_item(
                 ui,
                 "-offscreen_reload",
-                "convert lightgun button 2 into offscreen reload",
+                "convert lightgun button 2 into offscreen reload (MAME 0.289 rejects this option)",
                 |ui| {
                     if ui
                         .checkbox(&mut properties.miscellaneous.offscreen_reload, "Enabled")
@@ -2399,14 +2377,17 @@ impl AdvancedMameSettingsDialog {
 
         ui.add_space(16.0);
 
+        // MAME filters by default; this only forces it on over a mame.ini
+        // that turned it off.
+        let force_filter = &mut self.properties.miscellaneous.bilinear;
+
         Self::render_option_group(ui, Some("Accelerated Video Options"), |ui| {
             Self::render_option_item(
                 ui,
                 "-filter",
-                "use bilinear filtering when scaling emulated video",
+                "force bilinear filtering when scaling emulated video (MAME's default)",
                 |ui| {
-                    let mut filter = true;
-                    ui.checkbox(&mut filter, "Enabled");
+                    ui.checkbox(force_filter, "Enabled");
                 },
             );
 
@@ -3038,11 +3019,11 @@ impl AdvancedMameSettingsDialog {
         }
 
         if self.properties.miscellaneous.exit_after {
-            parts.push("-exit_after".to_string());
+            parts.push("-exit_after_playback".to_string());
         }
 
         if self.properties.miscellaneous.bilinear {
-            parts.push("-bilinear".to_string());
+            parts.push("-filter".to_string());
         }
 
         if self.properties.miscellaneous.burnin {
@@ -3050,7 +3031,7 @@ impl AdvancedMameSettingsDialog {
         }
 
         if self.properties.miscellaneous.crop {
-            parts.push("-crop".to_string());
+            parts.push("-artwork_crop".to_string());
         }
 
         // Core Input options

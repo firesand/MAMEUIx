@@ -499,18 +499,20 @@ impl GamePropertiesDialog {
                         .id_salt("mame_shaders_scroll")
                         .max_height(150.0)
                         .show(ui, |ui| {
-                            for i in 0..10 {
+                            for (i, shader) in
+                                advanced.glsl_shader_mame.iter_mut().enumerate().take(10)
+                            {
                                 ui.horizontal(|ui| {
                                     ui.label(format!("Slot {}:", i));
 
-                                    let mut shader_text = advanced.glsl_shader_mame[i].clone();
+                                    let mut shader_text = shader.clone();
 
                                     if ui
                                         .text_edit_singleline(&mut shader_text)
                                         .on_hover_text("Path to GLSL shader file")
                                         .changed()
                                     {
-                                        advanced.glsl_shader_mame[i] = shader_text;
+                                        *shader = shader_text;
                                     }
 
                                     if ui.button(format!("Browse##mame_browse_{}", i)).clicked()
@@ -519,14 +521,13 @@ impl GamePropertiesDialog {
                                             .add_filter("All files", &["*"])
                                             .pick_file()
                                     {
-                                        advanced.glsl_shader_mame[i] =
-                                            path.to_string_lossy().to_string();
+                                        *shader = path.to_string_lossy().to_string();
                                     }
 
-                                    if !advanced.glsl_shader_mame[i].is_empty()
+                                    if !shader.is_empty()
                                         && ui.button(format!("Clear##mame_clear_{}", i)).clicked()
                                     {
-                                        advanced.glsl_shader_mame[i] = String::new();
+                                        *shader = String::new();
                                     }
                                 });
                             }
@@ -540,18 +541,20 @@ impl GamePropertiesDialog {
                         .id_salt("screen_shaders_scroll")
                         .max_height(150.0)
                         .show(ui, |ui| {
-                            for i in 0..10 {
+                            for (i, shader) in
+                                advanced.glsl_shader_screen.iter_mut().enumerate().take(10)
+                            {
                                 ui.horizontal(|ui| {
                                     ui.label(format!("Slot {}:", i));
 
-                                    let mut shader_text = advanced.glsl_shader_screen[i].clone();
+                                    let mut shader_text = shader.clone();
 
                                     if ui
                                         .text_edit_singleline(&mut shader_text)
                                         .on_hover_text("Path to GLSL shader file")
                                         .changed()
                                     {
-                                        advanced.glsl_shader_screen[i] = shader_text;
+                                        *shader = shader_text;
                                     }
 
                                     if ui.button(format!("Browse##screen_browse_{}", i)).clicked()
@@ -560,14 +563,13 @@ impl GamePropertiesDialog {
                                             .add_filter("All files", &["*"])
                                             .pick_file()
                                     {
-                                        advanced.glsl_shader_screen[i] =
-                                            path.to_string_lossy().to_string();
+                                        *shader = path.to_string_lossy().to_string();
                                     }
 
-                                    if !advanced.glsl_shader_screen[i].is_empty()
+                                    if !shader.is_empty()
                                         && ui.button(format!("Clear##screen_clear_{}", i)).clicked()
                                     {
-                                        advanced.glsl_shader_screen[i] = String::new();
+                                        *shader = String::new();
                                     }
                                 });
                             }
@@ -1237,12 +1239,12 @@ impl GamePropertiesDialog {
 
         // Lightgun Mapping (collapsible)
         ui.collapsing("Lightgun Mappings", |ui| {
-            for i in 0..8 {
+            for (i, mapping) in sdl_options.lightgun_mappings.iter_mut().enumerate().take(8) {
                 ui.horizontal(|ui| {
                     ui.label(format!("Lightgun #{}:", i + 1));
-                    let mut lightgun_str = sdl_options.lightgun_mappings[i].clone();
+                    let mut lightgun_str = mapping.clone();
                     if ui.text_edit_singleline(&mut lightgun_str).changed() {
-                        sdl_options.lightgun_mappings[i] = lightgun_str;
+                        *mapping = lightgun_str;
                     }
                 });
             }
@@ -1876,11 +1878,11 @@ impl GamePropertiesDialog {
         }
 
         if props.miscellaneous.exit_after {
-            args.push("-exit_after".to_string());
+            args.push("-exit_after_playback".to_string());
         }
 
         if props.miscellaneous.bilinear {
-            args.push("-bilinear".to_string());
+            args.push("-filter".to_string());
         }
 
         if props.miscellaneous.burnin {
@@ -1888,7 +1890,7 @@ impl GamePropertiesDialog {
         }
 
         if props.miscellaneous.crop {
-            args.push("-crop".to_string());
+            args.push("-artwork_crop".to_string());
         }
 
         // Core Input options

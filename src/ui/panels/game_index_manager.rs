@@ -28,6 +28,10 @@ pub struct GameIndexManager {
     // Performance settings
     pub search_debounce_ms: u64,
     pub max_cache_size: usize,
+
+    // Whether a title search also matches the set name, manufacturer and
+    // year. It belongs to the UI in use, not to the stored filters.
+    search_all_fields: bool,
 }
 
 impl GameIndexManager {
@@ -43,7 +47,20 @@ impl GameIndexManager {
             enhanced_search: Some(EnhancedSearchEngine::new(SearchConfig::default())),
             search_debounce_ms: 300, // Default 300ms debounce
             max_cache_size: 100,
+            search_all_fields: false,
         }
+    }
+
+    /// Make a title search match the set name, manufacturer and year as well,
+    /// as a single search box without a field selector should. Returns whether
+    /// this changed, in which case the filtered games are recomputed.
+    pub fn set_search_all_fields(&mut self, all_fields: bool) -> bool {
+        if self.search_all_fields == all_fields {
+            return false;
+        }
+        self.search_all_fields = all_fields;
+        self.filter_cache_dirty = true;
+        true
     }
 
     /// Initialize with performance settings
@@ -111,7 +128,8 @@ impl GameIndexManager {
         // the complete filter state: a query cached for one manufacturer or
         // decade must never replace the result for another selection.
         if !filter_settings.search_text.is_empty() {
-            let search_key = Self::filtered_search_cache_key(filter_settings);
+            let search_key =
+                Self::filtered_search_cache_key(filter_settings, self.search_all_fields);
 
             if let Some(ref index) = self.game_index {
                 if let Some(cached) = index.get_cached_search(&search_key) {
@@ -157,14 +175,14 @@ impl GameIndexManager {
         }
     }
 
-    fn filtered_search_cache_key(filters: &FilterSettings) -> String {
+    fn filtered_search_cache_key(filters: &FilterSettings, all_fields: bool) -> String {
         let mut manufacturers: Vec<_> = filters.selected_manufacturers.iter().collect();
         manufacturers.sort_unstable();
 
         // Prefix keeps these final-result entries separate from the legacy list
         // widgets, which still cache plain text queries in the same GameIndex.
         format!(
-            "__manager_v2__|q={:?}|mode={:?}|availability={}:{}|status={}:{}|other={}:{}:{}|mfr={:?}|year={:?}:{:?}|hardware={:?}:{:?}:{:?}|hide_romless={}",
+            "__manager_v2__|q={:?}|mode={:?}|all_fields={all_fields}|availability={}:{}|status={}:{}|other={}:{}:{}|mfr={:?}|year={:?}:{:?}|hardware={:?}:{:?}:{:?}|hide_romless={}",
             filters.search_text,
             filters.search_mode,
             filters.availability_filters.show_available,
@@ -327,104 +345,71 @@ impl GameIndexManager {
 
         // Field-specific modes retain exact substring matching within their field.
         let search_lower = search_text.to_lowercase();
+        let all_fields = self.search_all_fields;
+        let matches = |idx: &usize| {
+            games.get(*idx).is_some_and(|game| {
+                Self::text_search_match(
+                    game,
+                    &search_lower,
+                    search_mode,
+                    all_fields,
+                    hardware_filter,
+                )
+            })
+        };
 
         // Use parallel processing for large datasets (huge speedup!)
         if self.filtered_games_cache.len() > 1000 {
             self.filtered_games_cache = self
                 .filtered_games_cache
                 .par_iter() // Parallel iterator from rayon
-                .filter(|&&idx| {
-                    if let Some(game) = games.get(idx) {
-                        match search_mode {
-                            SearchMode::GameTitle => {
-                                game.description.to_lowercase().contains(&search_lower)
-                            }
-                            SearchMode::Manufacturer => {
-                                game.manufacturer.to_lowercase().contains(&search_lower)
-                            }
-                            SearchMode::RomFileName => {
-                                game.name.to_lowercase().contains(&search_lower)
-                            }
-                            SearchMode::Year => game.year.to_lowercase().contains(&search_lower),
-                            SearchMode::Status => game
-                                .status
-                                .description()
-                                .to_lowercase()
-                                .contains(&search_lower),
-                            SearchMode::Cpu => Self::hardware_search_match(
-                                game,
-                                &search_lower,
-                                search_mode,
-                                hardware_filter,
-                            ),
-                            SearchMode::Device => Self::hardware_search_match(
-                                game,
-                                &search_lower,
-                                search_mode,
-                                hardware_filter,
-                            ),
-                            SearchMode::Sound => Self::hardware_search_match(
-                                game,
-                                &search_lower,
-                                search_mode,
-                                hardware_filter,
-                            ),
-                            // Enhanced search modes shouldn't reach here, but just in case
-                            SearchMode::FuzzySearch | SearchMode::FullText | SearchMode::Regex => {
-                                game.description.to_lowercase().contains(&search_lower)
-                            }
-                        }
-                    } else {
-                        false
-                    }
-                })
+                .filter(|idx| matches(idx))
                 .copied()
                 .collect();
         } else {
             // Sequential processing for smaller datasets
-            self.filtered_games_cache.retain(|&idx| {
-                if let Some(game) = games.get(idx) {
-                    match search_mode {
-                        SearchMode::GameTitle => {
-                            game.description.to_lowercase().contains(&search_lower)
-                        }
-                        SearchMode::Manufacturer => {
-                            game.manufacturer.to_lowercase().contains(&search_lower)
-                        }
-                        SearchMode::RomFileName => game.name.to_lowercase().contains(&search_lower),
-                        SearchMode::Year => game.year.to_lowercase().contains(&search_lower),
-                        SearchMode::Status => game
-                            .status
-                            .description()
-                            .to_lowercase()
-                            .contains(&search_lower),
-                        SearchMode::Cpu => Self::hardware_search_match(
-                            game,
-                            &search_lower,
-                            search_mode,
-                            hardware_filter,
-                        ),
-                        SearchMode::Device => Self::hardware_search_match(
-                            game,
-                            &search_lower,
-                            search_mode,
-                            hardware_filter,
-                        ),
-                        SearchMode::Sound => Self::hardware_search_match(
-                            game,
-                            &search_lower,
-                            search_mode,
-                            hardware_filter,
-                        ),
-                        // Enhanced search modes shouldn't reach here, but just in case
-                        SearchMode::FuzzySearch | SearchMode::FullText | SearchMode::Regex => {
-                            game.description.to_lowercase().contains(&search_lower)
-                        }
-                    }
-                } else {
-                    false
-                }
-            });
+            self.filtered_games_cache.retain(matches);
+        }
+    }
+
+    /// Whether a game matches a plain-text search.
+    fn text_search_match(
+        game: &Game,
+        search_lower: &str,
+        search_mode: &SearchMode,
+        all_fields: bool,
+        hardware_filter: Option<&HardwareFilter>,
+    ) -> bool {
+        match search_mode {
+            // Every word must be found, each in any of the fields, so that
+            // "cave 1997" finds what Cave released in 1997.
+            SearchMode::GameTitle if all_fields => {
+                let fields = [
+                    game.description.to_lowercase(),
+                    game.name.to_lowercase(),
+                    game.manufacturer.to_lowercase(),
+                    game.year.to_lowercase(),
+                ];
+                search_lower
+                    .split_whitespace()
+                    .all(|word| fields.iter().any(|field| field.contains(word)))
+            }
+            SearchMode::GameTitle => game.description.to_lowercase().contains(search_lower),
+            SearchMode::Manufacturer => game.manufacturer.to_lowercase().contains(search_lower),
+            SearchMode::RomFileName => game.name.to_lowercase().contains(search_lower),
+            SearchMode::Year => game.year.to_lowercase().contains(search_lower),
+            SearchMode::Status => game
+                .status
+                .description()
+                .to_lowercase()
+                .contains(search_lower),
+            SearchMode::Cpu | SearchMode::Device | SearchMode::Sound => {
+                Self::hardware_search_match(game, search_lower, search_mode, hardware_filter)
+            }
+            // Enhanced search modes shouldn't reach here, but just in case
+            SearchMode::FuzzySearch | SearchMode::FullText | SearchMode::Regex => {
+                game.description.to_lowercase().contains(search_lower)
+            }
         }
     }
 
@@ -631,6 +616,91 @@ mod tests {
             &HashSet::new(),
             None,
         );
+    }
+
+    #[test]
+    fn a_single_search_box_finds_by_manufacturer_year_and_set_name() {
+        let games = vec![
+            game("ddonpach", "DoDonPachi", "Cave", "1997"),
+            game("esprade", "ESP Ra.De.", "Cave", "1998"),
+            game("cavelon", "Cavelon", "Jetsoft", "1983"),
+            game("sf2", "Street Fighter II", "Capcom", "1991"),
+        ];
+        let mut manager = manager_with_index(&games);
+        let mut filters = FilterSettings {
+            search_text: "cave".into(),
+            ..FilterSettings::default()
+        };
+
+        // The Game Title mode of the legacy shells keeps to the title.
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [2]);
+
+        // The same stored filters behind a single search box.
+        assert!(manager.set_search_all_fields(true));
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [0, 1, 2]);
+
+        // Every word must be found, each in any field.
+        for (query, expected) in [
+            ("CAVE 1997", vec![0]),
+            ("1991", vec![3]),
+            ("esprade", vec![1]),
+            ("fighter capcom", vec![3]),
+            ("cave capcom", vec![]),
+        ] {
+            filters.search_text = query.into();
+            manager.mark_cache_dirty();
+            update(&mut manager, &games, &filters);
+            assert_eq!(manager.get_filtered_games(), expected, "{query}");
+        }
+
+        // Switching back refreshes the results of an unchanged query.
+        filters.search_text = "cave".into();
+        manager.mark_cache_dirty();
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [0, 1, 2]);
+        assert!(manager.set_search_all_fields(false));
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [2]);
+        assert!(!manager.set_search_all_fields(false));
+    }
+
+    #[test]
+    fn an_all_fields_search_stays_within_the_other_filters() {
+        let mut games = vec![
+            game("ddonpach", "DoDonPachi", "Cave", "1997"),
+            game("esprade", "ESP Ra.De.", "Cave", "1998"),
+            game("cavelon", "Cavelon", "Jetsoft", "1983"),
+            game("cavesys", "Cave System Board", "Cave", "1997"),
+        ];
+        games[3].requires_roms = false;
+        let mut manager = manager_with_index(&games);
+        manager.set_search_all_fields(true);
+        let mut filters = FilterSettings {
+            search_text: "cave".into(),
+            ..FilterSettings::default()
+        };
+
+        // Systems that need no ROMs stay hidden while that filter is on.
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [0, 1, 2]);
+        filters.hide_romless_systems = false;
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [0, 1, 2, 3]);
+
+        // A decade and a manufacturer narrow the search further.
+        filters.year_from = "1990".into();
+        filters.year_to = "1997".into();
+        manager.mark_cache_dirty();
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [0, 3]);
+        filters.year_from.clear();
+        filters.year_to.clear();
+        filters.selected_manufacturers.insert("Jetsoft".into());
+        manager.mark_cache_dirty();
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [2]);
     }
 
     #[test]
