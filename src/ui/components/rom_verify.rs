@@ -1777,8 +1777,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn subprocess_verification_uses_configured_paths_and_checks_exit_status() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let executable = temp.path().join("mame-stub");
         let ini = temp.path().join("ini with spaces");
@@ -1813,12 +1811,10 @@ mod tests {
                 VerifyStatus::NotFound,
             ),
         ] {
-            fs::write(
+            crate::testing::write_executable_script(
                 &executable,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\"\n{body}"),
-            )
-            .unwrap();
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+                &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\"\n{body}"),
+            );
             let result = RomVerifyDialog::verify_single_game(
                 executable.to_str().unwrap(),
                 &search_args,

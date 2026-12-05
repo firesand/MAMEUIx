@@ -1826,12 +1826,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_launch_that_mame_rejects_wakes_the_ui_and_is_not_counted() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let executable = temp.path().join("mame-stub");
-        std::fs::write(&executable, "#!/bin/sh\nexit 6\n").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testing::write_executable_script(&executable, "#!/bin/sh\nexit 6\n");
         let mut app = app_for_loading_test(AppConfig {
             mame_executables: vec![MameExecutable {
                 name: "Test MAME".into(),

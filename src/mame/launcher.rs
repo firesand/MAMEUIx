@@ -1177,12 +1177,9 @@ mod tests {
 
     #[cfg(unix)]
     fn monitored_stub(script: &str) -> GameExit {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let executable = temp.path().join("mame-stub");
-        std::fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testing::write_executable_script(&executable, &format!("#!/bin/sh\n{script}\n"));
         let (tx, rx) = mpsc::channel();
         spawn_monitored(
             Command::new(&executable),
@@ -1236,20 +1233,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_game_survives_its_error_output_no_longer_being_read() {
-        use std::os::unix::fs::PermissionsExt;
-
         // With a pipe, losing the reader kills the writer with SIGPIPE on its
         // next write to standard error. That happens whenever this application
         // exits first, so the capture must not behave like one.
         let temp = tempfile::tempdir().unwrap();
         let executable = temp.path().join("mame-stub");
-        std::fs::write(
+        crate::testing::write_executable_script(
             &executable,
             "#!/bin/sh\nsleep 0.3\necho 'late warning' >&2\n\
              touch \"$(dirname \"$0\")/survived\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let (capture, writer) = ErrorCapture::create_in(temp.path()).unwrap();
         let mut child = Command::new(&executable)
             .stderr(Stdio::from(writer))
@@ -1424,16 +1417,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn launch_uses_per_game_arguments_and_falls_back_to_defaults() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let executable = temp.path().join("mame-stub");
-        std::fs::write(
+        crate::testing::write_executable_script(
             &executable,
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut config = AppConfig {
             mame_executables: vec![crate::models::MameExecutable {
                 name: "Test MAME".into(),
