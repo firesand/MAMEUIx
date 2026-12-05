@@ -2,7 +2,7 @@
 // File utama yang mengkoordinasikan seluruh aplikasi
 // FIXED VERSION dengan optimasi untuk handle 48,000+ games
 
-use crate::mame::GameScanner;
+use crate::mame::{GameExit, GameScanner};
 use crate::models::*;
 use crate::ui::components::mame_finder::MameFinderDialog;
 use crate::ui::components::steam_ui::SteamUi;
@@ -30,6 +30,28 @@ fn can_start_mame_load(stage: LoadingStage) -> bool {
         stage,
         LoadingStage::Idle | LoadingStage::Complete | LoadingStage::Error
     )
+}
+
+/// Record a finished MAME run in the play statistics. A run that did not exit
+/// successfully is not a play: nothing is recorded and its reason is returned
+/// so the caller can show it.
+fn record_game_exit(config: &mut AppConfig, exit: &GameExit) -> Option<String> {
+    if let Some(reason) = exit.failure_reason() {
+        return Some(reason);
+    }
+
+    let stats = config.game_stats.entry(exit.rom_name.clone()).or_default();
+    stats.play_count = stats.play_count.saturating_add(1);
+    // RFC 3339 in UTC. Formatting a UTC timestamp cannot fail for the
+    // current date range, so a failure only leaves the field unchanged.
+    if let Ok(now) =
+        time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)
+    {
+        stats.last_played = Some(now);
+    }
+    let seconds = u32::try_from(exit.play_time.as_secs()).unwrap_or(u32::MAX);
+    stats.total_play_time = stats.total_play_time.saturating_add(seconds);
+    None
 }
 
 #[derive(Debug, Default)]
@@ -67,8 +89,13 @@ pub struct MameApp {
 
     // Data organization
     pub all_manufacturers: Vec<String>,
-    pub running_games: HashMap<String, (std::process::Child, Instant)>,
     pub expanded_parents: HashMap<String, bool>,
+
+    // Exits reported by the thread that watches each launched MAME process.
+    game_exit_tx: mpsc::Sender<GameExit>,
+    game_exit_rx: mpsc::Receiver<GameExit>,
+    // Lets a watcher thread wake the UI when MAME exits while the window is idle.
+    repaint_ctx: egui::Context,
 
     // Icon management
     pub icon_manager: IconManager,
@@ -137,6 +164,8 @@ impl MameApp {
         // Migrate old filter settings if needed
         config.filter_settings.migrate_from_legacy();
 
+        let (game_exit_tx, game_exit_rx) = mpsc::channel();
+
         let mut app = Self {
             games: vec![],
             game_metadata: HashMap::new(),
@@ -150,7 +179,9 @@ impl MameApp {
             history_panel: HistoryPanel::new(),
             software_list_panel: SoftwareListPanel::new(),
             all_manufacturers: Vec::new(),
-            running_games: HashMap::new(),
+            game_exit_tx,
+            game_exit_rx,
+            repaint_ctx: cc.egui_ctx.clone(),
             icon_manager: IconManager::new(&config),
             roms_loading: false,
             roms_tx: None,
@@ -262,17 +293,45 @@ impl MameApp {
         let game_name = game.name.clone();
         let game_description = game.description.clone();
 
-        match crate::mame::launch_game(&game_name, &self.config) {
-            Ok(child) => {
-                self.running_games
-                    .insert(game_name, (child, Instant::now()));
+        let exit_tx = self.game_exit_tx.clone();
+        let repaint_ctx = self.repaint_ctx.clone();
+        let launched = crate::mame::launch_game_monitored(&game_name, &self.config, move |exit| {
+            // The window may be idle behind MAME; wake it to handle the exit.
+            let _ = exit_tx.send(exit);
+            repaint_ctx.request_repaint();
+        });
+
+        match launched {
+            Ok(()) => {
                 if self.config.preferences.enable_toast_notifications {
                     self.notifications.info("Launching", game_description);
                 }
             }
+            // A failure is shown even when routine notifications are turned
+            // off: there is no other place the user would learn of it.
             Err(error) => {
-                if self.config.preferences.enable_toast_notifications {
-                    self.notifications.error("Launch failed", error.to_string());
+                eprintln!("Failed to launch {game_name}: {error}");
+                self.notifications
+                    .error_detailed("Launch failed", format!("{game_description}\n{error}"));
+            }
+        }
+    }
+
+    /// Handle the MAME processes that exited since the last frame: count the
+    /// successful runs as plays and report the others.
+    pub fn process_game_exits(&mut self) {
+        let exits: Vec<GameExit> = self.game_exit_rx.try_iter().collect();
+        for exit in exits {
+            match record_game_exit(&mut self.config, &exit) {
+                None => self.save_config(),
+                Some(reason) => {
+                    let game = self
+                        .game_metadata
+                        .get(&exit.rom_name)
+                        .map_or(exit.rom_name.as_str(), |game| game.description.as_str());
+                    eprintln!("{game} ({}): {reason}", exit.rom_name);
+                    self.notifications
+                        .error_detailed("MAME reported an error", format!("{game}\n{reason}"));
                 }
             }
         }
@@ -593,52 +652,6 @@ impl MameApp {
         self.save_config();
     }
 
-    pub fn update_game_stats(&mut self, rom_name: &str, play_time: u32) {
-        let stats = self
-            .config
-            .game_stats
-            .entry(rom_name.to_string())
-            .or_default();
-
-        stats.play_count += 1;
-        // RFC 3339 in UTC. Formatting a UTC timestamp cannot fail for the
-        // current date range, so a failure only leaves the field unchanged.
-        if let Ok(now) =
-            time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)
-        {
-            stats.last_played = Some(now);
-        }
-        stats.total_play_time += play_time;
-
-        self.save_config();
-    }
-
-    pub fn check_running_games(&mut self) {
-        let mut finished_games = Vec::new();
-        let mut still_running = HashMap::new();
-
-        let running_games = std::mem::take(&mut self.running_games);
-
-        for (rom_name, (mut child, start_time)) in running_games {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    let play_time = start_time.elapsed().as_secs() as u32;
-                    finished_games.push((rom_name, play_time));
-                }
-                Ok(None) => {
-                    still_running.insert(rom_name, (child, start_time));
-                }
-                Err(_) => {}
-            }
-        }
-
-        self.running_games = still_running;
-
-        for (rom_name, play_time) in finished_games {
-            self.update_game_stats(&rom_name, play_time);
-        }
-    }
-
     pub fn init_default_icon(&mut self, ctx: &egui::Context) {
         self.icon_manager
             .init_default_icon(ctx, self.config.icon_size);
@@ -878,9 +891,7 @@ impl eframe::App for MameApp {
             self.init_default_icon(ctx);
         }
 
-        if self.performance_manager.frame_count.is_multiple_of(30) {
-            self.check_running_games();
-        }
+        self.process_game_exits();
 
         if self.config.preferences.performance.enable_lazy_icons {
             self.process_icon_queue(ctx);
@@ -909,9 +920,9 @@ impl eframe::App for MameApp {
             }
         }
 
-        if self.config.preferences.enable_toast_notifications {
-            self.notifications.show(ctx);
-        }
+        // Routine toasts are only queued when the preference allows them;
+        // launch failures are queued regardless and must still be drawn.
+        self.notifications.show(ctx);
     }
 }
 
@@ -1725,6 +1736,7 @@ mod tests {
     use super::*;
 
     fn app_for_loading_test(config: AppConfig) -> MameApp {
+        let (game_exit_tx, game_exit_rx) = mpsc::channel();
         MameApp {
             icon_manager: IconManager::new(&config),
             config,
@@ -1739,7 +1751,9 @@ mod tests {
             history_panel: HistoryPanel::new(),
             software_list_panel: SoftwareListPanel::new(),
             all_manufacturers: Vec::new(),
-            running_games: HashMap::new(),
+            game_exit_tx,
+            game_exit_rx,
+            repaint_ctx: egui::Context::default(),
             expanded_parents: HashMap::new(),
             loading_rx: None,
             loading_stage: LoadingStage::Error,
@@ -1757,6 +1771,102 @@ mod tests {
             notifications: NotificationManager::new(),
             redesign_shell: RedesignShell::default(),
         }
+    }
+
+    #[test]
+    fn only_successful_runs_are_recorded_as_plays() {
+        let mut config = AppConfig::default();
+        let rejected = GameExit::for_test(
+            "pacman",
+            Duration::from_secs(1),
+            6,
+            "Error: unknown option: -bilinear\n",
+        );
+        assert_eq!(
+            record_game_exit(&mut config, &rejected).as_deref(),
+            Some("MAME exited with code 6: Error: unknown option: -bilinear")
+        );
+        assert!(config.game_stats.is_empty());
+
+        let played = GameExit::for_test("pacman", Duration::from_secs(90), 0, "");
+        assert_eq!(record_game_exit(&mut config, &played), None);
+        assert_eq!(record_game_exit(&mut config, &played), None);
+        let stats = &config.game_stats["pacman"];
+        assert_eq!((stats.play_count, stats.total_play_time), (2, 180));
+        assert!(stats.last_played.is_some());
+    }
+
+    #[test]
+    fn a_failed_exit_reported_by_a_watcher_is_not_counted() {
+        let mut app = app_for_loading_test(AppConfig::default());
+        // Only the failure path runs here; a recorded play would save the
+        // configuration, which a unit test must not do.
+        app.game_exit_tx
+            .send(GameExit::for_test(
+                "pacman",
+                Duration::from_secs(2),
+                2,
+                "Fatal error: Required files are missing, the machine cannot be run.\n",
+            ))
+            .unwrap();
+        app.process_game_exits();
+        assert!(app.config.game_stats.is_empty());
+        assert!(app.game_exit_rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_that_mame_rejects_wakes_the_ui_and_is_not_counted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("mame-stub");
+        std::fs::write(&executable, "#!/bin/sh\nexit 6\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut app = app_for_loading_test(AppConfig {
+            mame_executables: vec![MameExecutable {
+                name: "Test MAME".into(),
+                path: executable.to_string_lossy().into_owned(),
+                version: "test".into(),
+                total_games: 0,
+                working_games: 0,
+            }],
+            ..Default::default()
+        });
+        app.games = vec![Game {
+            name: "pacman".into(),
+            description: "Pac-Man".into(),
+            manufacturer: "Namco".into(),
+            year: "1980".into(),
+            driver: "pacman.cpp".into(),
+            driver_status: "good".into(),
+            status: RomStatus::Available,
+            parent: None,
+            category: String::new(),
+            play_count: 0,
+            is_clone: false,
+            is_device: false,
+            is_bios: false,
+            controls: String::new(),
+            requires_chd: false,
+            requires_roms: true,
+            chd_name: None,
+            verification_status: None,
+        }];
+        // Stands in for the event loop: eframe repaints when this is called.
+        let (wake_tx, wake_rx) = mpsc::channel();
+        app.repaint_ctx.set_request_repaint_callback(move |_| {
+            let _ = wake_tx.send(());
+        });
+
+        app.launch_game_at_index(0);
+        wake_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the watcher must wake an idle UI when MAME exits");
+        // Only the failure path runs here; a recorded play would save the
+        // configuration, which a unit test must not do.
+        app.process_game_exits();
+        assert!(app.config.game_stats.is_empty());
     }
 
     #[test]

@@ -255,16 +255,16 @@ pub struct MiscProperties {
     pub write_config: bool, // -writeconfig
     pub auto_save: bool,    // -autosave
     pub rewind: bool,       // -rewind
-    pub exit_after: bool,   // -exit_after
-    pub bilinear: bool,     // -bilinear
+    pub exit_after: bool,   // -exit_after_playback
+    pub bilinear: bool,     // -filter
     pub burnin: bool,       // -burnin
-    pub crop: bool,         // -crop
+    pub crop: bool,         // -artwork_crop
     // Core Input options
     pub multi_keyboard: bool,   // -multikeyboard
     pub multi_mouse: bool,      // -multimouse
     pub steady_key: bool,       // -steadykey
     pub ui_active: bool,        // -ui_active
-    pub offscreen_reload: bool, // -offscreen_reload
+    pub offscreen_reload: bool, // -offscreen_reload (rejected by MAME 0.289)
     pub contradictory: bool,    // -contradictory
     pub natural: bool,          // -natural
     // Core Debug options

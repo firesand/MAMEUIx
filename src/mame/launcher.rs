@@ -1,12 +1,252 @@
 use crate::models::AppConfig;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::process::{Child, Command};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
-pub fn launch_game(
+/// Bytes of MAME's standard error kept to explain an unsuccessful exit.
+const STDERR_TAIL_BYTES: usize = 8 * 1024;
+
+/// How often a watcher checks its MAME process and copies new error output.
+const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Size at which error output that has already been copied is dropped from
+/// the capture file, so a talkative MAME cannot grow it without limit.
+const CAPTURE_LIMIT_BYTES: u64 = 1024 * 1024;
+
+/// Distinguishes the capture files of launches made by this process.
+static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Longest explanation taken from MAME's output for a notification.
+const HEADLINE_MAX_CHARS: usize = 300;
+
+/// The end of one monitored MAME run.
+#[derive(Debug)]
+pub struct GameExit {
+    pub rom_name: String,
+    /// Time from spawn until the watcher saw MAME exit, within one watch
+    /// interval; it does not depend on when the UI next draws.
+    pub play_time: Duration,
+    status: std::io::Result<ExitStatus>,
+    stderr_tail: String,
+}
+
+impl GameExit {
+    /// Explain an unsuccessful run, in MAME's own words where it gave any.
+    /// Returns `None` after a clean exit.
+    pub fn failure_reason(&self) -> Option<String> {
+        let summary = match &self.status {
+            Ok(status) if status.success() => return None,
+            Ok(status) => match status.code() {
+                Some(code) => format!("MAME exited with code {code}"),
+                None => format!("MAME was terminated ({status})"),
+            },
+            Err(error) => format!("Could not wait for MAME: {error}"),
+        };
+        Some(match stderr_headline(&self.stderr_tail) {
+            Some(headline) => format!("{summary}: {headline}"),
+            None => summary,
+        })
+    }
+}
+
+#[cfg(test)]
+impl GameExit {
+    /// Build the report of a run that exited with `exit_code`.
+    pub(crate) fn for_test(
+        rom_name: &str,
+        play_time: Duration,
+        exit_code: i32,
+        stderr_tail: &str,
+    ) -> Self {
+        #[cfg(unix)]
+        let status = std::os::unix::process::ExitStatusExt::from_raw(exit_code << 8);
+        #[cfg(windows)]
+        let status = std::os::windows::process::ExitStatusExt::from_raw(exit_code as u32);
+        Self {
+            rom_name: rom_name.into(),
+            play_time,
+            status: Ok(status),
+            stderr_tail: stderr_tail.into(),
+        }
+    }
+}
+
+/// Pick the line of MAME's error output that explains a failure. MAME ends
+/// most failures with an `Error:` or `Fatal error:` line, after any warnings
+/// and per-file records. An unknown system instead puts the explanation first
+/// and follows it with a list of suggestions.
+fn stderr_headline(stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let headline = lines
+        .iter()
+        .rev()
+        .find(|line| {
+            let line = line.to_ascii_lowercase();
+            line.starts_with("error") || line.starts_with("fatal error")
+        })
+        .or(lines.first())?;
+    Some(headline.chars().take(HEADLINE_MAX_CHARS).collect())
+}
+
+/// MAME's standard error for one launch, captured in a file.
+///
+/// A pipe would tie MAME to this application: once its reader is gone, whether
+/// through a crash or the user simply closing the window, MAME's next write to
+/// standard error kills it with SIGPIPE. A file has no reader to lose and
+/// never blocks the writer.
+struct ErrorCapture {
+    file: File,
+    /// Bytes copied since the file was last emptied.
+    copied: u64,
+    tail: Vec<u8>,
+}
+
+impl ErrorCapture {
+    /// Create a capture in `dir`, returning it with the handle MAME writes to.
+    fn create_in(dir: &Path) -> std::io::Result<(Self, File)> {
+        let path = dir.join(format!(
+            "mameuix-{}-{}.stderr",
+            std::process::id(),
+            NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = OpenOptions::new();
+        // Append mode keeps MAME writing at the end after the file is emptied.
+        options.append(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let writer = options.open(&path)?;
+        // A separate open, so reading here never moves MAME's write position.
+        let reader = OpenOptions::new().read(true).write(true).open(&path);
+        // The open handles keep the data reachable. Unlinking now leaves
+        // nothing behind, even if this application exits before MAME does.
+        let _ = std::fs::remove_file(&path);
+        Ok((
+            Self {
+                file: reader?,
+                copied: 0,
+                tail: Vec::new(),
+            },
+            writer,
+        ))
+    }
+
+    /// Copy what MAME has written since the last call to `echo`, as an
+    /// inherited stream would show it, and keep its last bytes.
+    fn copy_new_output(&mut self, echo: &mut impl Write) {
+        let mut buffer = [0u8; 8192];
+        let reached_end = loop {
+            match self.file.read(&mut buffer) {
+                Ok(0) => break true,
+                Ok(read) => {
+                    // A closed or failing echo stream must not stop the copy.
+                    let _ = echo.write_all(&buffer[..read]);
+                    self.copied += read as u64;
+                    self.tail.extend_from_slice(&buffer[..read]);
+                    let excess = self.tail.len().saturating_sub(STDERR_TAIL_BYTES);
+                    self.tail.drain(..excess);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break false,
+            }
+        };
+        // Everything written so far has been copied, so it can be dropped.
+        // Output MAME writes between the last read and this point is lost.
+        if reached_end
+            && self.copied >= CAPTURE_LIMIT_BYTES
+            && self.file.set_len(0).is_ok()
+            && self.file.seek(SeekFrom::Start(0)).is_ok()
+        {
+            self.copied = 0;
+        }
+    }
+}
+
+/// Launch a game and report how it ended. `on_exit` runs on a background
+/// thread once MAME has exited, so play time does not depend on when the UI
+/// next draws and the caller can wake an idle UI from it.
+pub fn launch_game_monitored(
     rom_name: &str,
     config: &AppConfig,
-) -> Result<Child, Box<dyn std::error::Error>> {
+    on_exit: impl FnOnce(GameExit) + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let command = build_launch_command(rom_name, config)?;
+    spawn_monitored(
+        command,
+        rom_name,
+        &std::env::temp_dir(),
+        std::io::stderr(),
+        on_exit,
+    )?;
+    Ok(())
+}
+
+/// Start `command` with its standard error captured under `capture_dir` and
+/// copied to `echo`, and hand the result to `on_exit` once it has exited.
+fn spawn_monitored(
+    mut command: Command,
+    rom_name: &str,
+    capture_dir: &Path,
+    mut echo: impl Write + Send + 'static,
+    on_exit: impl FnOnce(GameExit) + Send + 'static,
+) -> std::io::Result<()> {
+    // Capturing must never prevent a launch. Without it MAME inherits standard
+    // error as before and only the explanation of a failure is lost.
+    let mut capture = match ErrorCapture::create_in(capture_dir) {
+        Ok((capture, writer)) => {
+            command.stderr(Stdio::from(writer));
+            Some(capture)
+        }
+        Err(_) => None,
+    };
+    let mut child = command.spawn()?;
+    let started = Instant::now();
+    let rom_name = rom_name.to_string();
+
+    thread::spawn(move || {
+        let status = loop {
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(status)) => break Ok(status),
+                Err(error) => break Err(error),
+            }
+            if let Some(capture) = &mut capture {
+                capture.copy_new_output(&mut echo);
+            }
+            thread::sleep(WATCH_INTERVAL);
+        };
+        let play_time = started.elapsed();
+        // MAME has exited, so this pass sees everything it wrote.
+        let stderr_tail = capture
+            .map(|mut capture| {
+                capture.copy_new_output(&mut echo);
+                String::from_utf8_lossy(&capture.tail).into_owned()
+            })
+            .unwrap_or_default();
+        on_exit(GameExit {
+            rom_name,
+            play_time,
+            status,
+            stderr_tail,
+        });
+    });
+    Ok(())
+}
+
+/// Build the complete MAME command line for a game without starting it.
+fn build_launch_command(
+    rom_name: &str,
+    config: &AppConfig,
+) -> Result<Command, Box<dyn std::error::Error>> {
     if let Some(mame) = config.mame_executables.get(config.selected_mame_index) {
         let mut cmd = Command::new(&mame.path);
 
@@ -166,7 +406,7 @@ pub fn launch_game(
             println!("{:?}", cmd);
         }
 
-        Ok(cmd.spawn()?)
+        Ok(cmd)
     } else {
         Err("No MAME executable configured".into())
     }
@@ -425,12 +665,14 @@ fn apply_game_properties(cmd: &mut Command, props: &crate::models::GamePropertie
         cmd.arg("-rewind");
     }
 
+    // The field names predate the option names MAME accepts; they are kept so
+    // existing configuration files still load.
     if props.miscellaneous.exit_after {
-        cmd.arg("-exit_after");
+        cmd.arg("-exit_after_playback");
     }
 
     if props.miscellaneous.bilinear {
-        cmd.arg("-bilinear");
+        cmd.arg("-filter");
     }
 
     if props.miscellaneous.burnin {
@@ -438,7 +680,7 @@ fn apply_game_properties(cmd: &mut Command, props: &crate::models::GamePropertie
     }
 
     if props.miscellaneous.crop {
-        cmd.arg("-crop");
+        cmd.arg("-artwork_crop");
     }
 
     // Core Input options
@@ -458,6 +700,8 @@ fn apply_game_properties(cmd: &mut Command, props: &crate::models::GamePropertie
         cmd.arg("-ui_active");
     }
 
+    // MAME 0.289 rejects this option as unknown. It is still passed when
+    // enabled because the supported range starts at MAME 0.200.
     if props.miscellaneous.offscreen_reload {
         cmd.arg("-offscreen_reload");
     }
@@ -878,6 +1122,199 @@ fn apply_game_properties(cmd: &mut Command, props: &crate::models::GamePropertie
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    /// Start a game without monitoring, for tests that drive the child directly.
+    fn launch_game(
+        rom_name: &str,
+        config: &AppConfig,
+    ) -> Result<std::process::Child, Box<dyn std::error::Error>> {
+        Ok(build_launch_command(rom_name, config)?.spawn()?)
+    }
+
+    fn exit_with(stderr_tail: &str, code: i32) -> GameExit {
+        GameExit::for_test("pacman", Duration::from_secs(1), code, stderr_tail)
+    }
+
+    #[test]
+    fn failure_reason_quotes_the_line_mame_uses_to_explain_each_failure() {
+        // Modelled on MAME 0.289 output for a missing set, an unknown option
+        // and an unknown system (exit codes 2, 6 and 5).
+        let missing_files = "Warning: -video none doesn't make much sense without -seconds_to_run\n\
+            pm1_prg1.6e NOT FOUND (tried in puckman)\n\
+            pm1-2.3m NOT FOUND (tried in puckman)\n\
+            Fatal error: Required files are missing, the machine cannot be run.\n";
+        assert_eq!(
+            exit_with(missing_files, 2).failure_reason().as_deref(),
+            Some(
+                "MAME exited with code 2: Fatal error: Required files are missing, \
+                 the machine cannot be run."
+            )
+        );
+        assert_eq!(
+            exit_with("Error: unknown option: -bilinear\n", 6)
+                .failure_reason()
+                .as_deref(),
+            Some("MAME exited with code 6: Error: unknown option: -bilinear")
+        );
+        // The suggestion list must not displace the explanation, even when a
+        // suggested title contains the word "error".
+        let unknown_system = "Unknown system 'pacmn'\n\n\
+            \"pacmn\" approximately matches the following\n\
+            supported machines (best match first):\n\n\
+            terrorf           Terror Force                              (Sample, 1987)\n\
+            pacman            Pac-Man (Midway)                          (Namco, 1980)\n";
+        assert_eq!(
+            exit_with(unknown_system, 5).failure_reason().as_deref(),
+            Some("MAME exited with code 5: Unknown system 'pacmn'")
+        );
+        assert_eq!(
+            exit_with("", 3).failure_reason().as_deref(),
+            Some("MAME exited with code 3")
+        );
+        assert_eq!(exit_with("Warning: ignored\n", 0).failure_reason(), None);
+    }
+
+    #[cfg(unix)]
+    fn monitored_stub(script: &str) -> GameExit {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("mame-stub");
+        std::fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        spawn_monitored(
+            Command::new(&executable),
+            "pacman",
+            temp.path(),
+            std::io::sink(),
+            move |exit| {
+                let _ = tx.send(exit);
+            },
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("the monitored process must report its exit")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitored_launch_reports_a_rejected_option_with_mames_message() {
+        let exit = monitored_stub("echo 'Error: unknown option: -bilinear' >&2; exit 6");
+        assert_eq!(exit.rom_name, "pacman");
+        assert_eq!(
+            exit.failure_reason().as_deref(),
+            Some("MAME exited with code 6: Error: unknown option: -bilinear")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitored_launch_treats_a_clean_exit_as_success_despite_warnings() {
+        let exit = monitored_stub("echo 'Warning: something minor' >&2; exit 0");
+        assert_eq!(exit.failure_reason(), None);
+        assert!(exit.stderr_tail.contains("Warning: something minor"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitored_launch_keeps_only_the_end_of_long_error_output() {
+        // 4,000 lines of 100 bytes: far more than the tail that is kept.
+        let exit = monitored_stub(
+            "i=0; while [ $i -lt 4000 ]; do \
+             printf '%099d\\n' $i >&2; i=$((i+1)); done; \
+             echo 'Fatal error: last line' >&2; exit 3",
+        );
+        assert!(exit.stderr_tail.len() <= STDERR_TAIL_BYTES);
+        assert_eq!(
+            exit.failure_reason().as_deref(),
+            Some("MAME exited with code 3: Fatal error: last line")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_game_survives_its_error_output_no_longer_being_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // With a pipe, losing the reader kills the writer with SIGPIPE on its
+        // next write to standard error. That happens whenever this application
+        // exits first, so the capture must not behave like one.
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("mame-stub");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nsleep 0.3\necho 'late warning' >&2\n\
+             touch \"$(dirname \"$0\")/survived\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (capture, writer) = ErrorCapture::create_in(temp.path()).unwrap();
+        let mut child = Command::new(&executable)
+            .stderr(Stdio::from(writer))
+            .spawn()
+            .unwrap();
+        drop(capture);
+        assert!(child.wait().unwrap().success());
+        assert!(temp.path().join("survived").exists());
+    }
+
+    #[test]
+    fn error_capture_follows_the_writer_and_stays_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut capture, mut writer) = ErrorCapture::create_in(temp.path()).unwrap();
+        // Nothing is left on disk for a later run or a crash to clean up.
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+
+        let block = vec![b'x'; 300 * 1024];
+        let mut echoed = Vec::new();
+        let mut written = 0;
+        for _ in 0..8 {
+            writer.write_all(&block).unwrap();
+            written += block.len();
+            capture.copy_new_output(&mut echoed);
+            assert!(capture.file.metadata().unwrap().len() < 2 * CAPTURE_LIMIT_BYTES);
+        }
+        // Output written after the file was emptied is still read in order.
+        writer.write_all(b"\nFatal error: last line\n").unwrap();
+        written += 24;
+        capture.copy_new_output(&mut echoed);
+
+        assert_eq!(echoed.len(), written);
+        assert!(capture.tail.len() <= STDERR_TAIL_BYTES);
+        assert!(capture.tail.ends_with(b"\nFatal error: last line\n"));
+        assert!(capture.file.metadata().unwrap().len() < CAPTURE_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn renamed_options_use_the_names_mame_accepts() {
+        let mut config = AppConfig {
+            mame_executables: vec![crate::models::MameExecutable {
+                name: "Test MAME".into(),
+                path: "mame".into(),
+                version: "test".into(),
+                total_games: 0,
+                working_games: 0,
+            }],
+            ..Default::default()
+        };
+        let misc = &mut config.default_game_properties.miscellaneous;
+        misc.exit_after = true;
+        misc.bilinear = true;
+        misc.crop = true;
+        let command = build_launch_command("pacman", &config).unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        for accepted in ["-exit_after_playback", "-filter", "-artwork_crop"] {
+            assert!(args.iter().any(|arg| arg == accepted), "{accepted}");
+        }
+        for rejected in ["-exit_after", "-bilinear", "-crop"] {
+            assert!(!args.iter().any(|arg| arg == rejected), "{rejected}");
+        }
+    }
 
     #[test]
     fn search_args_preserve_root_order_and_configuration_overrides() {
@@ -1033,6 +1470,75 @@ mod tests {
                 .collect();
             assert_eq!(&args[..expected_paths.len()], expected_paths.as_slice());
         }
+    }
+
+    #[test]
+    #[ignore = "set MAMEUIX_TEST_MAME to an installed MAME executable"]
+    fn native_mame_accepts_the_options_of_the_launch_command_line() {
+        let executable = std::env::var("MAMEUIX_TEST_MAME").expect("set MAMEUIX_TEST_MAME");
+        let mut config = AppConfig {
+            mame_executables: vec![crate::models::MameExecutable {
+                name: "Native test MAME".into(),
+                path: executable.clone(),
+                version: "native".into(),
+                total_games: 0,
+                working_games: 0,
+            }],
+            ..Default::default()
+        };
+        let misc = &mut config.default_game_properties.miscellaneous;
+        misc.exit_after = true;
+        misc.bilinear = true;
+        misc.crop = true;
+        // `offscreen_reload` stays off: MAME 0.289 rejects it, although older
+        // supported releases accept it.
+        let command = build_launch_command("pong", &config).unwrap();
+        let mut args: Vec<OsString> = command.get_args().map(OsString::from).collect();
+        assert_eq!(args.pop(), Some(OsString::from("pong")));
+        // A listing verb parses every option and exits without emulating.
+        let output = Command::new(&executable)
+            .args(&args)
+            .args(["-listfull", "pong"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "MAME rejected the launch options: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "set MAMEUIX_TEST_MAME to an installed MAME executable"]
+    fn native_mame_rejected_option_is_reported_with_its_reason() {
+        let executable = std::env::var("MAMEUIX_TEST_MAME").expect("set MAMEUIX_TEST_MAME");
+        let mut config = AppConfig {
+            mame_executables: vec![crate::models::MameExecutable {
+                name: "Native test MAME".into(),
+                path: executable,
+                version: "native".into(),
+                total_games: 0,
+                working_games: 0,
+            }],
+            ..Default::default()
+        };
+        config.default_game_properties.miscellaneous.custom_args =
+            "-noreadconfig -mameuix_no_such_option".into();
+        let (tx, rx) = mpsc::channel();
+        launch_game_monitored("pong", &config, move |exit| {
+            let _ = tx.send(exit);
+        })
+        .unwrap();
+        let exit = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("MAME must exit and be reported");
+        let reason = exit
+            .failure_reason()
+            .expect("a rejected option must not look like a completed run");
+        assert!(
+            reason.contains("unknown option: -mameuix_no_such_option"),
+            "{reason}"
+        );
     }
 
     #[test]

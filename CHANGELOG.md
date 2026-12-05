@@ -10,6 +10,13 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 - Replaced the unmaintained `chrono` dependency with `time`; last-played timestamps are now stored in UTC.
 - Recorded three maintenance-only advisory exceptions for the `zvariant` crates merged into `zbus` 6; see `docs/DEPENDENCY_REVIEW.md`.
 
+### Fixed
+
+- A launch that MAME rejects is no longer silent: MAMEUIx shows MAME's exit code and its own explanation, such as an unknown option or missing files. These failures are shown even when toast notifications are turned off.
+- A run that does not exit successfully is no longer counted as a play.
+- Play time is measured until MAME exits instead of until the window next redraws, and the window is woken when a game ends.
+- Three Advanced MAME Settings options now pass the names MAME accepts: `-exit_after_playback`, `-artwork_crop`, and `-filter` replace `-exit_after`, `-crop`, and `-bilinear`, which MAME rejected as unknown. The artwork crop and filter rows moved to the Artwork and Video Options pages.
+
 ## [0.1.8] - 2026-09-05
 
 ### Added

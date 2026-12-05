@@ -1878,11 +1878,11 @@ impl GamePropertiesDialog {
         }
 
         if props.miscellaneous.exit_after {
-            args.push("-exit_after".to_string());
+            args.push("-exit_after_playback".to_string());
         }
 
         if props.miscellaneous.bilinear {
-            args.push("-bilinear".to_string());
+            args.push("-filter".to_string());
         }
 
         if props.miscellaneous.burnin {
@@ -1890,7 +1890,7 @@ impl GamePropertiesDialog {
         }
 
         if props.miscellaneous.crop {
-            args.push("-crop".to_string());
+            args.push("-artwork_crop".to_string());
         }
 
         // Core Input options
