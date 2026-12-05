@@ -749,8 +749,20 @@ fn table_icon_texture(
             return Some(texture.clone());
         }
 
-        app.queue_icon_load(game.name.clone());
-        ui.ctx().request_repaint();
+        // Many machines have no icon. One that is known to be missing is not
+        // asked for again; only then does a snapshot stand in for it. With
+        // on-demand loading turned off there is no icon to wait for.
+        if app.config.preferences.performance.enable_lazy_icons
+            && !app.icon_manager.is_known_missing(&game.name)
+        {
+            app.queue_icon_load(game.name.clone());
+            // A queued icon is started at the beginning of the next frame.
+            // Once it is being read, its arrival wakes the window by itself.
+            if !app.icon_manager.is_in_flight(&game.name) {
+                ui.ctx().request_repaint();
+            }
+            return None;
+        }
     }
 
     load_snapshot_thumbnail(ui.ctx(), state, game, app)
@@ -769,6 +781,14 @@ fn load_snapshot_thumbnail(
                 .load_artwork(ctx, rom_name, ArtworkType::Screenshot, &app.config)
         {
             return Some(texture);
+        }
+        // The parent's snapshot is only wanted once the game's own is known
+        // to be missing.
+        if state
+            .artwork_loader
+            .is_loading(rom_name, ArtworkType::Screenshot)
+        {
+            return None;
         }
     }
     None

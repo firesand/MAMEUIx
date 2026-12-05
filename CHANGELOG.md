@@ -6,10 +6,14 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 
 ### Added
 
+- Artwork and icons are read straight from the packs of the MAME EXTRAs: `snap.zip`, `titles.zip`, `cabinets.zip`, `flyers.zip`, `marquees.zip`, `pcb.zip`, and `icons.zip`. A location may be the pack itself, the folder that holds it, or the folder it would be extracted to. A folder of per-game files still works as before.
 - Categories are also read from a folder-format file such as the `category.ini` of the MAME EXTRAs, in addition to `catver.ini`.
 
 ### Changed
 
+- Artwork is read and decoded on a background thread, so a slow drive no longer freezes the window; the panel shows that an image is loading. Large images are scaled down, and the memory held by loaded artwork is bounded.
+- Artwork that was missing is looked for again when its location is changed.
+- The redesign library table no longer redraws continuously for machines without an icon, and falls back to a snapshot only once the icon is known to be missing.
 - Updated the locked dependency graph for advisories published since v0.1.8: `zip` 9.7 (the newest series that supports Rust 1.88), `zstd`, `url`, and `rustix`, and replaced three yanked releases.
 - Replaced the unmaintained `chrono` dependency with `time`; last-played timestamps are now stored in UTC.
 - Recorded three maintenance-only advisory exceptions for the `zvariant` crates merged into `zbus` 6; see `docs/DEPENDENCY_REVIEW.md`.

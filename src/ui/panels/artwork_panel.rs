@@ -99,6 +99,15 @@ impl ArtworkPanel {
                         ui.centered_and_justified(|ui| {
                             ui.add(egui::Image::new(&texture).fit_to_exact_size(display_size));
                         });
+                    } else if self
+                        .artwork_loader
+                        .is_loading(&game.name, self.selected_artwork_type)
+                    {
+                        // Read in the background; the panel is redrawn when
+                        // it arrives.
+                        ui.centered_and_justified(|ui| {
+                            ui.label("Loading...");
+                        });
                     } else {
                         // No artwork available
                         ui.centered_and_justified(|ui| {
