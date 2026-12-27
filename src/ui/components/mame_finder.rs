@@ -1,7 +1,31 @@
 use crate::models::config::{AppConfig, MameExecutable};
 use eframe::egui;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MameSelectionAction {
+    Pending,
+    Selected,
+    BrowseManually,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ValidationKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+type ValidationResult = Result<(String, usize), String>;
+type ValidationCacheMap = HashMap<ValidationKey, ValidationResult>;
+
+static VALIDATION_CACHE: LazyLock<Mutex<ValidationCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub struct MameFinderDialog;
 
@@ -13,6 +37,13 @@ pub struct FoundMame {
 }
 
 impl MameFinderDialog {
+    /// Clear the cached `-version` validation results (useful in tests or after reinstalling MAME).
+    pub fn clear_validation_cache() {
+        if let Ok(mut cache) = VALIDATION_CACHE.lock() {
+            cache.clear();
+        }
+    }
+
     /// Preferred starting directory for Unix-like desktop file pickers.
     pub fn unix_browse_directory() -> &'static str {
         if Path::new("/usr/games/mame").exists() {
@@ -161,10 +192,34 @@ impl MameFinderDialog {
         if path.is_empty() { None } else { Some(path) }
     }
 
-    /// Validate a MAME executable and get its version
+    /// Validate a MAME executable and get its version (cached by `(resolved_path, len, mtime)`)
     pub fn validate_mame_executable(path: &str) -> Result<(String, usize), String> {
         let resolved = Self::resolve_executable_path(path);
-        Self::validate_mame_executable_at(&resolved)
+        let resolved_path = Path::new(&resolved);
+        let meta = std::fs::metadata(resolved_path).map_err(|_| "File not found".to_string())?;
+        if !meta.is_file() {
+            return Err("File not found".to_string());
+        }
+
+        let cache_key = ValidationKey {
+            path: resolved_path
+                .canonicalize()
+                .unwrap_or_else(|_| resolved_path.to_path_buf()),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+
+        if let Ok(cache) = VALIDATION_CACHE.lock()
+            && let Some(cached) = cache.get(&cache_key)
+        {
+            return cached.clone();
+        }
+
+        let result = Self::validate_mame_executable_at(&resolved);
+        if let Ok(mut cache) = VALIDATION_CACHE.lock() {
+            cache.insert(cache_key, result.clone());
+        }
+        result
     }
 
     fn validate_mame_executable_at(path: &str) -> Result<(String, usize), String> {
@@ -207,19 +262,30 @@ impl MameFinderDialog {
         }
     }
 
-    /// Show dialog for selecting from multiple found MAME executables
+    /// Show dialog for selecting from multiple found MAME executables (compat wrapper)
     pub fn show_selection_dialog(
         ctx: &egui::Context,
         found_mames: &[FoundMame],
         config: &mut AppConfig,
         open: &mut bool,
     ) -> bool {
+        Self::show_selection_dialog_action(ctx, found_mames, config, open)
+            == MameSelectionAction::Selected
+    }
+
+    /// Show dialog for selecting from multiple found MAME executables, distinguishing `X` close from `Browse Manually...`
+    pub fn show_selection_dialog_action(
+        ctx: &egui::Context,
+        found_mames: &[FoundMame],
+        config: &mut AppConfig,
+        open: &mut bool,
+    ) -> MameSelectionAction {
         let mut selected_idx = ctx.data_mut(|d| {
             d.get_temp::<Option<usize>>(egui::Id::new("selected_mame_idx"))
                 .unwrap_or(Some(0))
         });
 
-        let mut made_selection = false;
+        let mut action = MameSelectionAction::Pending;
         let mut should_close = false;
 
         egui::Window::new("MAME Executable Found")
@@ -280,7 +346,6 @@ impl MameFinderDialog {
                         && let Some(idx) = selected_idx
                         && let Some(selected_mame) = found_mames.get(idx)
                     {
-                        // Add to config
                         config.mame_executables.push(MameExecutable {
                             name: format!(
                                 "MAME {}",
@@ -297,18 +362,19 @@ impl MameFinderDialog {
                             total_games: selected_mame.game_count,
                             working_games: (selected_mame.game_count as f32 * 0.8) as usize,
                         });
-                        config.selected_mame_index = 0;
-                        made_selection = true;
+                        config.selected_mame_index =
+                            config.mame_executables.len().saturating_sub(1);
+                        action = MameSelectionAction::Selected;
                         should_close = true;
                     }
 
                     if ui.button("Browse Manually...").clicked() {
                         should_close = true;
-                        // This will trigger manual selection
-                        made_selection = false;
+                        action = MameSelectionAction::BrowseManually;
                     }
 
                     if found_mames.len() > 1 && ui.button("Add All").clicked() {
+                        let first_added_idx = config.mame_executables.len();
                         for (idx, mame) in found_mames.iter().enumerate() {
                             config.mame_executables.push(MameExecutable {
                                 name: format!("MAME #{}", idx + 1),
@@ -318,8 +384,9 @@ impl MameFinderDialog {
                                 working_games: (mame.game_count as f32 * 0.8) as usize,
                             });
                         }
-                        config.selected_mame_index = 0;
-                        made_selection = true;
+                        config.selected_mame_index = (first_added_idx + selected_idx.unwrap_or(0))
+                            .min(config.mame_executables.len().saturating_sub(1));
+                        action = MameSelectionAction::Selected;
                         should_close = true;
                     }
                 });
@@ -327,9 +394,11 @@ impl MameFinderDialog {
 
         if should_close {
             *open = false;
+        } else if !*open && action == MameSelectionAction::Pending {
+            action = MameSelectionAction::Closed;
         }
 
-        made_selection
+        action
     }
 
     /// Show dialog for manual MAME selection when none found
@@ -365,9 +434,7 @@ impl MameFinderDialog {
                     ui.add(
                         egui::TextEdit::singleline(&mut path_buffer)
                             .desired_width(300.0)
-                            .text_color(if path_exists {
-                                ui.style().visuals.text_color()
-                            } else if is_empty {
+                            .text_color(if path_exists || is_empty {
                                 ui.style().visuals.text_color()
                             } else {
                                 egui::Color32::RED
@@ -435,14 +502,10 @@ impl MameFinderDialog {
                                     total_games: game_count,
                                     working_games: (game_count as f32 * 0.8) as usize,
                                 });
-                                config.selected_mame_index = 0;
+                                config.selected_mame_index =
+                                    config.mame_executables.len().saturating_sub(1);
                                 made_selection = true;
                                 should_close = true;
-
-                                // Clear the buffer
-                                ctx.data_mut(|d| {
-                                    d.insert_temp(egui::Id::new("manual_mame_path"), String::new())
-                                });
                             }
                         },
                     );
@@ -457,6 +520,346 @@ impl MameFinderDialog {
             *open = false;
         }
 
+        if *open {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("manual_mame_path"), path_buffer));
+        } else {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("manual_mame_path"), String::new()));
+        }
+
         made_selection
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn write_mock_mame_script(dir: &Path, count_file: &Path, version_str: &str) -> PathBuf {
+        let script = dir.join("mock_mame.sh");
+        let tmp_script = dir.join("mock_mame.sh.tmp");
+        let body = format!(
+            "#!/bin/sh\necho x >> \"{}\"\necho \"{}\"\n",
+            count_file.display(),
+            version_str
+        );
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 755 \"$1\" && mv -f \"$1\" \"$2\"")
+            .arg("sh")
+            .arg(&tmp_script)
+            .arg(&script)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn atomic mock writer");
+        child
+            .stdin
+            .take()
+            .expect("mock writer stdin")
+            .write_all(body.as_bytes())
+            .expect("write mock script");
+        assert!(child.wait().expect("wait mock writer").success());
+        script
+    }
+
+    fn invocation_count(count_file: &Path) -> usize {
+        std::fs::read_to_string(count_file)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn manual_mame_dialog_persists_path_buffer_and_caches_validation_by_path_mtime() {
+        MameFinderDialog::clear_validation_cache();
+        let dir = TempDir::new().unwrap();
+        let count_file = dir.path().join("invocations.log");
+        let script = write_mock_mame_script(dir.path(), &count_file, "0.289 (mame0289)");
+        let script_str = script.to_string_lossy().to_string();
+
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        let mut open = true;
+
+        // Seed manual_mame_path as if typed by user on frame 1
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("manual_mame_path"), script_str.clone()));
+
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1024.0, 768.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                MameFinderDialog::show_manual_selection_dialog(ctx, &mut config, &mut open);
+            });
+        }
+
+        // Persisted across frames
+        let persisted = ctx.data_mut(|d| {
+            d.get_temp::<String>(egui::Id::new("manual_mame_path"))
+                .unwrap_or_default()
+        });
+        assert_eq!(persisted, script_str);
+
+        // Executed at most ONCE across 3 frames because (path, len, mtime) is cached
+        assert_eq!(invocation_count(&count_file), 1);
+
+        // Modifying the binary (size/content changes) invalidates the cache and re-runs once
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_mock_mame_script(dir.path(), &count_file, "0.290 (mame0290-updated)");
+        let (ver, _) = MameFinderDialog::validate_mame_executable(&script_str).unwrap();
+        assert!(ver.contains("0.290"));
+        assert_eq!(invocation_count(&count_file), 2);
+    }
+
+    fn find_text_center_in_shape(shape: &egui::epaint::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == text => {
+                Some(t.pos + egui::vec2(6.0, 6.0))
+            }
+            egui::epaint::Shape::Vec(children) => children
+                .iter()
+                .find_map(|c| find_text_center_in_shape(c, text)),
+            _ => None,
+        }
+    }
+
+    fn find_text_center(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        output
+            .shapes
+            .iter()
+            .find_map(|c| find_text_center_in_shape(&c.shape, text))
+    }
+
+    fn find_window_close_center(output: &egui::FullOutput) -> Option<egui::Pos2> {
+        // egui::Window draws the title bar close icon near the top-right of the window frame rect
+        fn collect_rects(shape: &egui::epaint::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.rect.width() > 200.0 && r.rect.height() > 120.0 =>
+                {
+                    out.push(r.rect);
+                }
+                egui::epaint::Shape::Vec(children) => {
+                    for c in children {
+                        collect_rects(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for c in &output.shapes {
+            collect_rects(&c.shape, &mut rects);
+        }
+        rects
+            .into_iter()
+            .max_by(|a, b| a.area().total_cmp(&b.area()))
+            .map(|w| egui::pos2(w.max.x - 14.0, w.min.y + 14.0))
+    }
+
+    #[test]
+    fn mame_finder_sets_selected_index_to_last_and_x_close_does_not_open_manual_mame() {
+        MameFinderDialog::clear_validation_cache();
+        let mut config = AppConfig::default();
+        config.mame_executables.push(MameExecutable {
+            name: "Existing MAME".to_string(),
+            path: "/old/mame".to_string(),
+            version: "0.250".to_string(),
+            total_games: 40000,
+            working_games: 32000,
+        });
+        config.selected_mame_index = 0;
+
+        let found = vec![FoundMame {
+            path: "/new/mame".to_string(),
+            version: "0.289".to_string(),
+            game_count: 48000,
+        }];
+
+        // Simulate clicking "Use Selected" and verify selected_mame_index = len - 1
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let mut out_sel = egui::FullOutput::default();
+        for _ in 0..2 {
+            out_sel = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1024.0, 768.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let act = MameFinderDialog::show_selection_dialog_action(
+                        ctx,
+                        &found,
+                        &mut config,
+                        &mut open,
+                    );
+                    assert_eq!(act, MameSelectionAction::Pending);
+                },
+            );
+        }
+        let use_selected_pos =
+            find_text_center(&out_sel, "Use Selected").expect("Use Selected button rendered");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1024.0, 768.0),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(use_selected_pos),
+                    egui::Event::PointerButton {
+                        pos: use_selected_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: use_selected_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let act = MameFinderDialog::show_selection_dialog_action(
+                    ctx,
+                    &found,
+                    &mut config,
+                    &mut open,
+                );
+                assert_eq!(act, MameSelectionAction::Selected);
+                assert!(!open);
+            },
+        );
+        assert_eq!(config.mame_executables.len(), 2);
+        assert_eq!(config.selected_mame_index, 1);
+        assert_eq!(config.mame_executables[1].path, "/new/mame");
+
+        // Test X close behavior: clicking the close button on Window sets *open = false
+        // without clicking Browse Manually, so action must be MameSelectionAction::Closed.
+        let ctx_x = egui::Context::default();
+        let mut open_x = true;
+        let mut first_out = egui::FullOutput::default();
+        for _ in 0..2 {
+            first_out = ctx_x.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1024.0, 768.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let act = MameFinderDialog::show_selection_dialog_action(
+                        ctx,
+                        &found,
+                        &mut config,
+                        &mut open_x,
+                    );
+                    assert_eq!(act, MameSelectionAction::Pending);
+                },
+            );
+        }
+        let click_pos = find_window_close_center(&first_out).expect("Window rect rendered");
+        let _ = ctx_x.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1024.0, 768.0),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let act = MameFinderDialog::show_selection_dialog_action(
+                    ctx,
+                    &found,
+                    &mut config,
+                    &mut open_x,
+                );
+                assert_eq!(act, MameSelectionAction::Closed);
+                assert!(!open_x);
+            },
+        );
+
+        // Verify selected_mame_index points to newly added entry (len - 1) on manual OK
+        let dir = TempDir::new().unwrap();
+        let count_file = dir.path().join("ok_invocations.log");
+        let script = write_mock_mame_script(dir.path(), &count_file, "0.289");
+        let script_str = script.to_string_lossy().to_string();
+        let ctx_ok = egui::Context::default();
+        ctx_ok.data_mut(|d| d.insert_temp(egui::Id::new("manual_mame_path"), script_str.clone()));
+        let mut open_ok = true;
+        let mut out_ok = egui::FullOutput::default();
+        for _ in 0..2 {
+            out_ok = ctx_ok.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1024.0, 768.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    MameFinderDialog::show_manual_selection_dialog(ctx, &mut config, &mut open_ok);
+                },
+            );
+        }
+        let click_ok = find_text_center(&out_ok, "OK").expect("OK button label rendered");
+        let _ = ctx_ok.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1024.0, 768.0),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(click_ok),
+                    egui::Event::PointerButton {
+                        pos: click_ok,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_ok,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let selected =
+                    MameFinderDialog::show_manual_selection_dialog(ctx, &mut config, &mut open_ok);
+                assert!(selected);
+            },
+        );
+        assert_eq!(config.mame_executables.len(), 3);
+        assert_eq!(config.selected_mame_index, 2);
+        assert_eq!(config.mame_executables[2].path, script_str);
     }
 }

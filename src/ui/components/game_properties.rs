@@ -7,7 +7,6 @@ use std::path::Path;
 enum ShaderStatus {
     Available,
     NotFound,
-    Unknown,
 }
 
 pub struct GamePropertiesDialog {
@@ -29,8 +28,29 @@ enum PropertiesTab {
 }
 
 impl GamePropertiesDialog {
+    fn ensure_property_vec_lengths(properties: &mut GameProperties) {
+        if properties.advanced.glsl_shader_mame.len() < 10 {
+            properties
+                .advanced
+                .glsl_shader_mame
+                .resize(10, String::new());
+        }
+        if properties.advanced.glsl_shader_screen.len() < 10 {
+            properties
+                .advanced
+                .glsl_shader_screen
+                .resize(10, String::new());
+        }
+        if properties.sdl_options.lightgun_mappings.len() < 8 {
+            properties
+                .sdl_options
+                .lightgun_mappings
+                .resize(8, String::new());
+        }
+    }
+
     pub fn new_with_config(game: Option<&Game>, config: &crate::models::AppConfig) -> Self {
-        let properties = if let Some(g) = game {
+        let mut properties = if let Some(g) = game {
             // Load saved properties for this specific game
             config
                 .game_properties
@@ -44,6 +64,7 @@ impl GamePropertiesDialog {
             // Use default properties
             config.default_game_properties.clone()
         };
+        Self::ensure_property_vec_lengths(&mut properties);
 
         Self {
             original_properties: properties.clone(),
@@ -410,6 +431,7 @@ impl GamePropertiesDialog {
     }
 
     fn show_advanced_tab(&mut self, ui: &mut egui::Ui) {
+        Self::ensure_property_vec_lengths(&mut self.properties);
         let advanced = &mut self.properties.advanced;
 
         ui.group(|ui| {
@@ -494,6 +516,9 @@ impl GamePropertiesDialog {
                     ui.separator();
 
                     // MAME bitmap shaders
+                    if advanced.glsl_shader_mame.len() < 10 {
+                        advanced.glsl_shader_mame.resize(10, String::new());
+                    }
                     ui.label("MAME Bitmap Shaders:");
                     egui::ScrollArea::vertical()
                         .id_salt("mame_shaders_scroll")
@@ -535,6 +560,9 @@ impl GamePropertiesDialog {
                     ui.add_space(10.0);
 
                     // Screen bitmap shaders
+                    if advanced.glsl_shader_screen.len() < 10 {
+                        advanced.glsl_shader_screen.resize(10, String::new());
+                    }
                     ui.label("Screen Bitmap Shaders:");
                     egui::ScrollArea::vertical()
                         .id_salt("screen_shaders_scroll")
@@ -669,9 +697,6 @@ impl GamePropertiesDialog {
                         ui.label("• /usr/local/share/mame/bgfx/chains/ (BSD)");
                         ui.label("• ./bgfx/chains/");
                     }
-                    ShaderStatus::Unknown => {
-                        ui.colored_label(egui::Color32::YELLOW, "⚠ Shader status unknown");
-                    }
                 }
             }
 
@@ -733,26 +758,6 @@ impl GamePropertiesDialog {
         ui.separator();
 
         ui.group(|ui| {
-            ui.label("Frame skipping");
-            ui.radio_value(&mut screen.frame_skipping.automatic, true, "Automatic");
-
-            ui.horizontal(|ui| {
-                ui.radio_value(
-                    &mut screen.frame_skipping.automatic,
-                    false,
-                    "Draw every frame",
-                );
-                ui.add(
-                    egui::DragValue::new(&mut screen.frame_skipping.draw_every_frame)
-                        .speed(1)
-                        .range(1..=10),
-                );
-            });
-        });
-
-        ui.separator();
-
-        ui.group(|ui| {
             ui.label("Core Performance Options");
 
             ui.checkbox(
@@ -793,13 +798,29 @@ impl GamePropertiesDialog {
             ui.label("Effect");
 
             ui.horizontal(|ui| {
-                let effect_text = screen.effect.get_or_insert_with(|| "none".to_string());
-                ui.text_edit_singleline(effect_text);
+                let mut effect_text = screen.effect.clone().unwrap_or_default();
+                if ui
+                    .add(egui::TextEdit::singleline(&mut effect_text).hint_text("none"))
+                    .changed()
+                {
+                    let trimmed = effect_text.trim();
+                    screen.effect = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
             });
 
             ui.horizontal(|ui| {
-                if ui.button("Select Effect").clicked() {
-                    // TODO: Open effect selection dialog
+                if ui.button("Select Effect").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Select Effect PNG")
+                        .add_filter("PNG Images", &["png"])
+                        .add_filter("All files", &["*"])
+                        .pick_file()
+                {
+                    screen.effect = Some(path.display().to_string());
                 }
 
                 if ui.button("Reset Effect").clicked() {
@@ -1041,10 +1062,7 @@ impl GamePropertiesDialog {
                     });
             });
 
-            ui.checkbox(
-                &mut misc.switch_resolutions_to_fit,
-                "Switch resolutions to fit",
-            );
+            ui.checkbox(&mut misc.switchres, "Switch resolutions to fit");
         });
 
         ui.separator();
@@ -1101,6 +1119,7 @@ impl GamePropertiesDialog {
     }
 
     fn show_sdl_drivers_tab(&mut self, ui: &mut egui::Ui) {
+        Self::ensure_property_vec_lengths(&mut self.properties);
         let sdl_options = &mut self.properties.sdl_options;
 
         ui.heading("SDL-Specific Options (Linux/Unix)");
@@ -1236,6 +1255,9 @@ impl GamePropertiesDialog {
         ui.add_space(10.0);
 
         // Lightgun Mapping (collapsible)
+        if sdl_options.lightgun_mappings.len() < 8 {
+            sdl_options.lightgun_mappings.resize(8, String::new());
+        }
         ui.collapsing("Lightgun Mappings", |ui| {
             for i in 0..8 {
                 ui.horizontal(|ui| {
@@ -1576,408 +1598,7 @@ impl GamePropertiesDialog {
     }
 
     pub fn generate_mame_args(&self) -> Vec<String> {
-        let mut args = Vec::new();
-        let props = &self.properties;
-
-        // Window mode
-        if props.display.run_in_window {
-            args.push("-window".to_string());
-        }
-
-        // Aspect ratio (this should come before integer scaling options)
-        if props.display.enforce_aspect_ratio {
-            args.push("-keepaspect".to_string());
-        }
-
-        // Integer Scaling options
-        if props.display.use_non_integer_scaling {
-            // Check which type of non-integer scaling to use
-            if props.display.stretch_only_x_axis && props.display.stretch_only_y_axis {
-                // Both axes - use general unevenstretch
-                args.push("-unevenstretch".to_string());
-            } else if props.display.stretch_only_x_axis {
-                // Only X axis
-                args.push("-unevenstretchx".to_string());
-            } else if props.display.stretch_only_y_axis {
-                // Only Y axis
-                args.push("-unevenstretchy".to_string());
-            } else {
-                // General uneven stretch if checkbox is checked but no specific axis
-                args.push("-unevenstretch".to_string());
-            }
-        }
-
-        // Auto stretch based on orientation
-        if props.display.auto_select_stretch_axis {
-            args.push("-autostretchxy".to_string());
-        }
-
-        // Overscan for integer scaled targets
-        if props.display.overscan_on_targets {
-            args.push("-intoverscan".to_string());
-        }
-
-        // Integer scale factors (only apply if > 0)
-        if props.display.horizontal_scale_factor > 0 {
-            args.push("-intscalex".to_string());
-            args.push(props.display.horizontal_scale_factor.to_string());
-        }
-
-        if props.display.vertical_scale_factor > 0 {
-            args.push("-intscaley".to_string());
-            args.push(props.display.vertical_scale_factor.to_string());
-        }
-
-        // Throttle
-        if !props.display.throttle {
-            args.push("-nothrottle".to_string());
-        }
-
-        // Bitmap prescaling
-        if props.display.bitmap_prescaling > 1 {
-            args.push("-prescale".to_string());
-            args.push(props.display.bitmap_prescaling.to_string());
-        }
-
-        // Video mode
-        match props.display.video_mode {
-            VideoMode::OpenGL => {
-                args.push("-video".to_string());
-                args.push("opengl".to_string());
-            }
-            VideoMode::Direct3D => {
-                args.push("-video".to_string());
-                args.push("d3d".to_string());
-            }
-            VideoMode::BGFX => {
-                args.push("-video".to_string());
-                args.push("bgfx".to_string());
-            }
-            VideoMode::Software => {
-                args.push("-video".to_string());
-                args.push("soft".to_string());
-            }
-            VideoMode::Auto => {} // Let MAME decide
-        }
-
-        // CORRECTED: Rotation handling
-        match props.display.rotation {
-            RotationMode::Default => {
-                // Don't add any rotation arguments - let MAME handle it automatically
-            }
-            RotationMode::Rotate0 => {
-                // No rotation needed - this is the normal orientation
-                // Don't add any arguments
-            }
-            RotationMode::Rotate90 => {
-                args.push("-ror".to_string()); // Rotate right (clockwise) 90 degrees
-            }
-            RotationMode::Rotate180 => {
-                // For 180 degrees, we can either use -ror -ror or use flip X and Y
-                // Using double rotation is more reliable
-                args.push("-ror".to_string());
-                args.push("-ror".to_string());
-            }
-            RotationMode::Rotate270 => {
-                args.push("-rol".to_string()); // Rotate left (counter-clockwise) 90 degrees
-            }
-        }
-
-        // CORRECTED: Flip options (these work independently of rotation)
-        if props.display.flip_screen_upside_down {
-            args.push("-flipy".to_string()); // Flip vertically
-        }
-
-        if props.display.flip_screen_left_right {
-            args.push("-flipx".to_string()); // Flip horizontally
-        }
-
-        // Auto rotation options
-        if props.display.auto_rotate_right {
-            args.push("-autoror".to_string());
-        }
-
-        if props.display.auto_rotate_left {
-            args.push("-autorol".to_string());
-        }
-
-        // OpenGL-specific options (when using OpenGL video mode)
-        if matches!(props.display.video_mode, VideoMode::OpenGL) {
-            let advanced = &props.advanced;
-
-            // Force power-of-two textures
-            if advanced.force_power_of_two_textures {
-                args.push("-gl_forcepow2texture".to_string());
-            }
-
-            // GL_ARB_texture_rectangle
-            if advanced.dont_use_gl_arb_texture_rectangle {
-                args.push("-gl_notexturerect".to_string());
-            }
-
-            // VBO (Vertex Buffer Objects)
-            if !advanced.enable_vbo {
-                args.push("-nogl_vbo".to_string());
-            }
-
-            // PBO (Pixel Buffer Objects)
-            if !advanced.enable_pbo {
-                args.push("-nogl_pbo".to_string());
-            }
-
-            // GLSL
-            if advanced.enable_glsl {
-                args.push("-gl_glsl".to_string());
-
-                // GLSL filter type
-                match advanced.glsl_filter {
-                    GLSLFilter::Plain => {
-                        args.push("-gl_glsl_filter".to_string());
-                        args.push("0".to_string());
-                    }
-                    GLSLFilter::Bilinear => {
-                        // This is default, so we could skip it
-                        args.push("-gl_glsl_filter".to_string());
-                        args.push("1".to_string());
-                    }
-                    GLSLFilter::Bicubic => {
-                        args.push("-gl_glsl_filter".to_string());
-                        args.push("2".to_string());
-                    }
-                }
-
-                // GLSL shader paths - MAME bitmaps
-                for (i, shader_path) in advanced.glsl_shader_mame.iter().enumerate() {
-                    if !shader_path.is_empty() {
-                        args.push(format!("-glsl_shader_mame{}", i));
-                        args.push(shader_path.clone());
-                    }
-                }
-
-                // GLSL shader paths - Screen bitmaps
-                for (i, shader_path) in advanced.glsl_shader_screen.iter().enumerate() {
-                    if !shader_path.is_empty() {
-                        args.push(format!("-glsl_shader_screen{}", i));
-                        args.push(shader_path.clone());
-                    }
-                }
-            }
-        }
-
-        // BGFX-specific options (when using BGFX video mode)
-        if matches!(props.display.video_mode, VideoMode::BGFX) {
-            let bgfx = &props.advanced.bgfx_settings;
-
-            // BGFX backend
-            match bgfx.backend {
-                BGFXBackend::Auto => {
-                    // Don't specify backend, let MAME auto-detect
-                }
-                BGFXBackend::D3D9 => {
-                    args.push("-bgfx_backend".to_string());
-                    args.push("d3d9".to_string());
-                }
-                BGFXBackend::D3D11 => {
-                    args.push("-bgfx_backend".to_string());
-                    args.push("d3d11".to_string());
-                }
-                BGFXBackend::D3D12 => {
-                    args.push("-bgfx_backend".to_string());
-                    args.push("d3d12".to_string());
-                }
-                BGFXBackend::OpenGL => {
-                    args.push("-bgfx_backend".to_string());
-                    args.push("opengl".to_string());
-                }
-                BGFXBackend::Metal => {
-                    args.push("-bgfx_backend".to_string());
-                    args.push("metal".to_string());
-                }
-                BGFXBackend::Vulkan => {
-                    args.push("-bgfx_backend".to_string());
-                    args.push("vulkan".to_string());
-                }
-            }
-
-            // BGFX screen chains (shader chains)
-            if !bgfx.screen_chains.is_empty() && bgfx.screen_chains != "default" {
-                args.push("-bgfx_screen_chains".to_string());
-                args.push(bgfx.screen_chains.clone());
-            }
-
-            // BGFX debug
-            if bgfx.enable_debug {
-                args.push("-bgfx_debug".to_string());
-            }
-
-            // Shadow mask
-            if let Some(shadow_mask) = &bgfx.shadow_mask
-                && !shadow_mask.is_empty()
-            {
-                args.push("-bgfx_shadow_mask".to_string());
-                args.push(shadow_mask.clone());
-            }
-
-            // LUT (Look-Up Table)
-            if let Some(lut) = &bgfx.lut_texture
-                && !lut.is_empty()
-            {
-                args.push("-bgfx_lut".to_string());
-                args.push(lut.clone());
-            }
-        }
-
-        // Wait vsync
-        if props.screen.wait_for_vertical_sync {
-            args.push("-waitvsync".to_string());
-        }
-
-        // Sound
-        match props.sound.sound_mode {
-            SoundMode::None => {
-                args.push("-sound".to_string());
-                args.push("none".to_string());
-            }
-            SoundMode::SDL => {
-                args.push("-sound".to_string());
-                args.push("sdl".to_string());
-            }
-            _ => {}
-        }
-
-        // Samples
-        if props.sound.use_samples {
-            args.push("-samples".to_string());
-        }
-
-        // Sample rate
-        if props.sound.sample_rate != 48000 {
-            args.push("-samplerate".to_string());
-            args.push(props.sound.sample_rate.to_string());
-        }
-
-        // Volume
-        if props.sound.volume_attenuation != 0 {
-            args.push("-volume".to_string());
-            args.push(props.sound.volume_attenuation.to_string());
-        }
-
-        // Core Configuration options
-        if props.miscellaneous.write_config {
-            args.push("-writeconfig".to_string());
-        }
-
-        if props.miscellaneous.auto_save {
-            args.push("-autosave".to_string());
-        }
-
-        if props.miscellaneous.rewind {
-            args.push("-rewind".to_string());
-        }
-
-        if props.miscellaneous.exit_after {
-            args.push("-exit_after".to_string());
-        }
-
-        if props.miscellaneous.bilinear {
-            args.push("-bilinear".to_string());
-        }
-
-        if props.miscellaneous.burnin {
-            args.push("-burnin".to_string());
-        }
-
-        if props.miscellaneous.crop {
-            args.push("-crop".to_string());
-        }
-
-        // Core Input options
-        if props.miscellaneous.multi_keyboard {
-            args.push("-multikeyboard".to_string());
-        }
-
-        if props.miscellaneous.multi_mouse {
-            args.push("-multimouse".to_string());
-        }
-
-        if props.miscellaneous.steady_key {
-            args.push("-steadykey".to_string());
-        }
-
-        if props.miscellaneous.ui_active {
-            args.push("-ui_active".to_string());
-        }
-
-        if props.miscellaneous.offscreen_reload {
-            args.push("-offscreen_reload".to_string());
-        }
-
-        if props.miscellaneous.contradictory {
-            args.push("-joystick_contradictory".to_string());
-        }
-
-        if props.miscellaneous.natural {
-            args.push("-natural".to_string());
-        }
-
-        // Core Debug options
-        if props.miscellaneous.verbose {
-            args.push("-verbose".to_string());
-        }
-
-        if props.miscellaneous.log {
-            args.push("-log".to_string());
-        }
-
-        if props.miscellaneous.oslog {
-            args.push("-oslog".to_string());
-        }
-
-        if props.miscellaneous.debug {
-            args.push("-debug".to_string());
-        }
-
-        if props.miscellaneous.update_pause {
-            args.push("-update_in_pause".to_string());
-        }
-
-        if props.miscellaneous.debuglog {
-            args.push("-debuglog".to_string());
-        }
-
-        if props.miscellaneous.drc_c {
-            args.push("-drc_use_c".to_string());
-        }
-
-        if props.miscellaneous.log_uml {
-            args.push("-drc_log_uml".to_string());
-        }
-
-        if props.miscellaneous.log_native {
-            args.push("-drc_log_native".to_string());
-        }
-
-        if props.miscellaneous.cheat {
-            args.push("-cheat".to_string());
-        }
-
-        if props.miscellaneous.skip {
-            args.push("-skip_gameinfo".to_string());
-        }
-
-        if props.miscellaneous.confirm {
-            args.push("-confirm_quit".to_string());
-        }
-
-        if props.miscellaneous.console {
-            args.push("-console".to_string());
-        }
-
-        if props.miscellaneous.switchres {
-            args.push("-switchres".to_string());
-        }
-
-        args
+        self.properties.to_mame_args()
     }
 
     fn validate_shader_availability_static(shader_name: &str) -> ShaderStatus {
@@ -2003,29 +1624,6 @@ impl GamePropertiesDialog {
         ShaderStatus::NotFound
     }
 
-    fn apply_shader_preset(&mut self, preset: &str) {
-        let advanced = &mut self.properties.advanced;
-
-        // Clear existing shaders
-        advanced.glsl_shader_mame = vec![String::new(); 10];
-        advanced.glsl_shader_screen = vec![String::new(); 10];
-
-        // Apply preset
-        match preset {
-            "crt" => {
-                // Example CRT shader setup
-                advanced.glsl_shader_screen[0] = "shaders/crt-geom.glsl".to_string();
-            }
-            "scanlines" => {
-                advanced.glsl_shader_screen[0] = "shaders/scanlines.glsl".to_string();
-            }
-            "lcd" => {
-                advanced.glsl_shader_screen[0] = "shaders/lcd-grid.glsl".to_string();
-            }
-            _ => {}
-        }
-    }
-
     fn apply_shader_preset_static(advanced: &mut AdvancedProperties, preset: &str) {
         // Clear existing shaders
         advanced.glsl_shader_mame = vec![String::new(); 10];
@@ -2045,5 +1643,93 @@ impl GamePropertiesDialog {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_shader_and_lightgun_vecs_from_toml_do_not_panic_in_dialog() {
+        let mut cfg: crate::models::AppConfig = toml::from_str(
+            r#"
+            [default_game_properties.advanced]
+            enable_glsl = true
+            glsl_shader_mame = []
+            glsl_shader_screen = ["only_one.glsl"]
+
+            [default_game_properties.sdl_options]
+            lightgun_mappings = []
+            "#,
+        )
+        .expect("deserialize short shader/lightgun config");
+
+        let ctx = egui::Context::default();
+        let mut dialog = GamePropertiesDialog::new_with_config(None, &cfg);
+        let mut open = true;
+        for tab in [PropertiesTab::Advanced, PropertiesTab::SDLDrivers] {
+            dialog.selected_tab = tab;
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280.0, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = dialog.show(ctx, &mut open, &mut cfg);
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            dialog.properties.advanced.glsl_shader_screen[0],
+            "only_one.glsl"
+        );
+        assert!(dialog.properties.advanced.glsl_shader_mame.len() >= 10);
+        assert!(dialog.properties.advanced.glsl_shader_screen.len() >= 10);
+        assert!(dialog.properties.sdl_options.lightgun_mappings.len() >= 8);
+
+        // Also simulate clearing vecs defensively before rendering the loops directly
+        dialog.properties.advanced.glsl_shader_mame.clear();
+        dialog.properties.advanced.glsl_shader_screen.clear();
+        dialog.properties.sdl_options.lightgun_mappings.clear();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::CollapsingHeader::new("GLSL Shaders")
+                        .default_open(true)
+                        .show(ui, |_| {});
+                    dialog.show_advanced_tab(ui);
+                    dialog.show_sdl_drivers_tab(ui);
+                });
+            },
+        );
+        dialog.apply_changes(&mut cfg);
+        assert!(cfg.default_game_properties.advanced.glsl_shader_mame.len() >= 10);
+        assert!(
+            cfg.default_game_properties
+                .advanced
+                .glsl_shader_screen
+                .len()
+                >= 10
+        );
+        assert!(
+            cfg.default_game_properties
+                .sdl_options
+                .lightgun_mappings
+                .len()
+                >= 8
+        );
     }
 }

@@ -177,3 +177,9 @@ impl IconPerformanceMonitor {
         self.load_times.iter().rev().take(count).collect()
     }
 }
+
+impl Default for IconPerformanceMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}

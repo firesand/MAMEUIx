@@ -6,7 +6,7 @@
 
 pub(crate) mod fonts;
 mod shell;
-mod state;
+pub(crate) mod state;
 pub mod tokens;
 mod topbar;
 mod views;

@@ -6,8 +6,8 @@ pkgdesc="Modern GUI frontend for MAME arcade emulator with CLRMamePro Lite Mode 
 arch=('x86_64')
 url="https://github.com/firesand/MAMEUIx"
 license=('MIT' 'OFL-1.1')
-depends=('mame>=0.200' 'glibc' 'gcc-libs' 'libx11' 'libxcb' 'libxrandr' 'libxinerama' 'libxcursor' 'libxi')
-makedepends=('rust>=1.85' 'pkgconf' 'zstd' 'cmake' 'ninja')
+depends=('mame>=0.200' 'glibc' 'gcc-libs' 'libx11' 'libxcb' 'libxrandr' 'libxinerama' 'libxcursor' 'libxi' 'libxkbcommon' 'wayland')
+makedepends=('rust>=1.85' 'pkgconf' 'zstd')
 optdepends=('mame-roms: Game ROMs for MAME')
 provides=('mameuix')
 conflicts=('mameuix-git')
@@ -108,19 +108,4 @@ package() {
         install -dm755 "$pkgdir/usr/share/doc/$pkgname/examples"
         cp -r examples/* "$pkgdir/usr/share/doc/$pkgname/examples/" 2>/dev/null || true
     fi
-    
-    # Install shaders (if they exist)
-    if [ -d "shaders" ]; then
-        install -dm755 "$pkgdir/usr/share/doc/$pkgname/shaders"
-        cp -r shaders/* "$pkgdir/usr/share/doc/$pkgname/shaders/" 2>/dev/null || true
-    fi
-    
-    # Create configuration directory
-    install -dm755 "$pkgdir/etc/mameuix"
-    
-    # Install default configuration files (if they exist)
-    if [ -d "cfg" ]; then
-        install -dm755 "$pkgdir/etc/mameuix/cfg"
-        cp -r cfg/* "$pkgdir/etc/mameuix/cfg/" 2>/dev/null || true
-    fi
-} 
+}

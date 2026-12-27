@@ -1,108 +1,53 @@
-// src/rom_utils/mod.rs
+// src/utils/rom_utils/mod.rs
 use crate::models::{Game, RomStatus};
-use std::collections::HashMap;
-use std::path::PathBuf; // PERBAIKAN: Hapus 'Path' karena tidak digunakan
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+use zip::ZipArchive;
+
+#[derive(Debug, Clone)]
+enum RomSource {
+    Zip(PathBuf),
+    SevenZip,
+    UnpackedDir(PathBuf),
+}
+
+impl RomSource {
+    fn priority(&self) -> u8 {
+        match self {
+            RomSource::Zip(_) => 3,
+            RomSource::SevenZip => 2,
+            RomSource::UnpackedDir(_) => 1,
+        }
+    }
+}
 
 pub struct RomLoader {
     rom_dirs: Vec<PathBuf>,
+    assume_merged_sets: bool,
 }
 
 impl RomLoader {
     pub fn new(rom_dirs: Vec<PathBuf>) -> Self {
-        Self { rom_dirs }
+        Self {
+            rom_dirs,
+            assume_merged_sets: false,
+        }
     }
 
-    /// Load ROM dengan scanning directories dan mencocokkan dengan metadata MAME
-    /// Versi ini dioptimasi untuk menangani koleksi besar tanpa freezing
+    pub fn with_assume_merged_sets(mut self, assume_merged: bool) -> Self {
+        self.assume_merged_sets = assume_merged;
+        self
+    }
+
+    /// Load ROMs by scanning directories and matching against MAME metadata
     pub fn load_roms(&self, metadata: HashMap<String, Game>) -> Vec<Game> {
-        println!(
-            "Starting ROM scan with {} games in metadata",
-            metadata.len()
-        );
-
-        // Pertama, temukan semua file ROM di directories
-        let rom_files = self.scan_rom_files();
-        println!("Found {} ROM files in directories", rom_files.len());
-
-        // Separate ROM files by type for better CHD detection
-        let mut available_roms: HashMap<String, PathBuf> = HashMap::new();
-        let mut available_chds: HashMap<String, PathBuf> = HashMap::new();
-
-        for (rom_path, rom_name) in rom_files {
-            // Check if this is a CHD file
-            if let Some(extension) = rom_path.extension() {
-                if extension.to_str().unwrap_or("").to_lowercase() == "chd" {
-                    available_chds.insert(rom_name.to_lowercase(), rom_path);
-                } else {
-                    available_roms.insert(rom_name.to_lowercase(), rom_path);
-                }
-            }
-        }
-
-        println!(
-            "Found {} ROM files and {} CHD files",
-            available_roms.len(),
-            available_chds.len()
-        );
-
-        // Cocokkan file ROM dengan game metadata
-        let mut games = Vec::new();
-        let mut found_count = 0;
-        let mut missing_count = 0;
-        let mut chd_required_count = 0;
-        let mut chd_missing_count = 0;
-
-        // Process games dalam chunks untuk menghindari memory pressure
-        for (game_name, mut game) in metadata {
-            // Cek apakah kita punya ROM ini (case-insensitive)
-            let rom_key = game_name.to_lowercase();
-
-            if available_roms.contains_key(&rom_key) {
-                // ROM is available, now check if it needs CHD
-                if game.requires_chd {
-                    // Debug output for CHD detection
-
-                    // Check if CHD is available
-                    if let Some(chd_name) = &game.chd_name {
-                        if available_chds.contains_key(&chd_name.to_lowercase()) {
-                            game.status = RomStatus::Available;
-                            found_count += 1;
-                        } else {
-                            game.status = RomStatus::ChdMissing;
-                            chd_missing_count += 1;
-                        }
-                    } else {
-                        game.status = RomStatus::ChdRequired;
-                        chd_required_count += 1;
-                    }
-                } else {
-                    game.status = RomStatus::Available;
-                    found_count += 1;
-                }
-            } else {
-                game.status = RomStatus::Missing;
-                missing_count += 1;
-            }
-
-            games.push(game);
-        }
-
-        println!("ROM scan complete:");
-        println!("  - Available: {} games", found_count);
-        println!("  - Missing: {} games", missing_count);
-        println!("  - CHD Required: {} games", chd_required_count);
-        println!("  - CHD Missing: {} games", chd_missing_count);
-        println!("  - Total: {} games", games.len());
-
-        // Sort games berdasarkan description untuk display konsisten
-        games.sort_by(|a, b| a.description.cmp(&b.description));
-
-        games
+        self.match_roms_with_progress::<fn(usize, usize)>(metadata, None)
     }
 
-    /// Load ROM dengan progress callback
-    /// Versi ini memungkinkan UI menampilkan progress updates
+    /// Load ROMs with progress callback for UI reporting
     pub fn load_roms_with_progress<F>(
         &self,
         metadata: HashMap<String, Game>,
@@ -111,156 +56,191 @@ impl RomLoader {
     where
         F: FnMut(usize, usize) + Send,
     {
-        println!("Starting ROM scan with progress reporting");
-
-        // Pertama, hitung total files untuk progress reporting
-        let total_estimate = self.estimate_total_files();
-        progress_callback(0, total_estimate);
-
-        // Scan ROM files dengan progress updates
-        let rom_files = self.scan_rom_files_with_progress(&mut progress_callback);
-        println!("Found {} ROM files", rom_files.len());
-
-        // Buat lookup map, dipisah supaya status CHD tetap akurat.
-        let mut available_roms: HashMap<String, PathBuf> = HashMap::new();
-        let mut available_chds: HashMap<String, PathBuf> = HashMap::new();
-        for (rom_path, rom_name) in rom_files {
-            if rom_path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("chd"))
-            {
-                available_chds.insert(rom_name.to_lowercase(), rom_path);
-            } else {
-                available_roms.insert(rom_name.to_lowercase(), rom_path);
-            }
-        }
-
-        // Cocokkan dengan metadata
-        let mut games = Vec::new();
-        let mut found_count = 0;
-        let mut missing_count = 0;
-        let mut chd_required_count = 0;
-        let mut chd_missing_count = 0;
-
-        let total_games = metadata.len();
-        let mut processed = 0;
-
-        for (game_name, mut game) in metadata {
-            let rom_key = game_name.to_lowercase();
-
-            if available_roms.contains_key(&rom_key) {
-                if game.requires_chd {
-                    if let Some(chd_name) = &game.chd_name {
-                        if available_chds.contains_key(&chd_name.to_lowercase()) {
-                            game.status = RomStatus::Available;
-                            found_count += 1;
-                        } else {
-                            game.status = RomStatus::ChdMissing;
-                            chd_missing_count += 1;
-                        }
-                    } else {
-                        game.status = RomStatus::ChdRequired;
-                        chd_required_count += 1;
-                    }
-                } else {
-                    game.status = RomStatus::Available;
-                    found_count += 1;
-                }
-            } else {
-                game.status = RomStatus::Missing;
-                missing_count += 1;
-            }
-
-            games.push(game);
-
-            // Update progress secara periodik
-            processed += 1;
-            if processed % 1000 == 0 {
-                progress_callback(processed, total_games);
-            }
-        }
-
-        // Final progress update
-        progress_callback(total_games, total_games);
-
-        println!("ROM matching complete:");
-        println!("  - Available: {} games", found_count);
-        println!("  - Missing: {} games", missing_count);
-        println!("  - CHD Required: {} games", chd_required_count);
-        println!("  - CHD Missing: {} games", chd_missing_count);
-
-        // Sort untuk display
-        games.sort_by(|a, b| a.description.cmp(&b.description));
-
-        games
+        self.match_roms_with_progress(metadata, Some(&mut progress_callback))
     }
 
-    /// Scan ROM directories dan return list dari (path, name) tuples
-    fn scan_rom_files(&self) -> Vec<(PathBuf, String)> {
-        let mut rom_files = Vec::new();
-
-        // Common ROM file extensions
-        let rom_extensions = ["zip", "7z", "chd"];
-
-        for rom_dir in &self.rom_dirs {
-            if !rom_dir.exists() {
-                eprintln!("ROM directory does not exist: {}", rom_dir.display());
-                continue;
-            }
-
-            if !rom_dir.is_dir() {
-                eprintln!("ROM path is not a directory: {}", rom_dir.display());
-                continue;
-            }
-
-            println!("Scanning ROM directory: {}", rom_dir.display());
-            let mut count_in_dir = 0;
-
-            // Gunakan WalkDir untuk scan directories secara rekursif
-            // Set max_depth untuk mencegah terlalu dalam ke subdirectories
-            for entry in WalkDir::new(rom_dir)
-                .max_depth(3) // Jangan terlalu dalam
-                .follow_links(true)
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                let path = entry.path();
-
-                // Skip jika bukan file
-                if !path.is_file() {
-                    continue;
-                }
-
-                // Cek apakah punya extension ROM
-                if let Some(extension) = path.extension()
-                    && let Some(ext_str) = extension.to_str()
-                    && rom_extensions.contains(&ext_str.to_lowercase().as_str())
-                {
-                    // Extract nama ROM (filename tanpa extension)
-                    if let Some(file_stem) = path.file_stem()
-                        && let Some(name) = file_stem.to_str()
-                    {
-                        rom_files.push((path.to_path_buf(), name.to_string()));
-                        count_in_dir += 1;
-                    }
-                }
-            }
-
-            println!("  Found {} ROM files in this directory", count_in_dir);
-        }
-
-        rom_files
-    }
-
-    /// Scan ROM files dengan progress reporting
-    fn scan_rom_files_with_progress<F>(&self, progress_callback: &mut F) -> Vec<(PathBuf, String)>
+    fn match_roms_with_progress<F>(
+        &self,
+        metadata: HashMap<String, Game>,
+        mut progress_callback: Option<&mut F>,
+    ) -> Vec<Game>
     where
         F: FnMut(usize, usize) + Send,
     {
-        let mut rom_files = Vec::new();
-        let rom_extensions = ["zip", "7z", "chd"];
-        let mut files_scanned = 0;
+        if let Some(cb) = progress_callback.as_deref_mut() {
+            let total_estimate = self.estimate_total_files();
+            cb(0, total_estimate);
+        }
+
+        let (available_roms, available_chds) =
+            self.scan_rom_sources(progress_callback.as_deref_mut());
+
+        let mut zip_subdir_cache: HashMap<PathBuf, Option<HashSet<String>>> = HashMap::new();
+        let total_games = metadata.len();
+        let mut games = Vec::with_capacity(total_games);
+        let mut processed = 0usize;
+
+        for (game_name, mut game) in metadata {
+            let rom_key = game_name.to_lowercase();
+            let has_rom = available_roms.contains_key(&rom_key)
+                || (self.assume_merged_sets
+                    && self.has_merged_parent_rom(
+                        &game,
+                        &rom_key,
+                        &available_roms,
+                        &mut zip_subdir_cache,
+                    ));
+
+            game.status = if has_rom {
+                Self::resolve_chd_status(&game, &available_chds)
+            } else {
+                RomStatus::Missing
+            };
+
+            games.push(game);
+
+            processed += 1;
+            if processed.is_multiple_of(1000)
+                && let Some(cb) = progress_callback.as_deref_mut()
+            {
+                cb(processed, total_games);
+            }
+        }
+
+        if let Some(cb) = progress_callback {
+            cb(total_games, total_games);
+        }
+
+        games.sort_by(|a, b| a.description.cmp(&b.description));
+        games
+    }
+
+    fn resolve_chd_status(game: &Game, available_chds: &HashMap<String, PathBuf>) -> RomStatus {
+        if !game.required_disks.is_empty() {
+            let all_present = game
+                .required_disks
+                .iter()
+                .all(|disk| available_chds.contains_key(&disk.to_lowercase()));
+            if all_present {
+                RomStatus::Available
+            } else {
+                RomStatus::ChdMissing
+            }
+        } else if game.requires_chd {
+            if let Some(chd_name) = &game.chd_name {
+                if available_chds.contains_key(&chd_name.to_lowercase()) {
+                    RomStatus::Available
+                } else {
+                    RomStatus::ChdMissing
+                }
+            } else {
+                RomStatus::ChdRequired
+            }
+        } else {
+            RomStatus::Available
+        }
+    }
+
+    fn has_merged_parent_rom(
+        &self,
+        game: &Game,
+        clone_key: &str,
+        available_roms: &HashMap<String, RomSource>,
+        zip_subdir_cache: &mut HashMap<PathBuf, Option<HashSet<String>>>,
+    ) -> bool {
+        let mut parent_candidates: Vec<&str> = Vec::with_capacity(2);
+        if let Some(parent) = game.parent.as_deref()
+            && !parent.is_empty()
+            && !parent.eq_ignore_ascii_case(&game.name)
+        {
+            parent_candidates.push(parent);
+        }
+        if let Some(rom_of) = game.rom_of.as_deref()
+            && !rom_of.is_empty()
+            && !rom_of.eq_ignore_ascii_case(&game.name)
+            && !parent_candidates
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(rom_of))
+        {
+            parent_candidates.push(rom_of);
+        }
+
+        for parent_name in parent_candidates {
+            let parent_key = parent_name.to_lowercase();
+            let Some(source) = available_roms.get(&parent_key) else {
+                continue;
+            };
+
+            match source {
+                RomSource::Zip(zip_path) => {
+                    let subdirs = zip_subdir_cache
+                        .entry(zip_path.clone())
+                        .or_insert_with(|| Self::read_zip_clone_subdirs(zip_path));
+                    if subdirs.as_ref().is_some_and(|set| set.contains(clone_key)) {
+                        return true;
+                    }
+                }
+                RomSource::UnpackedDir(parent_dir) => {
+                    if Self::has_unpacked_clone_subdir(parent_dir, clone_key) {
+                        return true;
+                    }
+                }
+                RomSource::SevenZip => {
+                    if game.is_clone || game.parent.is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+
+    fn read_zip_clone_subdirs(zip_path: &Path) -> Option<HashSet<String>> {
+        let file = File::open(zip_path).ok()?;
+        let archive = ZipArchive::new(BufReader::new(file)).ok()?;
+        let mut subdirs = HashSet::new();
+        for name in archive.file_names() {
+            let normalized = name.trim_start_matches("./").replace('\\', "/");
+            if let Some((first, rest)) = normalized.split_once('/')
+                && !first.is_empty()
+                && !rest.is_empty()
+            {
+                subdirs.insert(first.to_lowercase());
+            }
+        }
+        Some(subdirs)
+    }
+
+    fn has_unpacked_clone_subdir(parent_dir: &Path, clone_key: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(parent_dir) else {
+            return false;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_lowercase() == clone_key)
+                && Self::is_unpacked_rom_dir(&path)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn scan_rom_sources<F>(
+        &self,
+        mut progress_callback: Option<&mut F>,
+    ) -> (HashMap<String, RomSource>, HashMap<String, PathBuf>)
+    where
+        F: FnMut(usize, usize) + Send,
+    {
+        let mut available_roms: HashMap<String, RomSource> = HashMap::new();
+        let mut available_chds: HashMap<String, PathBuf> = HashMap::new();
+        let mut scanned_entries = 0usize;
 
         for rom_dir in &self.rom_dirs {
             if !rom_dir.exists() || !rom_dir.is_dir() {
@@ -275,216 +255,120 @@ impl RomLoader {
             {
                 let path = entry.path();
 
-                if path.is_file() {
-                    files_scanned += 1;
-
-                    // Report progress setiap 100 files
-                    if files_scanned % 100 == 0 {
-                        progress_callback(files_scanned, 0); // 0 berarti total tidak diketahui
-                    }
-
-                    if let Some(extension) = path.extension()
-                        && let Some(ext_str) = extension.to_str()
-                        && rom_extensions.contains(&ext_str.to_lowercase().as_str())
-                        && let Some(file_stem) = path.file_stem()
-                        && let Some(name) = file_stem.to_str()
+                if entry.depth() == 1 && path.is_dir() {
+                    if Self::is_unpacked_rom_dir(path)
+                        && let Some(dir_name) = path.file_name().and_then(|n| n.to_str())
                     {
-                        rom_files.push((path.to_path_buf(), name.to_string()));
+                        Self::insert_rom_source(
+                            &mut available_roms,
+                            dir_name.to_lowercase(),
+                            RomSource::UnpackedDir(path.to_path_buf()),
+                        );
                     }
+                    continue;
+                }
+
+                if !path.is_file() {
+                    continue;
+                }
+
+                scanned_entries += 1;
+                if scanned_entries.is_multiple_of(100)
+                    && let Some(cb) = progress_callback.as_deref_mut()
+                {
+                    cb(scanned_entries, 0);
+                }
+
+                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+
+                let ext_lower = ext.to_ascii_lowercase();
+                let key = stem.to_lowercase();
+                match ext_lower.as_str() {
+                    "chd" => {
+                        available_chds.insert(key, path.to_path_buf());
+                    }
+                    "zip" => {
+                        Self::insert_rom_source(
+                            &mut available_roms,
+                            key,
+                            RomSource::Zip(path.to_path_buf()),
+                        );
+                    }
+                    "7z" => {
+                        Self::insert_rom_source(&mut available_roms, key, RomSource::SevenZip);
+                    }
+                    _ => {}
                 }
             }
         }
 
-        rom_files
+        (available_roms, available_chds)
     }
 
-    /// Estimasi total files untuk progress reporting
+    fn insert_rom_source(map: &mut HashMap<String, RomSource>, key: String, candidate: RomSource) {
+        match map.get(&key) {
+            Some(existing) if existing.priority() >= candidate.priority() => {}
+            _ => {
+                map.insert(key, candidate);
+            }
+        }
+    }
+
+    fn is_unpacked_rom_dir(dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.filter_map(|e| e.ok()).any(|entry| {
+            let p = entry.path();
+            if !p.is_file() {
+                return false;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            !matches!(ext.as_deref(), Some("chd" | "zip" | "7z"))
+        })
+    }
+
     fn estimate_total_files(&self) -> usize {
         let mut estimate = 0;
 
         for rom_dir in &self.rom_dirs {
-            if rom_dir.exists() && rom_dir.is_dir() {
-                // Quick estimation berdasarkan directory size
-                if let Ok(entries) = std::fs::read_dir(rom_dir) {
-                    estimate += entries.count() * 2; // Rough estimate termasuk subdirs
-                }
+            if rom_dir.exists()
+                && rom_dir.is_dir()
+                && let Ok(entries) = std::fs::read_dir(rom_dir)
+            {
+                estimate += entries.count() * 2;
             }
         }
 
-        estimate.max(1000) // Minimum estimate untuk progress bar
-    }
-
-    /// Check if a game requires a CHD file
-    fn game_requires_chd(&self, game: &Game) -> bool {
-        // Use the requires_chd field that was set during XML parsing
-        // This is the most accurate method since it uses MAME's XML data
-        if game.requires_chd {
-            return true;
-        }
-
-        // Fallback detection for games that might not be properly detected in XML
-        let description_lower = game.description.to_lowercase();
-        let driver_lower = game.driver.to_lowercase();
-        let name_lower = game.name.to_lowercase();
-
-        // Very specific known CHD games - ONLY games that definitely require CHD
-        // This list should be very small and only include games that are confirmed to use CHD files
-        let known_chd_games = [
-            // Killer Instinct series (confirmed CHD games)
-            "kinst", "kinst2", // Gauntlet series (confirmed CHD games)
-            "gauntdl", "gauntleg", // NFL Blitz series (confirmed CHD games)
-            "blitz99", "blitz", "blitz2k", "blitz2k1", "blitz2k2", "blitz2k3", "blitz2k4",
-            // Fisherman's Bait series (confirmed CHD games)
-            "fbaitbc", "fbait2bc", // Mortal Kombat 4/5 (confirmed CHD games)
-            "mk4", "mk5",   // Mace: The Dark Age (confirmed CHD game)
-            "mace",  // Hydro Thunder (confirmed CHD game)
-            "hydro", // Cruisin' series (confirmed CHD games)
-            "crusnusa", "crusnwld", "crusnexo",
-            // California Speed/Rush series (confirmed CHD games)
-            "calspeed", "calrushi", "calrush2",
-            // San Francisco Rush series (confirmed CHD games)
-            "sfrush", "sf2049se", "rush2049", // Area 51 series (confirmed CHD games)
-            "area51", "area51t", "area51mx", // Maximum Force (confirmed CHD game)
-            "maxforce", "maxforc2", // War: Final Assault (confirmed CHD game)
-            "warfa",    // Vapor TRX (confirmed CHD game)
-            "vaportrx", // Carnevil (confirmed CHD game)
-            "carnevil", // The Grid (confirmed CHD game)
-            "thegrid",  // NBA Showtime (confirmed CHD game)
-            "nbashowt", // NFL Blitz 2000 Gold (confirmed CHD game)
-            "blitz2kg",
-        ];
-
-        if known_chd_games.contains(&name_lower.as_str()) {
-            return true;
-        }
-
-        // Check for very specific game patterns that indicate CHD usage
-        // Only patterns that are 100% confirmed to indicate CHD usage
-        let chd_game_patterns = [
-            // Only very specific patterns that indicate CHD usage
-            "gauntlet legends",
-            "gauntlet dark legacy",
-            "blitz 99",
-            "blitz 2000",
-            "nfl blitz",
-            "nba showtime",
-            "mortal kombat 4",
-            "mortal kombat 5",
-            "mace the dark age",
-            "fisherman's bait",
-            "bass challenge",
-            "hydro thunder",
-            "crusin' usa",
-            "crusin' world",
-            "crusin' exotica",
-            "california speed",
-            "california rush",
-            "san francisco rush",
-            "rush 2049",
-            "rush 2",
-            "area 51",
-            "maximum force",
-            "war final assault",
-            "vapor trx",
-            "carnevil",
-            "the grid",
-        ];
-
-        for pattern in &chd_game_patterns {
-            if description_lower.contains(pattern) {
-                return true;
-            }
-        }
-
-        // Only systems that definitely use CHD files
-        let chd_systems = [
-            // Arcade systems that use CHD
-            "naomi",
-            "atomiswave",
-            "cps3",
-            "tgm2",
-            "konamigx",
-            "konamigv",
-            "segasaturn",
-            "psx",
-            "n64",
-            "dreamcast",
-            "gd-rom",
-            "jaguar",
-            "midtunit",
-        ];
-
-        // Check if the driver indicates a CHD system
-        for system in &chd_systems {
-            if driver_lower.contains(system) {
-                // Additional validation to avoid false positives
-                if self.is_likely_chd_system(&driver_lower, &description_lower) {
-                    return true;
-                }
-            }
-        }
-
-        false
-    }
-
-    /// Check if a system is likely to use CHD files
-    fn is_likely_chd_system(&self, driver: &str, description: &str) -> bool {
-        // Specific checks for known CHD systems
-        if driver.contains("jaguar") {
-            // Jaguar games that use CHD are typically light gun games
-            return description.contains("area 51")
-                || description.contains("maximum force")
-                || description.contains("war final assault")
-                || description.contains("vapor trx");
-        }
-
-        if driver.contains("midtunit") {
-            // Midway T-Unit games that use CHD are typically sports/fighting games
-            return description.contains("blitz")
-                || description.contains("nba showtime")
-                || description.contains("gauntlet")
-                || description.contains("mace")
-                || description.contains("carnevil")
-                || description.contains("the grid");
-        }
-
-        // For other systems, be very restrictive
-        if driver.contains("naomi") || driver.contains("atomiswave") {
-            // Only specific Naomi/Atomiswave games use CHD
-            return description.contains("naomi") || description.contains("atomiswave");
-        }
-
-        false
-    }
-
-    /// Get the required CHD name for a game
-    fn get_required_chd_name(&self, game: &Game) -> Option<String> {
-        // In a full implementation, this would parse MAME's XML to get the exact CHD name
-        // For now, we'll use a simple heuristic based on the game name
-
-        // Most CHD files have the same name as the ROM
-        Some(game.name.clone())
+        estimate.max(1000)
     }
 }
 
-/// Debug function untuk analisa ROM directories
+/// Debug helper for analyzing ROM directories
 pub fn debug_rom_directories(rom_dirs: &[PathBuf]) {
-    println!("\n=== ROM Directory Analysis ===");
+    log::info!("=== ROM Directory Analysis ===");
 
     for (idx, dir) in rom_dirs.iter().enumerate() {
-        println!("\nDirectory {}: {}", idx + 1, dir.display());
+        log::info!("Directory {}: {}", idx + 1, dir.display());
 
         if !dir.exists() {
-            println!("  ERROR: Directory does not exist!");
+            log::error!("  Directory does not exist: {}", dir.display());
             continue;
         }
 
         if !dir.is_dir() {
-            println!("  ERROR: Path is not a directory!");
+            log::error!("  Path is not a directory: {}", dir.display());
             continue;
         }
 
-        // Hitung files berdasarkan extension
         let mut extension_counts: HashMap<String, usize> = HashMap::new();
         let mut total_files = 0;
         let mut total_size = 0u64;
@@ -513,33 +397,205 @@ pub fn debug_rom_directories(rom_dirs: &[PathBuf]) {
             }
         }
 
-        println!("  Total files: {}", total_files);
-        println!(
-            "  Total size: {:.2} GB",
+        log::info!(
+            "  Total files: {}, Total size: {:.2} GB",
+            total_files,
             total_size as f64 / 1_073_741_824.0
         );
-        println!("  Files by extension:");
 
-        // Sort berdasarkan count descending
         let mut ext_vec: Vec<_> = extension_counts.iter().collect();
         ext_vec.sort_by(|a, b| b.1.cmp(a.1));
 
         for (ext, count) in ext_vec.iter().take(10) {
-            println!("    .{}: {} files", ext, count);
+            log::debug!("    .{}: {} files", ext, count);
         }
 
-        // Cek untuk common ROM archive formats
         let rom_count = extension_counts.get("zip").unwrap_or(&0)
             + extension_counts.get("7z").unwrap_or(&0)
             + extension_counts.get("chd").unwrap_or(&0);
 
-        println!("  Likely ROM files: {}", rom_count);
+        log::info!("  Likely ROM files: {}", rom_count);
 
         if rom_count == 0 {
-            println!("  WARNING: No common ROM file types found!");
-            println!("  Expected: .zip, .7z, or .chd files");
+            log::warn!("  No common ROM file types found (.zip, .7z, or .chd)");
         }
     }
 
-    println!("\n=== End of ROM Directory Analysis ===\n");
+    log::info!("=== End of ROM Directory Analysis ===");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+    use zip::CompressionMethod;
+    use zip::write::SimpleFileOptions;
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, data) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn make_game(name: &str) -> Game {
+        Game {
+            name: name.to_string(),
+            description: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unpacked_rom_dir_detected_while_chd_only_dir_stays_missing() {
+        let dir = TempDir::new().unwrap();
+
+        // Unpacked ROM folder
+        let galaga_dir = dir.path().join("galaga");
+        std::fs::create_dir_all(&galaga_dir).unwrap();
+        std::fs::write(galaga_dir.join("galaga.bin"), b"GAL").unwrap();
+
+        // CHD-only folder without bm3.zip
+        let bm3_dir = dir.path().join("bm3");
+        std::fs::create_dir_all(&bm3_dir).unwrap();
+        std::fs::write(bm3_dir.join("gc97201.chd"), b"MComprHD").unwrap();
+
+        let mut meta = HashMap::new();
+        meta.insert("galaga".to_string(), make_game("galaga"));
+        let mut bm3 = make_game("bm3");
+        bm3.requires_chd = true;
+        bm3.required_disks = vec!["gc97201".to_string()];
+        meta.insert("bm3".to_string(), bm3);
+
+        let loader = RomLoader::new(vec![dir.path().to_path_buf()]);
+        let loaded = loader.load_roms(meta);
+
+        let galaga = loaded.iter().find(|g| g.name == "galaga").unwrap();
+        assert_eq!(galaga.status, RomStatus::Available);
+
+        let bm3_out = loaded.iter().find(|g| g.name == "bm3").unwrap();
+        assert_eq!(bm3_out.status, RomStatus::Missing);
+    }
+
+    #[test]
+    fn merged_parent_zip_makes_clone_available_when_enabled() {
+        let dir = TempDir::new().unwrap();
+        write_zip(
+            &dir.path().join("puckman.zip"),
+            &[("pm1_prg1.6e", b"PARENT"), ("pacman/pacman.6e", b"CLONE")],
+        );
+
+        let mut meta = HashMap::new();
+        meta.insert("puckman".to_string(), make_game("puckman"));
+        let mut pacman = make_game("pacman");
+        pacman.parent = Some("puckman".to_string());
+        pacman.rom_of = Some("puckman".to_string());
+        pacman.is_clone = true;
+        meta.insert("pacman".to_string(), pacman);
+
+        let split_loader = RomLoader::new(vec![dir.path().to_path_buf()]);
+        let split_games = split_loader.load_roms(meta.clone());
+        assert_eq!(
+            split_games
+                .iter()
+                .find(|g| g.name == "pacman")
+                .unwrap()
+                .status,
+            RomStatus::Missing
+        );
+
+        let merged_loader =
+            RomLoader::new(vec![dir.path().to_path_buf()]).with_assume_merged_sets(true);
+        let merged_games = merged_loader.load_roms(meta.clone());
+        assert_eq!(
+            merged_games
+                .iter()
+                .find(|g| g.name == "pacman")
+                .unwrap()
+                .status,
+            RomStatus::Available
+        );
+
+        // Unpacked merged parent folder (<parent>/<clone>/rom.bin) + 7z merged parent
+        let unpacked_dir = TempDir::new().unwrap();
+        let puckman_unpacked = unpacked_dir.path().join("puckman");
+        std::fs::create_dir_all(puckman_unpacked.join("pacman")).unwrap();
+        std::fs::write(puckman_unpacked.join("pm1.6e"), b"P").unwrap();
+        std::fs::write(puckman_unpacked.join("pacman").join("pacman.6e"), b"C").unwrap();
+
+        let unpacked_merged =
+            RomLoader::new(vec![unpacked_dir.path().to_path_buf()]).with_assume_merged_sets(true);
+        let unpacked_out = unpacked_merged.load_roms(meta.clone());
+        assert_eq!(
+            unpacked_out
+                .iter()
+                .find(|g| g.name == "pacman")
+                .unwrap()
+                .status,
+            RomStatus::Available
+        );
+
+        let sevenzip_dir = TempDir::new().unwrap();
+        std::fs::write(sevenzip_dir.path().join("puckman.7z"), b"7z").unwrap();
+        let sevenzip_merged =
+            RomLoader::new(vec![sevenzip_dir.path().to_path_buf()]).with_assume_merged_sets(true);
+        let sevenzip_out = sevenzip_merged.load_roms(meta);
+        assert_eq!(
+            sevenzip_out
+                .iter()
+                .find(|g| g.name == "pacman")
+                .unwrap()
+                .status,
+            RomStatus::Available
+        );
+    }
+
+    #[test]
+    fn multi_chd_requires_all_disks_and_optional_disks_do_not_fail() {
+        let dir = TempDir::new().unwrap();
+        write_zip(&dir.path().join("bm3.zip"), &[("bm3.bin", b"BM3")]);
+        write_zip(&dir.path().join("cubeqst.zip"), &[("cq.bin", b"CQ")]);
+
+        let bm3_dir = dir.path().join("bm3");
+        std::fs::create_dir_all(&bm3_dir).unwrap();
+        std::fs::write(bm3_dir.join("gc97201.chd"), b"CHD1").unwrap();
+
+        let mut meta = HashMap::new();
+        let mut bm3 = make_game("bm3");
+        bm3.requires_chd = true;
+        bm3.chd_name = Some("gc97201".to_string());
+        bm3.required_disks = vec!["gc97201".to_string(), "gc97202".to_string()];
+        meta.insert("bm3".to_string(), bm3);
+
+        let mut cubeqst = make_game("cubeqst");
+        cubeqst.requires_chd = false;
+        cubeqst.optional_disks = vec!["cubeqst".to_string()];
+        meta.insert("cubeqst".to_string(), cubeqst);
+
+        let loader = RomLoader::new(vec![dir.path().to_path_buf()]);
+
+        // Missing second CHD -> ChdMissing; optional disk -> Available
+        let partial = loader.load_roms(meta.clone());
+        assert_eq!(
+            partial.iter().find(|g| g.name == "bm3").unwrap().status,
+            RomStatus::ChdMissing
+        );
+        assert_eq!(
+            partial.iter().find(|g| g.name == "cubeqst").unwrap().status,
+            RomStatus::Available
+        );
+
+        // Add second CHD -> Available
+        std::fs::write(bm3_dir.join("gc97202.chd"), b"CHD2").unwrap();
+        let complete = loader.load_roms(meta);
+        assert_eq!(
+            complete.iter().find(|g| g.name == "bm3").unwrap().status,
+            RomStatus::Available
+        );
+    }
 }

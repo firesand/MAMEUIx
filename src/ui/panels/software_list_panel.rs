@@ -87,6 +87,42 @@ impl SoftwareListPanel {
         self.load_receiver = None;
     }
 
+    pub fn ensure_loaded_for_paths(
+        &mut self,
+        hash_path: &Path,
+        software_rom_paths: &[PathBuf],
+        ctx: &egui::Context,
+    ) {
+        self.ensure_loaded(hash_path, software_rom_paths, ctx);
+        self.poll_worker();
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.load_receiver.is_some()
+    }
+
+    pub fn lists_count(&self) -> usize {
+        self.lists.len()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn entries_for_lists(&self, list_names: &[String]) -> Vec<&SoftwareEntry> {
+        if list_names.is_empty() {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter(|entry| {
+                list_names
+                    .iter()
+                    .any(|list_name| list_name.eq_ignore_ascii_case(&entry.list_name))
+            })
+            .collect()
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, config: &AppConfig) {
         ui.add_space(12.0);
 
@@ -592,6 +628,12 @@ impl SoftwareListPanel {
             "partial" => "Partial",
             _ => "Yes",
         }
+    }
+}
+
+impl Default for SoftwareListPanel {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

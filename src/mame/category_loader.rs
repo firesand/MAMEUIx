@@ -1,12 +1,23 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// Fingerprint of the loaded `catver.ini` file for cache invalidation
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategorySourceMetadata {
+    pub source_path: PathBuf,
+    pub source_size: u64,
+    pub source_mtime_secs: u64,
+    pub source_mtime_nanos: u32,
+}
 
 /// Loads game categories from a catver.ini file
 #[derive(Clone, Debug)]
 pub struct CategoryLoader {
     pub categories: HashMap<String, String>,
+    source_metadata: Option<CategorySourceMetadata>,
 }
 
 impl CategoryLoader {
@@ -14,7 +25,15 @@ impl CategoryLoader {
     pub fn new(catver_path: &Path) -> Result<Self, std::io::Error> {
         let mut categories = HashMap::new();
 
-        if catver_path.exists() {
+        let source_metadata = if catver_path.exists() {
+            let metadata = std::fs::metadata(catver_path)?;
+            let (source_mtime_secs, source_mtime_nanos) = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+
             let file = File::open(catver_path)?;
             let reader = BufReader::new(file);
             let mut in_category_section = false;
@@ -42,14 +61,29 @@ impl CategoryLoader {
                     categories.insert(game_name.to_lowercase(), category);
                 }
             }
+
+            Some(CategorySourceMetadata {
+                source_path: catver_path.to_path_buf(),
+                source_size: metadata.len(),
+                source_mtime_secs,
+                source_mtime_nanos,
+            })
         } else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("catver.ini not found at: {:?}", catver_path),
             ));
-        }
+        };
 
-        Ok(Self { categories })
+        Ok(Self {
+            categories,
+            source_metadata,
+        })
+    }
+
+    /// Returns fingerprint metadata for the loaded `catver.ini` file
+    pub fn source_metadata(&self) -> Option<&CategorySourceMetadata> {
+        self.source_metadata.as_ref()
     }
 
     /// Gets the category for a game by its name (case-insensitive)
@@ -104,12 +138,12 @@ mod tests {
         let mut temp_file = NamedTempFile::new().unwrap();
         writeln!(temp_file, "[FOLDER_SETTINGS]").unwrap();
         writeln!(temp_file, "RootFolderIcon mame").unwrap();
-        writeln!(temp_file, "").unwrap();
+        writeln!(temp_file).unwrap();
         writeln!(temp_file, "[Category]").unwrap();
         writeln!(temp_file, "1942=Shooter / Flying Vertical").unwrap();
         writeln!(temp_file, "pacman=Maze / Collect").unwrap();
         writeln!(temp_file, "sf2=Fighter / Versus").unwrap();
-        writeln!(temp_file, "").unwrap();
+        writeln!(temp_file).unwrap();
         writeln!(temp_file, "[ROOT_FOLDER]").unwrap();
         temp_file.flush().unwrap();
 
@@ -125,6 +159,10 @@ mod tests {
         assert_eq!(loader.get_category("pacman"), Some("Maze / Collect"));
         assert_eq!(loader.get_category("sf2"), Some("Fighter / Versus"));
         assert_eq!(loader.get_category("unknown"), None);
+
+        let meta = loader.source_metadata().unwrap();
+        assert_eq!(meta.source_path, temp_file.path());
+        assert!(meta.source_size > 0);
     }
 
     #[test]

@@ -2,10 +2,13 @@ use crate::models::AppConfig;
 use crate::models::game_properties::*;
 use crate::ui::components::steam_ui::SteamUi;
 use eframe::egui;
+use std::path::PathBuf;
 
 pub struct AdvancedMameSettingsDialog {
     properties: GameProperties,
     original_properties: GameProperties,
+    bgfx_path: Option<PathBuf>,
+    original_bgfx_path: Option<PathBuf>,
     selected_category: SettingsCategory,
     selected_subcategory: String,
     is_dirty: bool,
@@ -24,22 +27,23 @@ enum SettingsCategory {
 
 struct CategoryInfo {
     name: &'static str,
-    icon: &'static str,
     subcategories: Vec<SubcategoryInfo>,
 }
 
 struct SubcategoryInfo {
     id: &'static str,
     name: &'static str,
-    icon: &'static str,
 }
 
 impl AdvancedMameSettingsDialog {
     pub fn new(config: &AppConfig) -> Self {
         let properties = config.default_game_properties.clone();
+        let bgfx_path = config.bgfx_path.clone();
         let mut dialog = Self {
             original_properties: properties.clone(),
             properties,
+            original_bgfx_path: bgfx_path.clone(),
+            bgfx_path,
             selected_category: SettingsCategory::CoreConfiguration,
             selected_subcategory: "core-config".to_string(),
             is_dirty: false,
@@ -56,22 +60,18 @@ impl AdvancedMameSettingsDialog {
                 SettingsCategory::CoreConfiguration,
                 CategoryInfo {
                     name: "Core Configuration",
-                    icon: "",
                     subcategories: vec![
                         SubcategoryInfo {
                             id: "core-config",
                             name: "Configuration",
-                            icon: "⚙️",
                         },
                         SubcategoryInfo {
                             id: "core-state",
                             name: "State/Playback",
-                            icon: "🎮",
                         },
                         SubcategoryInfo {
                             id: "core-performance",
                             name: "Performance",
-                            icon: "⚡",
                         },
                     ],
                 },
@@ -80,32 +80,26 @@ impl AdvancedMameSettingsDialog {
                 SettingsCategory::DisplayGraphics,
                 CategoryInfo {
                     name: "Display & Graphics",
-                    icon: "",
                     subcategories: vec![
                         SubcategoryInfo {
                             id: "core-render",
                             name: "Render Options",
-                            icon: "🖼️",
                         },
                         SubcategoryInfo {
                             id: "core-rotation",
                             name: "Rotation",
-                            icon: "🔄",
                         },
                         SubcategoryInfo {
                             id: "core-artwork",
                             name: "Artwork",
-                            icon: "🎨",
                         },
                         SubcategoryInfo {
                             id: "core-screen",
                             name: "Screen",
-                            icon: "📺",
                         },
                         SubcategoryInfo {
                             id: "core-vector",
                             name: "Vector",
-                            icon: "📐",
                         },
                     ],
                 },
@@ -114,22 +108,18 @@ impl AdvancedMameSettingsDialog {
                 SettingsCategory::AudioInput,
                 CategoryInfo {
                     name: "Audio & Input",
-                    icon: "",
                     subcategories: vec![
                         SubcategoryInfo {
                             id: "core-sound",
                             name: "Sound",
-                            icon: "🔊",
                         },
                         SubcategoryInfo {
                             id: "core-input",
                             name: "Input",
-                            icon: "🎯",
                         },
                         SubcategoryInfo {
                             id: "core-input-auto",
                             name: "Auto Enable",
-                            icon: "🎮",
                         },
                     ],
                 },
@@ -138,22 +128,18 @@ impl AdvancedMameSettingsDialog {
                 SettingsCategory::Advanced,
                 CategoryInfo {
                     name: "Advanced",
-                    icon: "",
                     subcategories: vec![
                         SubcategoryInfo {
                             id: "core-debug",
                             name: "Debugging",
-                            icon: "🐛",
                         },
                         SubcategoryInfo {
                             id: "core-misc",
                             name: "Miscellaneous",
-                            icon: "🔧",
                         },
                         SubcategoryInfo {
                             id: "scripting",
                             name: "Scripting",
-                            icon: "📜",
                         },
                     ],
                 },
@@ -162,72 +148,58 @@ impl AdvancedMameSettingsDialog {
                 SettingsCategory::OSDSettings,
                 CategoryInfo {
                     name: "OSD Settings",
-                    icon: "",
                     subcategories: vec![
                         SubcategoryInfo {
                             id: "osd-input-mapping",
                             name: "Input Mapping",
-                            icon: "⌨️",
                         },
                         SubcategoryInfo {
                             id: "osd-fonts",
                             name: "Fonts",
-                            icon: "🔤",
                         },
                         SubcategoryInfo {
                             id: "osd-output",
                             name: "Output",
-                            icon: "📤",
                         },
                         SubcategoryInfo {
                             id: "osd-input-providers",
                             name: "Input Providers",
-                            icon: "🎹",
                         },
                         SubcategoryInfo {
                             id: "osd-debugging",
                             name: "OSD Debugging",
-                            icon: "🔍",
                         },
                         SubcategoryInfo {
                             id: "osd-performance",
                             name: "OSD Performance",
-                            icon: "🚀",
                         },
                         SubcategoryInfo {
                             id: "osd-video",
                             name: "Video Options",
-                            icon: "🖥️",
                         },
                         SubcategoryInfo {
                             id: "osd-sound",
                             name: "Sound Options",
-                            icon: "🎵",
                         },
                         SubcategoryInfo {
                             id: "osd-midi",
                             name: "MIDI Options",
-                            icon: "🎹",
                         },
                         SubcategoryInfo {
                             id: "osd-network",
                             name: "Network Options",
-                            icon: "🌐",
                         },
                         SubcategoryInfo {
                             id: "opengl",
                             name: "OpenGL",
-                            icon: "🎮",
                         },
                         SubcategoryInfo {
                             id: "bgfx",
                             name: "BGFX",
-                            icon: "🎨",
                         },
                         SubcategoryInfo {
                             id: "sdl",
                             name: "SDL Options",
-                            icon: "🖱️",
                         },
                     ],
                 },
@@ -285,14 +257,19 @@ impl AdvancedMameSettingsDialog {
 
         ctx.set_style(previous_style);
 
-        // Track changes
-        self.is_dirty = self.properties != self.original_properties;
-        self.update_command_preview();
-
         // Close window if needed
         if should_close {
             *open = false;
+        } else if !*open && !apply_changes {
+            // Window closed via X button -> roll back unsaved edits
+            self.properties = self.original_properties.clone();
+            self.bgfx_path = self.original_bgfx_path.clone();
         }
+
+        // Track changes
+        self.is_dirty = self.properties != self.original_properties
+            || self.bgfx_path != self.original_bgfx_path;
+        self.update_command_preview();
 
         apply_changes
     }
@@ -463,6 +440,7 @@ impl AdvancedMameSettingsDialog {
             // Right side buttons
             if ui.button("Cancel").clicked() {
                 self.properties = self.original_properties.clone();
+                self.bgfx_path = self.original_bgfx_path.clone();
                 *should_close = true;
             }
 
@@ -471,6 +449,9 @@ impl AdvancedMameSettingsDialog {
                 .clicked()
             {
                 config.default_game_properties = self.properties.clone();
+                config.bgfx_path = self.bgfx_path.clone();
+                self.original_properties = self.properties.clone();
+                self.original_bgfx_path = self.bgfx_path.clone();
                 *should_close = true;
                 *apply_changes = true;
             }
@@ -636,28 +617,66 @@ impl AdvancedMameSettingsDialog {
 
         Self::render_option_group(ui, Some("Recording & Playback"), |ui| {
             Self::render_option_item(ui, "-playback", "playback an input file", |ui| {
-                let mut playback_file = String::new();
+                let mut playback_file =
+                    get_custom_cli_arg(&properties.miscellaneous.custom_args, "-playback");
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut playback_file);
-                    if ui.button("Browse").clicked() {
-                        // TODO: Open file dialog
+                    if ui.text_edit_singleline(&mut playback_file).changed() {
+                        upsert_custom_cli_arg(
+                            &mut properties.miscellaneous.custom_args,
+                            "-playback",
+                            &playback_file,
+                        );
+                        *is_dirty = true;
+                    }
+                    if ui.button("Browse").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("Select Input Playback File")
+                            .add_filter("Input files", &["inp"])
+                            .add_filter("All files", &["*"])
+                            .pick_file()
+                    {
+                        upsert_custom_cli_arg(
+                            &mut properties.miscellaneous.custom_args,
+                            "-playback",
+                            &path.display().to_string(),
+                        );
+                        *is_dirty = true;
                     }
                 });
             });
 
             Self::render_option_item(ui, "-record", "record an input file", |ui| {
-                let mut record_file = String::new();
+                let mut record_file =
+                    get_custom_cli_arg(&properties.miscellaneous.custom_args, "-record");
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut record_file);
-                    if ui.button("Browse").clicked() {
-                        // TODO: Open file dialog
+                    if ui.text_edit_singleline(&mut record_file).changed() {
+                        upsert_custom_cli_arg(
+                            &mut properties.miscellaneous.custom_args,
+                            "-record",
+                            &record_file,
+                        );
+                        *is_dirty = true;
+                    }
+                    if ui.button("Browse").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("Select Input Record File")
+                            .add_filter("Input files", &["inp"])
+                            .add_filter("All files", &["*"])
+                            .save_file()
+                    {
+                        upsert_custom_cli_arg(
+                            &mut properties.miscellaneous.custom_args,
+                            "-record",
+                            &path.display().to_string(),
+                        );
+                        *is_dirty = true;
                     }
                 });
             });
 
             Self::render_option_item(
                 ui,
-                "-exit_after",
+                "-exit_after_playback",
                 "exit after recording/playback completes",
                 |ui| {
                     if ui
@@ -673,19 +692,14 @@ impl AdvancedMameSettingsDialog {
         ui.add_space(16.0);
 
         Self::render_option_group(ui, Some("Artwork Options"), |ui| {
-            Self::render_option_item(
-                ui,
-                "-bilinear",
-                "use bilinear filtering for artwork",
-                |ui| {
-                    if ui
-                        .checkbox(&mut properties.miscellaneous.bilinear, "Enabled")
-                        .changed()
-                    {
-                        *is_dirty = true;
-                    }
-                },
-            );
+            Self::render_option_item(ui, "-filter", "use bilinear filtering for artwork", |ui| {
+                if ui
+                    .checkbox(&mut properties.display.use_bilinear_filtering, "Enabled")
+                    .changed()
+                {
+                    *is_dirty = true;
+                }
+            });
 
             Self::render_option_item(ui, "-burnin", "show burn-in effects", |ui| {
                 if ui
@@ -696,7 +710,7 @@ impl AdvancedMameSettingsDialog {
                 }
             });
 
-            Self::render_option_item(ui, "-crop", "crop artwork to game screen", |ui| {
+            Self::render_option_item(ui, "-artwork_crop", "crop artwork to game screen", |ui| {
                 if ui
                     .checkbox(&mut properties.miscellaneous.crop, "Enabled")
                     .changed()
@@ -1075,14 +1089,21 @@ impl AdvancedMameSettingsDialog {
         ui.label("Configure artwork display settings");
         ui.add_space(16.0);
 
+        let properties = &mut self.properties;
+        let is_dirty = &mut self.is_dirty;
+
         Self::render_option_group(ui, Some("Artwork Settings"), |ui| {
             Self::render_option_item(
                 ui,
                 "-artwork_crop",
                 "crop artwork so emulated screen image fills output screen/window in one axis",
                 |ui| {
-                    let mut crop = false;
-                    ui.checkbox(&mut crop, "Enabled");
+                    if ui
+                        .checkbox(&mut properties.miscellaneous.crop, "Enabled")
+                        .changed()
+                    {
+                        *is_dirty = true;
+                    }
                 },
             );
 
@@ -1191,11 +1212,30 @@ impl AdvancedMameSettingsDialog {
                 "-effect",
                 "name of a PNG file to use for visual effects, or 'none'",
                 |ui| {
-                    let mut effect = String::from("none");
+                    let mut effect = properties.screen.effect.clone().unwrap_or_default();
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut effect);
-                        if ui.button("Browse").clicked() {
-                            // TODO: Open file dialog
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut effect).hint_text("none"))
+                            .changed()
+                        {
+                            let trimmed = effect.trim();
+                            properties.screen.effect =
+                                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                                    None
+                                } else {
+                                    Some(trimmed.to_string())
+                                };
+                            *is_dirty = true;
+                        }
+                        if ui.button("Browse").clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Select Effect PNG")
+                                .add_filter("PNG Images", &["png"])
+                                .add_filter("All files", &["*"])
+                                .pick_file()
+                        {
+                            properties.screen.effect = Some(path.display().to_string());
+                            *is_dirty = true;
                         }
                     });
                 },
@@ -1690,7 +1730,10 @@ impl AdvancedMameSettingsDialog {
                 "keep calling video updates while in pause",
                 |ui| {
                     if ui
-                        .checkbox(&mut properties.miscellaneous.update_pause, "Enabled")
+                        .checkbox(
+                            &mut properties.display.update_main_window_during_pause,
+                            "Enabled",
+                        )
                         .changed()
                     {
                         *is_dirty = true;
@@ -1699,11 +1742,30 @@ impl AdvancedMameSettingsDialog {
             );
 
             Self::render_option_item(ui, "-debugscript", "script for debugger", |ui| {
-                let mut script_path = String::new();
+                let mut script_path =
+                    get_custom_cli_arg(&properties.miscellaneous.custom_args, "-debugscript");
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut script_path);
-                    if ui.button("Browse").clicked() {
-                        // TODO: Open file dialog
+                    if ui.text_edit_singleline(&mut script_path).changed() {
+                        upsert_custom_cli_arg(
+                            &mut properties.miscellaneous.custom_args,
+                            "-debugscript",
+                            &script_path,
+                        );
+                        *is_dirty = true;
+                    }
+                    if ui.button("Browse").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("Select Debugger Script")
+                            .add_filter("Script files", &["txt", "scr"])
+                            .add_filter("All files", &["*"])
+                            .pick_file()
+                    {
+                        upsert_custom_cli_arg(
+                            &mut properties.miscellaneous.custom_args,
+                            "-debugscript",
+                            &path.display().to_string(),
+                        );
+                        *is_dirty = true;
                     }
                 });
             });
@@ -1887,6 +1949,9 @@ impl AdvancedMameSettingsDialog {
         ui.label("Configure Lua scripting and plugin settings");
         ui.add_space(16.0);
 
+        let properties = &mut self.properties;
+        let is_dirty = &mut self.is_dirty;
+
         Self::render_option_group(ui, Some("Scripting Settings"), |ui| {
             Self::render_option_item(
                 ui,
@@ -1913,11 +1978,32 @@ impl AdvancedMameSettingsDialog {
                 "-autoboot_script",
                 "Lua script to execute after machine boot",
                 |ui| {
-                    let mut script_path = String::new();
+                    let mut script_path = get_custom_cli_arg(
+                        &properties.miscellaneous.custom_args,
+                        "-autoboot_script",
+                    );
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut script_path);
-                        if ui.button("Browse").clicked() {
-                            // TODO: Open file dialog
+                        if ui.text_edit_singleline(&mut script_path).changed() {
+                            upsert_custom_cli_arg(
+                                &mut properties.miscellaneous.custom_args,
+                                "-autoboot_script",
+                                &script_path,
+                            );
+                            *is_dirty = true;
+                        }
+                        if ui.button("Browse").clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Select Autoboot Lua Script")
+                                .add_filter("Lua scripts", &["lua"])
+                                .add_filter("All files", &["*"])
+                                .pick_file()
+                        {
+                            upsert_custom_cli_arg(
+                                &mut properties.miscellaneous.custom_args,
+                                "-autoboot_script",
+                                &path.display().to_string(),
+                            );
+                            *is_dirty = true;
                         }
                     });
                 },
@@ -1978,11 +2064,29 @@ impl AdvancedMameSettingsDialog {
                 "-controller_map",
                 "game controller mapping file",
                 |ui| {
-                    let mut map_file = String::new();
+                    let mut map_file = properties
+                        .osd_options
+                        .controller_map_file
+                        .clone()
+                        .unwrap_or_default();
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut map_file);
-                        if ui.button("Browse").clicked() {
-                            // TODO: Open file dialog
+                        if ui.text_edit_singleline(&mut map_file).changed() {
+                            properties.osd_options.controller_map_file =
+                                if map_file.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(map_file)
+                                };
+                        }
+                        if ui.button("Browse").clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Select Controller Mapping File")
+                                .add_filter("Controller maps", &["cfg", "txt"])
+                                .add_filter("All files", &["*"])
+                                .pick_file()
+                        {
+                            properties.osd_options.controller_map_file =
+                                Some(path.display().to_string());
                         }
                     });
                 },
@@ -2004,18 +2108,37 @@ impl AdvancedMameSettingsDialog {
         ui.label("Configure font provider settings");
         ui.add_space(16.0);
 
+        let properties = &mut self.properties;
+
         Self::render_option_group(ui, Some("Font Settings"), |ui| {
             Self::render_option_item(
                 ui,
                 "-uifontprovider",
-                "provider for UI font: sdl or none",
+                "provider for UI font: auto, sdl or none",
                 |ui| {
-                    let mut provider = "sdl";
+                    let label = match properties.osd_options.ui_font_provider {
+                        OSDProvider::Auto => "Auto",
+                        OSDProvider::SDL => "SDL",
+                        OSDProvider::None => "None",
+                    };
                     egui::ComboBox::from_id_salt("uifontprovider")
-                        .selected_text(provider)
+                        .selected_text(label)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut provider, "sdl", "SDL");
-                            ui.selectable_value(&mut provider, "none", "None");
+                            ui.selectable_value(
+                                &mut properties.osd_options.ui_font_provider,
+                                OSDProvider::Auto,
+                                "Auto",
+                            );
+                            ui.selectable_value(
+                                &mut properties.osd_options.ui_font_provider,
+                                OSDProvider::SDL,
+                                "SDL",
+                            );
+                            ui.selectable_value(
+                                &mut properties.osd_options.ui_font_provider,
+                                OSDProvider::None,
+                                "None",
+                            );
                         });
                 },
             );
@@ -2027,19 +2150,37 @@ impl AdvancedMameSettingsDialog {
         ui.label("Configure output notification settings");
         ui.add_space(16.0);
 
+        let properties = &mut self.properties;
+
         Self::render_option_group(ui, Some("Output Settings"), |ui| {
             Self::render_option_item(
                 ui,
                 "-output",
                 "provider for output notifications: none, console or network",
                 |ui| {
-                    let mut output = "none";
+                    let label = match properties.osd_options.output_provider {
+                        OutputProvider::None => "None",
+                        OutputProvider::Console => "Console",
+                        OutputProvider::Network => "Network",
+                    };
                     egui::ComboBox::from_id_salt("output")
-                        .selected_text(output)
+                        .selected_text(label)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut output, "none", "None");
-                            ui.selectable_value(&mut output, "console", "Console");
-                            ui.selectable_value(&mut output, "network", "Network");
+                            ui.selectable_value(
+                                &mut properties.osd_options.output_provider,
+                                OutputProvider::None,
+                                "None",
+                            );
+                            ui.selectable_value(
+                                &mut properties.osd_options.output_provider,
+                                OutputProvider::Console,
+                                "Console",
+                            );
+                            ui.selectable_value(
+                                &mut properties.osd_options.output_provider,
+                                OutputProvider::Network,
+                                "Network",
+                            );
                         });
                 },
             );
@@ -2390,10 +2531,11 @@ impl AdvancedMameSettingsDialog {
 
         ui.add_space(16.0);
 
+        let properties = &mut self.properties;
+
         Self::render_option_group(ui, Some("Full Screen Options"), |ui| {
             Self::render_option_item(ui, "-switchres", "enable resolution switching", |ui| {
-                let mut switchres = false;
-                ui.checkbox(&mut switchres, "Enabled");
+                ui.checkbox(&mut properties.miscellaneous.switchres, "Enabled");
             });
         });
 
@@ -2405,8 +2547,7 @@ impl AdvancedMameSettingsDialog {
                 "-filter",
                 "use bilinear filtering when scaling emulated video",
                 |ui| {
-                    let mut filter = true;
-                    ui.checkbox(&mut filter, "Enabled");
+                    ui.checkbox(&mut properties.display.use_bilinear_filtering, "Enabled");
                 },
             );
 
@@ -2415,8 +2556,10 @@ impl AdvancedMameSettingsDialog {
                 "-prescale",
                 "scale emulated video by this factor before applying filters/shaders",
                 |ui| {
-                    let mut prescale = 1;
-                    ui.add(egui::DragValue::new(&mut prescale).range(1..=3));
+                    ui.add(
+                        egui::DragValue::new(&mut properties.display.bitmap_prescaling)
+                            .range(1..=8),
+                    );
                 },
             );
         });
@@ -2610,66 +2753,78 @@ impl AdvancedMameSettingsDialog {
 
         ui.add_space(16.0);
 
+        let properties = &mut self.properties;
+
+        if properties.advanced.glsl_shader_mame.len() < 10 {
+            properties
+                .advanced
+                .glsl_shader_mame
+                .resize(10, String::new());
+        }
+        if properties.advanced.glsl_shader_screen.len() < 10 {
+            properties
+                .advanced
+                .glsl_shader_screen
+                .resize(10, String::new());
+        }
+
         Self::render_option_group(ui, Some("GLSL Shaders"), |ui| {
-            Self::render_option_item(
-                ui,
-                "-glsl_shader_mame0",
-                "custom OpenGL GLSL shader set mame bitmap 0",
-                |ui| {
-                    let mut shader_path = String::new();
+            for (slot, label, desc) in [
+                (
+                    0usize,
+                    "-glsl_shader_mame0",
+                    "custom OpenGL GLSL shader set mame bitmap 0",
+                ),
+                (
+                    1usize,
+                    "-glsl_shader_mame1",
+                    "custom OpenGL GLSL shader set mame bitmap 1",
+                ),
+            ] {
+                Self::render_option_item(ui, label, desc, |ui| {
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut shader_path);
-                        if ui.button("Browse").clicked() {
-                            // TODO: Open file dialog
+                        ui.text_edit_singleline(&mut properties.advanced.glsl_shader_mame[slot]);
+                        if ui.button(format!("Browse##glsl_mame_{}", slot)).clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Select GLSL Shader")
+                                .add_filter("GLSL Shaders", &["glsl", "frag", "vert", "vsh", "fsh"])
+                                .add_filter("All files", &["*"])
+                                .pick_file()
+                        {
+                            properties.advanced.glsl_shader_mame[slot] = path.display().to_string();
                         }
                     });
-                },
-            );
+                });
+            }
 
-            Self::render_option_item(
-                ui,
-                "-glsl_shader_mame1",
-                "custom OpenGL GLSL shader set mame bitmap 1",
-                |ui| {
-                    let mut shader_path = String::new();
+            for (slot, label, desc) in [
+                (
+                    0usize,
+                    "-glsl_shader_screen0",
+                    "custom OpenGL GLSL shader screen bitmap 0",
+                ),
+                (
+                    1usize,
+                    "-glsl_shader_screen1",
+                    "custom OpenGL GLSL shader screen bitmap 1",
+                ),
+            ] {
+                Self::render_option_item(ui, label, desc, |ui| {
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut shader_path);
-                        if ui.button("Browse").clicked() {
-                            // TODO: Open file dialog
+                        ui.text_edit_singleline(&mut properties.advanced.glsl_shader_screen[slot]);
+                        if ui.button(format!("Browse##glsl_screen_{}", slot)).clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Select GLSL Shader")
+                                .add_filter("GLSL Shaders", &["glsl", "frag", "vert", "vsh", "fsh"])
+                                .add_filter("All files", &["*"])
+                                .pick_file()
+                        {
+                            properties.advanced.glsl_shader_screen[slot] =
+                                path.display().to_string();
                         }
                     });
-                },
-            );
-
-            Self::render_option_item(
-                ui,
-                "-glsl_shader_screen0",
-                "custom OpenGL GLSL shader screen bitmap 0",
-                |ui| {
-                    let mut shader_path = String::new();
-                    ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut shader_path);
-                        if ui.button("Browse").clicked() {
-                            // TODO: Open file dialog
-                        }
-                    });
-                },
-            );
-
-            Self::render_option_item(
-                ui,
-                "-glsl_shader_screen1",
-                "custom OpenGL GLSL shader screen bitmap 1",
-                |ui| {
-                    let mut shader_path = String::new();
-                    ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut shader_path);
-                        if ui.button("Browse").clicked() {
-                            // TODO: Open file dialog
-                        }
-                    });
-                },
-            );
+                });
+            }
         });
     }
 
@@ -2679,14 +2834,28 @@ impl AdvancedMameSettingsDialog {
         ui.add_space(16.0);
 
         let properties = &mut self.properties;
+        let bgfx_path_opt = &mut self.bgfx_path;
 
         Self::render_option_group(ui, Some("BGFX Settings"), move |ui| {
             Self::render_option_item(ui, "-bgfx_path", "path to BGFX-related files", |ui| {
-                let mut bgfx_path = String::new();
+                let mut bgfx_path_str = bgfx_path_opt
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut bgfx_path);
-                    if ui.button("Browse").clicked() {
-                        // TODO: Open directory dialog
+                    if ui.text_edit_singleline(&mut bgfx_path_str).changed() {
+                        *bgfx_path_opt = if bgfx_path_str.trim().is_empty() {
+                            None
+                        } else {
+                            Some(PathBuf::from(bgfx_path_str.trim()))
+                        };
+                    }
+                    if ui.button("Browse").clicked()
+                        && let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Select BGFX Directory")
+                            .pick_folder()
+                    {
+                        *bgfx_path_opt = Some(dir);
                     }
                 });
             });
@@ -2727,13 +2896,36 @@ impl AdvancedMameSettingsDialog {
             );
 
             Self::render_option_item(ui, "-bgfx_shadow_mask", "shadow mask texture name", |ui| {
-                let mut shadow_mask = String::new();
-                ui.text_edit_singleline(&mut shadow_mask);
+                let mut shadow_mask = properties
+                    .advanced
+                    .bgfx_settings
+                    .shadow_mask
+                    .clone()
+                    .unwrap_or_default();
+                if ui.text_edit_singleline(&mut shadow_mask).changed() {
+                    properties.advanced.bgfx_settings.shadow_mask = if shadow_mask.trim().is_empty()
+                    {
+                        None
+                    } else {
+                        Some(shadow_mask)
+                    };
+                }
             });
 
             Self::render_option_item(ui, "-bgfx_lut", "LUT texture name", |ui| {
-                let mut lut = String::new();
-                ui.text_edit_singleline(&mut lut);
+                let mut lut = properties
+                    .advanced
+                    .bgfx_settings
+                    .lut_texture
+                    .clone()
+                    .unwrap_or_default();
+                if ui.text_edit_singleline(&mut lut).changed() {
+                    properties.advanced.bgfx_settings.lut_texture = if lut.trim().is_empty() {
+                        None
+                    } else {
+                        Some(lut)
+                    };
+                }
             });
 
             Self::render_option_item(
@@ -2741,11 +2933,28 @@ impl AdvancedMameSettingsDialog {
                 "-bgfx_avi_name",
                 "filename for BGFX output logging",
                 |ui| {
-                    let mut avi_name = String::new();
+                    let mut avi_name =
+                        get_custom_cli_arg(&properties.miscellaneous.custom_args, "-bgfx_avi_name");
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut avi_name);
-                        if ui.button("Browse").clicked() {
-                            // TODO: Open file dialog
+                        if ui.text_edit_singleline(&mut avi_name).changed() {
+                            upsert_custom_cli_arg(
+                                &mut properties.miscellaneous.custom_args,
+                                "-bgfx_avi_name",
+                                &avi_name,
+                            );
+                        }
+                        if ui.button("Browse").clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Select BGFX AVI Output File")
+                                .add_filter("AVI Video", &["avi"])
+                                .add_filter("All files", &["*"])
+                                .save_file()
+                        {
+                            upsert_custom_cli_arg(
+                                &mut properties.miscellaneous.custom_args,
+                                "-bgfx_avi_name",
+                                &path.display().to_string(),
+                            );
                         }
                     });
                 },
@@ -2831,6 +3040,14 @@ impl AdvancedMameSettingsDialog {
 
         ui.add_space(16.0);
 
+        if self.properties.sdl_options.lightgun_mappings.len() < 8 {
+            self.properties
+                .sdl_options
+                .lightgun_mappings
+                .resize(8, String::new());
+        }
+        let properties = &mut self.properties;
+
         // SDL Full Screen options
         Self::render_option_group(ui, Some("SDL Full Screen"), |ui| {
             Self::render_option_item(
@@ -2838,14 +3055,23 @@ impl AdvancedMameSettingsDialog {
                 "-useallheads",
                 "split full screen image across monitors",
                 |ui| {
-                    let mut useallheads = false;
-                    ui.checkbox(&mut useallheads, "Enabled");
+                    ui.checkbox(&mut properties.sdl_options.use_all_heads, "Enabled");
                 },
             );
 
             Self::render_option_item(ui, "-attach_window", "attach to arbitrary window", |ui| {
-                let mut window_handle = String::new();
-                ui.text_edit_singleline(&mut window_handle);
+                let mut window_handle = properties
+                    .sdl_options
+                    .attach_window
+                    .clone()
+                    .unwrap_or_default();
+                if ui.text_edit_singleline(&mut window_handle).changed() {
+                    properties.sdl_options.attach_window = if window_handle.trim().is_empty() {
+                        None
+                    } else {
+                        Some(window_handle)
+                    };
+                }
             });
         });
 
@@ -2854,16 +3080,32 @@ impl AdvancedMameSettingsDialog {
         // SDL Keyboard Mapping
         Self::render_option_group(ui, Some("SDL Keyboard Mapping"), |ui| {
             Self::render_option_item(ui, "-keymap", "enable keymap", |ui| {
-                let mut keymap = false;
-                ui.checkbox(&mut keymap, "Enabled");
+                ui.checkbox(&mut properties.sdl_options.enable_keymap, "Enabled");
             });
 
             Self::render_option_item(ui, "-keymap_file", "keymap filename", |ui| {
-                let mut keymap_file = String::new();
+                let mut keymap_file = properties
+                    .sdl_options
+                    .keymap_file
+                    .clone()
+                    .unwrap_or_default();
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut keymap_file);
-                    if ui.button("Browse").clicked() {
-                        // TODO: Open file dialog
+                    if ui.text_edit_singleline(&mut keymap_file).changed() {
+                        properties.sdl_options.keymap_file = if keymap_file.trim().is_empty() {
+                            None
+                        } else {
+                            Some(keymap_file)
+                        };
+                    }
+                    if ui.button("Browse").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("Select SDL Keymap File")
+                            .add_filter("Keymap files", &["map", "txt"])
+                            .add_filter("All files", &["*"])
+                            .pick_file()
+                    {
+                        properties.sdl_options.keymap_file = Some(path.display().to_string());
+                        properties.sdl_options.enable_keymap = true;
                     }
                 });
             });
@@ -2895,6 +3137,8 @@ impl AdvancedMameSettingsDialog {
 
         ui.add_space(16.0);
 
+        let properties = &mut self.properties;
+
         // SDL Lightgun Mapping
         Self::render_option_group(ui, Some("SDL Lightgun Mapping"), |ui| {
             Self::render_option_item(
@@ -2902,8 +3146,7 @@ impl AdvancedMameSettingsDialog {
                 "-lightgun_index1",
                 "name of lightgun mapped to lightgun #1",
                 |ui| {
-                    let mut lightgun1 = String::new();
-                    ui.text_edit_singleline(&mut lightgun1);
+                    ui.text_edit_singleline(&mut properties.sdl_options.lightgun_mappings[0]);
                 },
             );
 
@@ -2912,8 +3155,7 @@ impl AdvancedMameSettingsDialog {
                 "-lightgun_index2",
                 "name of lightgun mapped to lightgun #2",
                 |ui| {
-                    let mut lightgun2 = String::new();
-                    ui.text_edit_singleline(&mut lightgun2);
+                    ui.text_edit_singleline(&mut properties.sdl_options.lightgun_mappings[1]);
                 },
             );
         });
@@ -2927,8 +3169,20 @@ impl AdvancedMameSettingsDialog {
                 "-videodriver",
                 "SDL video driver to use ('x11', 'directfb', ... or 'auto' for SDL default",
                 |ui| {
-                    let mut videodriver = String::from("auto");
-                    ui.text_edit_singleline(&mut videodriver);
+                    let mut videodriver = properties
+                        .sdl_options
+                        .video_driver
+                        .clone()
+                        .unwrap_or_else(|| "auto".to_string());
+                    if ui.text_edit_singleline(&mut videodriver).changed() {
+                        let trimmed = videodriver.trim();
+                        properties.sdl_options.video_driver =
+                            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                                None
+                            } else {
+                                Some(trimmed.to_string())
+                            };
+                    }
                 },
             );
 
@@ -2937,8 +3191,20 @@ impl AdvancedMameSettingsDialog {
                 "-renderdriver",
                 "SDL render driver to use ('software', 'opengl', 'directfb' ... or 'auto' for SDL default",
                 |ui| {
-                    let mut renderdriver = String::from("auto");
-                    ui.text_edit_singleline(&mut renderdriver);
+                    let mut renderdriver = properties
+                        .sdl_options
+                        .render_driver
+                        .clone()
+                        .unwrap_or_else(|| "auto".to_string());
+                    if ui.text_edit_singleline(&mut renderdriver).changed() {
+                        let trimmed = renderdriver.trim();
+                        properties.sdl_options.render_driver =
+                            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                                None
+                            } else {
+                                Some(trimmed.to_string())
+                            };
+                    }
                 },
             );
 
@@ -2947,8 +3213,20 @@ impl AdvancedMameSettingsDialog {
                 "-audiodriver",
                 "SDL audio driver to use ('alsa', 'arts', ... or 'auto' for SDL default",
                 |ui| {
-                    let mut audiodriver = String::from("auto");
-                    ui.text_edit_singleline(&mut audiodriver);
+                    let mut audiodriver = properties
+                        .sdl_options
+                        .audio_driver
+                        .clone()
+                        .unwrap_or_else(|| "auto".to_string());
+                    if ui.text_edit_singleline(&mut audiodriver).changed() {
+                        let trimmed = audiodriver.trim();
+                        properties.sdl_options.audio_driver =
+                            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                                None
+                            } else {
+                                Some(trimmed.to_string())
+                            };
+                    }
                 },
             );
 
@@ -2957,11 +3235,29 @@ impl AdvancedMameSettingsDialog {
                 "-gl_lib",
                 "alternative libGL.so to use; 'auto' for system default",
                 |ui| {
-                    let mut gl_lib = String::from("auto");
+                    let mut gl_lib = properties
+                        .sdl_options
+                        .gl_lib
+                        .clone()
+                        .unwrap_or_else(|| "auto".to_string());
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut gl_lib);
-                        if ui.button("Browse").clicked() {
-                            // TODO: Open file dialog
+                        if ui.text_edit_singleline(&mut gl_lib).changed() {
+                            let trimmed = gl_lib.trim();
+                            properties.sdl_options.gl_lib =
+                                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                                    None
+                                } else {
+                                    Some(trimmed.to_string())
+                                };
+                        }
+                        if ui.button("Browse").clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Select OpenGL Library")
+                                .add_filter("Shared Libraries", &["so", "so.*"])
+                                .add_filter("All files", &["*"])
+                                .pick_file()
+                        {
+                            properties.sdl_options.gl_lib = Some(path.display().to_string());
                         }
                     });
                 },
@@ -2972,257 +3268,224 @@ impl AdvancedMameSettingsDialog {
     // Helper methods
     fn update_command_preview(&mut self) {
         let mut parts = vec!["mame".to_string()];
-
-        // Add relevant command line options based on settings
-        if !self.properties.display.run_in_window {
-            parts.push("-window 0".to_string());
-        }
-
-        if self.properties.display.start_out_maximized {
-            parts.push("-maximize".to_string());
-        }
-
-        if !self.properties.display.throttle {
-            parts.push("-nothrottle".to_string());
-        }
-
-        if self.properties.display.video_mode != VideoMode::Auto {
-            parts.push(format!(
-                "-video {}",
-                self.properties
-                    .display
-                    .video_mode
-                    .to_string()
-                    .to_lowercase()
-            ));
-        }
-
-        // Rotation options
-        match self.properties.display.rotation {
-            RotationMode::Rotate90 => parts.push("-ror".to_string()),
-            RotationMode::Rotate180 => {
-                parts.push("-ror".to_string());
-                parts.push("-ror".to_string());
-            }
-            RotationMode::Rotate270 => parts.push("-rol".to_string()),
-            _ => {}
-        }
-
-        if self.properties.display.flip_screen_upside_down {
-            parts.push("-flipy".to_string());
-        }
-
-        if self.properties.display.flip_screen_left_right {
-            parts.push("-flipx".to_string());
-        }
-
-        if self.properties.display.auto_rotate_right {
-            parts.push("-autoror".to_string());
-        }
-
-        if self.properties.display.auto_rotate_left {
-            parts.push("-autorol".to_string());
-        }
-
-        // Core Configuration options
-        if self.properties.miscellaneous.write_config {
-            parts.push("-writeconfig".to_string());
-        }
-
-        if self.properties.miscellaneous.auto_save {
-            parts.push("-autosave".to_string());
-        }
-
-        if self.properties.miscellaneous.rewind {
-            parts.push("-rewind".to_string());
-        }
-
-        if self.properties.miscellaneous.exit_after {
-            parts.push("-exit_after".to_string());
-        }
-
-        if self.properties.miscellaneous.bilinear {
-            parts.push("-bilinear".to_string());
-        }
-
-        if self.properties.miscellaneous.burnin {
-            parts.push("-burnin".to_string());
-        }
-
-        if self.properties.miscellaneous.crop {
-            parts.push("-crop".to_string());
-        }
-
-        // Core Input options
-        if self.properties.miscellaneous.multi_keyboard {
-            parts.push("-multikeyboard".to_string());
-        }
-
-        if self.properties.miscellaneous.multi_mouse {
-            parts.push("-multimouse".to_string());
-        }
-
-        if self.properties.miscellaneous.steady_key {
-            parts.push("-steadykey".to_string());
-        }
-
-        if self.properties.miscellaneous.ui_active {
-            parts.push("-ui_active".to_string());
-        }
-
-        if self.properties.miscellaneous.offscreen_reload {
-            parts.push("-offscreen_reload".to_string());
-        }
-
-        if self.properties.miscellaneous.contradictory {
-            parts.push("-joystick_contradictory".to_string());
-        }
-
-        if self.properties.miscellaneous.natural {
-            parts.push("-natural".to_string());
-        }
-
-        // Core Debug options
-        if self.properties.miscellaneous.verbose {
-            parts.push("-verbose".to_string());
-        }
-
-        if self.properties.miscellaneous.log {
-            parts.push("-log".to_string());
-        }
-
-        if self.properties.miscellaneous.oslog {
-            parts.push("-oslog".to_string());
-        }
-
-        if self.properties.miscellaneous.debug {
-            parts.push("-debug".to_string());
-        }
-
-        if self.properties.miscellaneous.update_pause {
-            parts.push("-update_in_pause".to_string());
-        }
-
-        if self.properties.miscellaneous.debuglog {
-            parts.push("-debuglog".to_string());
-        }
-
-        if self.properties.miscellaneous.drc_c {
-            parts.push("-drc_use_c".to_string());
-        }
-
-        if self.properties.miscellaneous.log_uml {
-            parts.push("-drc_log_uml".to_string());
-        }
-
-        if self.properties.miscellaneous.log_native {
-            parts.push("-drc_log_native".to_string());
-        }
-
-        if self.properties.miscellaneous.cheat {
-            parts.push("-cheat".to_string());
-        }
-
-        if self.properties.miscellaneous.skip {
-            parts.push("-skip_gameinfo".to_string());
-        }
-
-        if self.properties.miscellaneous.confirm {
-            parts.push("-confirm_quit".to_string());
-        }
-
-        if self.properties.miscellaneous.console {
-            parts.push("-console".to_string());
-        }
-
-        if self.properties.miscellaneous.switchres {
-            parts.push("-switchres".to_string());
-        }
-
+        parts.extend(self.properties.to_mame_args());
         self.command_preview = parts.join(" ");
     }
 
     fn reset_to_defaults(&mut self) {
         self.properties = GameProperties::default();
-        self.is_dirty = true;
+        self.bgfx_path = None;
+        self.is_dirty = self.properties != self.original_properties
+            || self.bgfx_path != self.original_bgfx_path;
+        self.update_command_preview();
+    }
+
+    pub fn export_properties_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(&self.properties)
+    }
+
+    pub fn import_properties_json(&mut self, json: &str) -> Result<(), serde_json::Error> {
+        let imported: GameProperties = serde_json::from_str(json)?;
+        self.properties = imported;
+        self.is_dirty = self.properties != self.original_properties
+            || self.bgfx_path != self.original_bgfx_path;
+        self.update_command_preview();
+        Ok(())
     }
 
     fn export_settings(&self) {
-        // TODO: Implement export functionality
-        // This would serialize the properties to JSON and save to file
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Export MAME Settings")
+            .set_file_name("mame_settings.json")
+            .add_filter("JSON Files", &["json"])
+            .save_file()
+        {
+            match self.export_properties_json() {
+                Ok(json) => {
+                    if let Err(err) = std::fs::write(&path, json) {
+                        log::warn!("Failed to export settings to {:?}: {}", path, err);
+                    }
+                }
+                Err(err) => {
+                    log::warn!("Failed to serialize settings: {}", err);
+                }
+            }
+        }
     }
 
     fn import_settings(&mut self) {
-        // TODO: Implement import functionality
-        // This would load JSON from file and deserialize to properties
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Import MAME Settings")
+            .add_filter("JSON Files", &["json"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path) {
+                Ok(json) => {
+                    if let Err(err) = self.import_properties_json(&json) {
+                        log::warn!("Failed to parse settings from {:?}: {}", path, err);
+                    }
+                }
+                Err(err) => {
+                    log::warn!("Failed to read settings from {:?}: {}", path, err);
+                }
+            }
+        }
     }
 }
 
-// Implement PartialEq for GameProperties to track changes
-impl PartialEq for GameProperties {
-    fn eq(&self, other: &Self) -> bool {
-        // Compare all relevant fields for proper change detection
-        self.display.run_in_window == other.display.run_in_window &&
-        self.display.start_out_maximized == other.display.start_out_maximized &&
-        self.display.throttle == other.display.throttle &&
-        self.display.video_mode == other.display.video_mode &&
-        self.display.rotation == other.display.rotation &&
-        self.display.flip_screen_left_right == other.display.flip_screen_left_right &&
-        self.display.flip_screen_upside_down == other.display.flip_screen_upside_down &&
-        self.display.enforce_aspect_ratio == other.display.enforce_aspect_ratio &&
-        self.display.use_non_integer_scaling == other.display.use_non_integer_scaling &&
-        self.display.stretch_only_x_axis == other.display.stretch_only_x_axis &&
-        self.display.stretch_only_y_axis == other.display.stretch_only_y_axis &&
-        self.display.auto_select_stretch_axis == other.display.auto_select_stretch_axis &&
-        self.display.overscan_on_targets == other.display.overscan_on_targets &&
-        self.display.horizontal_scale_factor == other.display.horizontal_scale_factor &&
-        self.display.vertical_scale_factor == other.display.vertical_scale_factor &&
-        self.display.brightness_correction == other.display.brightness_correction &&
-        self.display.contrast_correction == other.display.contrast_correction &&
-        self.display.gamma_correction == other.display.gamma_correction &&
-        self.display.pause_brightness == other.display.pause_brightness &&
-        self.display.auto_rotate_right == other.display.auto_rotate_right &&
-        self.display.auto_rotate_left == other.display.auto_rotate_left &&
-        self.screen.auto_frameskip == other.screen.auto_frameskip &&
-        self.screen.frameskip_value == other.screen.frameskip_value &&
-        self.screen.seconds_to_run == other.screen.seconds_to_run &&
-        self.screen.sleep_when_idle == other.screen.sleep_when_idle &&
-        self.screen.emulation_speed == other.screen.emulation_speed &&
-        self.screen.refresh_speed == other.screen.refresh_speed &&
-        self.screen.low_latency == other.screen.low_latency &&
-        self.sound.sample_rate == other.sound.sample_rate &&
-        self.sound.use_samples == other.sound.use_samples &&
-        self.sound.volume_attenuation == other.sound.volume_attenuation &&
-        // Core Configuration options
-        self.miscellaneous.write_config == other.miscellaneous.write_config &&
-        self.miscellaneous.auto_save == other.miscellaneous.auto_save &&
-        self.miscellaneous.rewind == other.miscellaneous.rewind &&
-        self.miscellaneous.exit_after == other.miscellaneous.exit_after &&
-        self.miscellaneous.bilinear == other.miscellaneous.bilinear &&
-        self.miscellaneous.burnin == other.miscellaneous.burnin &&
-        self.miscellaneous.crop == other.miscellaneous.crop &&
-        // Core Input options
-        self.miscellaneous.multi_keyboard == other.miscellaneous.multi_keyboard &&
-        self.miscellaneous.multi_mouse == other.miscellaneous.multi_mouse &&
-        self.miscellaneous.steady_key == other.miscellaneous.steady_key &&
-        self.miscellaneous.ui_active == other.miscellaneous.ui_active &&
-        self.miscellaneous.offscreen_reload == other.miscellaneous.offscreen_reload &&
-        self.miscellaneous.contradictory == other.miscellaneous.contradictory &&
-        self.miscellaneous.natural == other.miscellaneous.natural &&
-        // Core Debug options
-        self.miscellaneous.verbose == other.miscellaneous.verbose &&
-        self.miscellaneous.log == other.miscellaneous.log &&
-        self.miscellaneous.oslog == other.miscellaneous.oslog &&
-        self.miscellaneous.debug == other.miscellaneous.debug &&
-        self.miscellaneous.update_pause == other.miscellaneous.update_pause &&
-        self.miscellaneous.debuglog == other.miscellaneous.debuglog &&
-        self.miscellaneous.drc_c == other.miscellaneous.drc_c &&
-        self.miscellaneous.log_uml == other.miscellaneous.log_uml &&
-        self.miscellaneous.log_native == other.miscellaneous.log_native &&
-        self.miscellaneous.cheat == other.miscellaneous.cheat &&
-        self.miscellaneous.skip == other.miscellaneous.skip &&
-        self.miscellaneous.confirm == other.miscellaneous.confirm &&
-        self.miscellaneous.console == other.miscellaneous.console &&
-        self.miscellaneous.switchres == other.miscellaneous.switchres
+fn format_cli_token(token: &str) -> String {
+    if token.is_empty()
+        || token
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
+    {
+        let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{}\"", escaped)
+    } else {
+        token.to_string()
+    }
+}
+
+pub fn get_custom_cli_arg(custom_args: &str, flag: &str) -> String {
+    let tokens = GameProperties::split_custom_args(custom_args);
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == flag {
+            if i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
+                return tokens[i + 1].clone();
+            }
+            return String::new();
+        }
+        i += 1;
+    }
+    String::new()
+}
+
+pub fn upsert_custom_cli_arg(custom_args: &mut String, flag: &str, value: &str) {
+    let tokens = GameProperties::split_custom_args(custom_args);
+    let mut out = Vec::with_capacity(tokens.len() + 2);
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == flag {
+            i += 1;
+            if i < tokens.len() && !tokens[i].starts_with('-') {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+
+    let trimmed = value.trim();
+    if !trimmed.is_empty() {
+        out.push(flag.to_string());
+        out.push(trimmed.to_string());
+    }
+
+    *custom_args = out
+        .into_iter()
+        .map(|t| format_cli_token(&t))
+        .collect::<Vec<_>>()
+        .join(" ");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advanced_settings_export_import_round_trip_and_dirty_tracking() {
+        let config = AppConfig::default();
+        let mut dialog = AdvancedMameSettingsDialog::new(&config);
+        assert!(!dialog.is_dirty);
+
+        dialog.properties.display.video_mode = VideoMode::BGFX;
+        dialog.properties.advanced.bgfx_settings.screen_chains = "crt-geom".to_string();
+        dialog.properties.sound.sound_mode = SoundMode::PulseAudio;
+        dialog.properties.miscellaneous.exit_after = true;
+        dialog.properties.miscellaneous.crop = true;
+
+        let json = dialog.export_properties_json().expect("export json");
+
+        let mut target = AdvancedMameSettingsDialog::new(&config);
+        assert!(!target.is_dirty);
+        target.import_properties_json(&json).expect("import json");
+
+        assert!(target.is_dirty);
+        assert_eq!(target.properties, dialog.properties);
+        assert!(
+            target
+                .command_preview
+                .contains("-bgfx_screen_chains crt-geom")
+        );
+        assert!(target.command_preview.contains("-exit_after_playback"));
+        assert!(target.command_preview.contains("-artwork_crop"));
+    }
+
+    #[test]
+    fn upsert_custom_cli_arg_preserves_quotes_and_updates_to_mame_args() {
+        let mut props = GameProperties::default();
+        props.miscellaneous.custom_args = "-verbose -skip_gameinfo".to_string();
+
+        upsert_custom_cli_arg(
+            &mut props.miscellaneous.custom_args,
+            "-playback",
+            "/my dir/pac man.inp",
+        );
+        upsert_custom_cli_arg(
+            &mut props.miscellaneous.custom_args,
+            "-record",
+            "/tmp/out.inp",
+        );
+        upsert_custom_cli_arg(
+            &mut props.miscellaneous.custom_args,
+            "-debugscript",
+            "/path with space/dbg.txt",
+        );
+        upsert_custom_cli_arg(
+            &mut props.miscellaneous.custom_args,
+            "-autoboot_script",
+            "/lua/boot.lua",
+        );
+        upsert_custom_cli_arg(
+            &mut props.miscellaneous.custom_args,
+            "-bgfx_avi_name",
+            "/vid/out.avi",
+        );
+
+        assert_eq!(
+            get_custom_cli_arg(&props.miscellaneous.custom_args, "-playback"),
+            "/my dir/pac man.inp"
+        );
+        assert_eq!(
+            get_custom_cli_arg(&props.miscellaneous.custom_args, "-debugscript"),
+            "/path with space/dbg.txt"
+        );
+
+        let args = props.to_mame_args();
+        let pb_idx = args.iter().position(|a| a == "-playback").unwrap();
+        assert_eq!(args[pb_idx + 1], "/my dir/pac man.inp");
+        let dbg_idx = args.iter().position(|a| a == "-debugscript").unwrap();
+        assert_eq!(args[dbg_idx + 1], "/path with space/dbg.txt");
+
+        // Update existing and remove another
+        upsert_custom_cli_arg(
+            &mut props.miscellaneous.custom_args,
+            "-playback",
+            "/other/run.inp",
+        );
+        upsert_custom_cli_arg(&mut props.miscellaneous.custom_args, "-record", "");
+        assert_eq!(
+            get_custom_cli_arg(&props.miscellaneous.custom_args, "-playback"),
+            "/other/run.inp"
+        );
+        assert_eq!(
+            get_custom_cli_arg(&props.miscellaneous.custom_args, "-record"),
+            ""
+        );
+        let updated_args = props.to_mame_args();
+        assert!(!updated_args.contains(&"-record".to_string()));
+        assert!(updated_args.contains(&"-verbose".to_string()));
     }
 }

@@ -42,7 +42,7 @@ impl Sidebar {
                     && ui
                         .add(
                             egui::Button::new("✕")
-                                .fill(egui::Color32::from_rgba_premultiplied(255, 255, 255, 20))
+                                .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20))
                                 .min_size(egui::Vec2::splat(24.0)),
                         )
                         .clicked()
@@ -64,6 +64,7 @@ impl Sidebar {
             egui::ComboBox::from_id_salt("search_mode_combo")
                 .selected_text(match filter_settings.search_mode {
                     SearchMode::GameTitle => "🎯 Game Title",
+                    SearchMode::TitleOrRom => "🎯 Title / ROM",
                     SearchMode::Manufacturer => "🏭 Manufacturer",
                     SearchMode::RomFileName => "📁 ROM File Name",
                     SearchMode::Year => "📅 Year",
@@ -81,6 +82,11 @@ impl Sidebar {
                         &mut filter_settings.search_mode,
                         SearchMode::GameTitle,
                         "🎯 Game Title",
+                    );
+                    ui.selectable_value(
+                        &mut filter_settings.search_mode,
+                        SearchMode::TitleOrRom,
+                        "🎯 Title / ROM",
                     );
                     ui.selectable_value(
                         &mut filter_settings.search_mode,
@@ -622,5 +628,11 @@ impl Sidebar {
 
         ui.add_space(4.0);
         let _ = id;
+    }
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        Self::new()
     }
 }

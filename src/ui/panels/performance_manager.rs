@@ -41,7 +41,7 @@ impl PerformanceManager {
             enable_fps_limit: false,
             target_fps: 60,
             enable_low_quality_mode: false,
-            debug_info_visible: false,
+            debug_info_visible: true,
             performance_history: VecDeque::with_capacity(300), // 5 seconds at 60fps
             max_history_size: 300,
         }
@@ -170,6 +170,16 @@ impl PerformanceManager {
         self.debug_info_visible = !self.debug_info_visible;
     }
 
+    /// Set debug info visibility explicitly
+    pub fn set_debug_info_visible(&mut self, visible: bool) {
+        self.debug_info_visible = visible;
+    }
+
+    /// Check whether debug info is currently visible
+    pub fn is_debug_info_visible(&self) -> bool {
+        self.debug_info_visible
+    }
+
     /// Show debug information in UI
     pub fn show_debug_info(&mut self, ui: &mut egui::Ui) {
         if !self.debug_info_visible {
@@ -262,6 +272,12 @@ impl PerformanceManager {
     }
 }
 
+impl Default for PerformanceManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Performance statistics
 #[derive(Debug, Clone)]
 pub struct PerformanceStats {
@@ -281,4 +297,21 @@ pub struct MemoryStats {
     pub frame_times_len: usize,
     pub history_capacity: usize,
     pub history_len: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn performance_manager_defaults_debug_info_visible_and_supports_setter() {
+        let mut mgr = PerformanceManager::new();
+        assert!(mgr.is_debug_info_visible());
+
+        mgr.set_debug_info_visible(false);
+        assert!(!mgr.is_debug_info_visible());
+
+        mgr.toggle_debug_info();
+        assert!(mgr.is_debug_info_visible());
+    }
 }

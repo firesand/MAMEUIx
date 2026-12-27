@@ -10,7 +10,6 @@ BuildArch:      x86_64
 
 BuildRequires:  rust >= 1.85
 BuildRequires:  cargo >= 1.85
-BuildRequires:  gcc-c++
 BuildRequires:  pkgconfig
 BuildRequires:  libxcb-devel
 BuildRequires:  libxkbcommon-devel
@@ -19,7 +18,6 @@ BuildRequires:  libXcursor-devel
 BuildRequires:  libXi-devel
 BuildRequires:  libXinerama-devel
 BuildRequires:  libXrandr-devel
-BuildRequires:  cmake
 
 Requires:       mame >= 0.200
 Requires:       libX11

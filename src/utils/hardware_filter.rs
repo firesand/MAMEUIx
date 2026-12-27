@@ -75,8 +75,29 @@ impl HardwareFilter {
 
             // Check if this is a section header
             if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                current_section = Some(trimmed[1..trimmed.len() - 1].to_string());
+                let section_name = trimmed[1..trimmed.len() - 1].trim();
+                if section_name.is_empty()
+                    || section_name.eq_ignore_ascii_case("FOLDER_SETTINGS")
+                    || section_name.eq_ignore_ascii_case("ROOT_FOLDER")
+                {
+                    current_section = None;
+                } else {
+                    current_section = Some(section_name.to_string());
+                }
             } else if let Some(section) = &current_section {
+                // Skip MAMEUI folder metadata directives or key=value pairs
+                if trimmed.eq_ignore_ascii_case("RootFolderIcon")
+                    || trimmed.starts_with("RootFolderIcon ")
+                    || trimmed.starts_with("RootFolderIcon\t")
+                    || trimmed.eq_ignore_ascii_case("SubFolderIcon")
+                    || trimmed.starts_with("SubFolderIcon ")
+                    || trimmed.starts_with("SubFolderIcon\t")
+                    || trimmed.contains('=')
+                    || trimmed.chars().any(char::is_whitespace)
+                {
+                    continue;
+                }
+
                 // This is a game name under the current section
                 let game_name = trimmed.to_string();
 
@@ -221,7 +242,7 @@ impl HardwareFilter {
             Ok(filter) if filter.is_loaded() => Some(filter),
             Ok(_) => None,
             Err(err) => {
-                eprintln!("Failed to load hardware INI files: {err}");
+                log::warn!("Failed to load hardware INI files: {err}");
                 None
             }
         }
@@ -270,6 +291,12 @@ impl HardwareFilter {
     }
 }
 
+impl Default for HardwareFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GameHardware {
     pub cpus: Vec<String>,
@@ -307,5 +334,30 @@ mod tests {
         assert!(filter.game_uses_cpu("pacman", "z80")); // Case insensitive
         assert!(filter.game_uses_cpu("sf2", "68000"));
         assert!(!filter.game_uses_cpu("pacman", "68000"));
+    }
+
+    #[test]
+    fn skips_folder_settings_and_root_folder_headers() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        writeln!(temp_file, "[FOLDER_SETTINGS]").unwrap();
+        writeln!(temp_file, "RootFolderIcon mame").unwrap();
+        writeln!(temp_file, "SubFolderIcon folder").unwrap();
+        writeln!(temp_file).unwrap();
+        writeln!(temp_file, "[ROOT_FOLDER]").unwrap();
+        writeln!(temp_file, "should_not_be_added").unwrap();
+        writeln!(temp_file, "[Zilog Z80]").unwrap();
+        writeln!(temp_file, "RootFolderIcon mame").unwrap();
+        writeln!(temp_file, "pacman").unwrap();
+        writeln!(temp_file, "puckman").unwrap();
+
+        let filter =
+            HardwareFilter::load_from_ini_files(Some(temp_file.path()), None, None).unwrap();
+
+        assert_eq!(filter.cpu_count(), 1);
+        assert_eq!(filter.get_all_cpus(), vec!["Zilog Z80".to_string()]);
+        assert!(!filter.game_uses_cpu("RootFolderIcon mame", "FOLDER_SETTINGS"));
+        assert!(!filter.game_uses_cpu("should_not_be_added", "ROOT_FOLDER"));
+        assert!(filter.game_uses_cpu("pacman", "Zilog Z80"));
+        assert!(filter.game_uses_cpu("puckman", "Z80"));
     }
 }

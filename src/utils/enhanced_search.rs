@@ -1,26 +1,27 @@
 // src/utils/enhanced_search.rs
-// Enhanced search engine with fuzzy matching, full-text indexing, and regex caching
+// Fast in-memory search engine with rayon parallelism, fuzzy matching, and regex caching
 
 use crate::models::{Game, SearchMode};
+use crate::utils::hardware_filter::HardwareFilter;
 use anyhow::Result;
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
-use lazy_static::lazy_static;
-use regex::Regex;
+use rayon::prelude::*;
+use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use tantivy::schema::*;
-use tantivy::{Index, IndexWriter, TantivyDocument, collector::TopDocs, doc, query::QueryParser};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
-// Global regex cache for performance
-lazy_static! {
-    static ref REGEX_CACHE: Arc<Mutex<HashMap<String, Regex>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-}
+const MAX_REGEX_CACHE_ENTRIES: usize = 256;
+const PARALLEL_THRESHOLD: usize = 512;
 
-/// Configuration for search performance
+/// Global bounded regex cache (case-insensitive compiled regexes)
+static REGEX_CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Configuration for search behavior and limits
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
-    pub fuzzy_threshold: i64,     // Minimum fuzzy match score (0-100)
+    pub fuzzy_threshold: i64,     // Minimum fuzzy match score
     pub max_fuzzy_results: usize, // Maximum results for fuzzy search
     pub enable_fuzzy: bool,       // Enable/disable fuzzy search
     pub enable_fulltext: bool,    // Enable/disable full-text search
@@ -31,124 +32,45 @@ pub struct SearchConfig {
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
-            fuzzy_threshold: 30, // 30% minimum match
-            max_fuzzy_results: 100,
+            fuzzy_threshold: 30,
+            max_fuzzy_results: usize::MAX,
             enable_fuzzy: true,
             enable_fulltext: true,
-            enable_regex: false, // Disabled by default for security
-            fulltext_limit: 500,
+            enable_regex: true,
+            fulltext_limit: usize::MAX,
         }
     }
 }
 
-/// Enhanced search engine with multiple search strategies
-pub struct EnhancedSearchEngine {
-    // Fuzzy matching
-    fuzzy_matcher: SkimMatcherV2,
-
-    // Full-text search
-    fulltext_index: Option<Index>,
-    fulltext_schema: Option<Schema>,
-    query_parser: Option<QueryParser>,
-
-    // Search configuration
+/// Fast, thread-safe in-memory search engine replacing Tantivy
+pub struct SearchEngine {
     config: SearchConfig,
-
-    // Performance metrics
-    last_search_time: std::time::Instant,
+    fulltext_ready: bool,
+    last_search_duration: Duration,
     search_count: usize,
 }
 
-impl EnhancedSearchEngine {
-    /// Create new enhanced search engine
+/// Backward-compatible alias for legacy/M3 callers
+pub type EnhancedSearchEngine = SearchEngine;
+
+impl SearchEngine {
+    /// Create a new search engine with the given configuration
     pub fn new(config: SearchConfig) -> Self {
         Self {
-            fuzzy_matcher: SkimMatcherV2::default(),
-            fulltext_index: None,
-            fulltext_schema: None,
-            query_parser: None,
             config,
-            last_search_time: std::time::Instant::now(),
+            fulltext_ready: false,
+            last_search_duration: Duration::ZERO,
             search_count: 0,
         }
     }
 
-    /// Initialize full-text search index
-    pub fn initialize_fulltext_index(&mut self, games: &[Game]) -> Result<()> {
-        if !self.config.enable_fulltext {
-            return Ok(());
-        }
-
-        println!(
-            "Initializing full-text search index for {} games...",
-            games.len()
-        );
-        let start = std::time::Instant::now();
-
-        // Create schema
-        let mut schema_builder = Schema::builder();
-        let game_id = schema_builder.add_u64_field("game_id", STORED | INDEXED);
-        let title = schema_builder.add_text_field("title", TEXT | STORED);
-        let description = schema_builder.add_text_field("description", TEXT);
-        let manufacturer = schema_builder.add_text_field("manufacturer", TEXT);
-        let year = schema_builder.add_text_field("year", TEXT);
-        let category = schema_builder.add_text_field("category", TEXT);
-        let rom_name = schema_builder.add_text_field("rom_name", TEXT);
-        let controls = schema_builder.add_text_field("controls", TEXT);
-        let driver = schema_builder.add_text_field("driver", TEXT);
-
-        let schema = schema_builder.build();
-
-        // Create in-memory index for speed
-        let index = Index::create_in_ram(schema.clone());
-
-        // Create query parser for multiple fields
-        let query_parser = QueryParser::for_index(
-            &index,
-            vec![
-                title,
-                description,
-                manufacturer,
-                year,
-                category,
-                rom_name,
-                controls,
-                driver,
-            ],
-        );
-
-        // Index all games
-        let mut index_writer: IndexWriter = index.writer(50_000_000)?; // 50MB heap
-
-        for (idx, game) in games.iter().enumerate() {
-            let doc = doc!(
-                game_id => idx as u64,
-                title => game.description.clone(),
-                description => game.description.clone(),
-                manufacturer => game.manufacturer.clone(),
-                year => game.year.clone(),
-                category => game.category.clone(),
-                rom_name => game.name.clone(),
-                controls => game.controls.clone(),
-                driver => game.driver.clone(),
-            );
-            index_writer.add_document(doc)?;
-        }
-
-        index_writer.commit()?;
-
-        // Store everything
-        self.fulltext_index = Some(index);
-        self.fulltext_schema = Some(schema);
-        self.query_parser = Some(query_parser);
-
-        let elapsed = start.elapsed();
-        println!("Full-text index built in {:.2}s", elapsed.as_secs_f32());
-
+    /// O(1) readiness marker (in-memory search requires no upfront index build)
+    pub fn initialize_fulltext_index(&mut self, _games: &[Game]) -> Result<()> {
+        self.fulltext_ready = self.config.enable_fulltext;
         Ok(())
     }
 
-    /// Perform fuzzy search
+    /// Perform fuzzy search across games using rayon + SkimMatcherV2
     pub fn fuzzy_search(
         &self,
         games: &[Game],
@@ -159,214 +81,460 @@ impl EnhancedSearchEngine {
             return Vec::new();
         }
 
-        let mut results = Vec::new();
+        let indices: Vec<usize> = (0..games.len()).collect();
+        self.fuzzy_search_indices(games, &indices, query, search_mode)
+    }
 
-        for (idx, game) in games.iter().enumerate() {
-            let search_text = match search_mode {
-                SearchMode::GameTitle => &game.description,
-                SearchMode::Manufacturer => &game.manufacturer,
-                SearchMode::RomFileName => &game.name,
-                SearchMode::Year => &game.year,
-                SearchMode::Status => game.status.description(),
-                SearchMode::Cpu => &game.driver,
-                SearchMode::Device => &game.controls,
-                SearchMode::Sound => &game.category,
-                // Enhanced search modes should use enhanced_search() instead
+    fn fuzzy_search_indices(
+        &self,
+        games: &[Game],
+        indices: &[usize],
+        query: &str,
+        search_mode: &SearchMode,
+    ) -> Vec<(usize, i64)> {
+        if !self.config.enable_fuzzy || query.is_empty() || indices.is_empty() {
+            return Vec::new();
+        }
+
+        let threshold = self.config.fuzzy_threshold;
+
+        let score_game = |matcher: &SkimMatcherV2, idx: usize| -> Option<(usize, i64)> {
+            let game = games.get(idx)?;
+            let best_score = match search_mode {
+                SearchMode::GameTitle => matcher.fuzzy_match(&game.description, query),
+                SearchMode::TitleOrRom => {
+                    let desc_score = matcher.fuzzy_match(&game.description, query);
+                    let name_score = matcher.fuzzy_match(&game.name, query);
+                    match (desc_score, name_score) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    }
+                }
+                SearchMode::Manufacturer => matcher.fuzzy_match(&game.manufacturer, query),
+                SearchMode::RomFileName => matcher.fuzzy_match(&game.name, query),
+                SearchMode::Year => matcher.fuzzy_match(&game.year, query),
+                SearchMode::Status => matcher.fuzzy_match(game.status.description(), query),
+                SearchMode::Cpu => {
+                    let mut best = matcher.fuzzy_match(&game.driver, query);
+                    for cpu in &game.cpus {
+                        if let Some(s) = matcher.fuzzy_match(&cpu.name, query) {
+                            best = Some(best.map_or(s, |b| b.max(s)));
+                        }
+                    }
+                    best
+                }
+                SearchMode::Device => {
+                    let mut best = matcher.fuzzy_match(&game.controls, query);
+                    if let Some(s) = matcher.fuzzy_match(&game.driver, query) {
+                        best = Some(best.map_or(s, |b| b.max(s)));
+                    }
+                    best
+                }
+                SearchMode::Sound => {
+                    let mut best = matcher.fuzzy_match(&game.category, query);
+                    for chip in &game.audio_chips {
+                        if let Some(s) = matcher.fuzzy_match(&chip.name, query) {
+                            best = Some(best.map_or(s, |b| b.max(s)));
+                        }
+                    }
+                    best
+                }
                 SearchMode::FuzzySearch | SearchMode::FullText | SearchMode::Regex => {
-                    &game.description
+                    let desc_score = matcher.fuzzy_match(&game.description, query);
+                    let name_score = matcher.fuzzy_match(&game.name, query);
+                    match (desc_score, name_score) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    }
                 }
             };
 
-            if let Some(score) = self.fuzzy_matcher.fuzzy_match(search_text, query)
-                && score >= self.config.fuzzy_threshold
-            {
-                results.push((idx, score));
-            }
+            best_score.filter(|&s| s >= threshold).map(|s| (idx, s))
+        };
+
+        let mut results: Vec<(usize, i64)> = if indices.len() >= PARALLEL_THRESHOLD {
+            indices
+                .par_iter()
+                .map_init(SkimMatcherV2::default, |matcher, &idx| {
+                    score_game(matcher, idx)
+                })
+                .flatten()
+                .collect()
+        } else {
+            let matcher = SkimMatcherV2::default();
+            indices
+                .iter()
+                .filter_map(|&idx| score_game(&matcher, idx))
+                .collect()
+        };
+
+        results.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        if self.config.max_fuzzy_results < usize::MAX {
+            results.truncate(self.config.max_fuzzy_results);
         }
-
-        // Sort by score (highest first)
-        results.sort_by_key(|b| std::cmp::Reverse(b.1));
-
-        // Limit results
-        results.truncate(self.config.max_fuzzy_results);
 
         results
     }
 
-    /// Perform full-text search
-    pub fn fulltext_search(&self, query: &str) -> Result<Vec<usize>> {
-        if !self.config.enable_fulltext || query.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let index = match &self.fulltext_index {
-            Some(index) => index,
-            None => return Ok(Vec::new()),
-        };
-
-        let query_parser = match &self.query_parser {
-            Some(parser) => parser,
-            None => return Ok(Vec::new()),
-        };
-
-        let schema = match &self.fulltext_schema {
-            Some(schema) => schema,
-            None => return Ok(Vec::new()),
-        };
-
-        let game_id_field = schema.get_field("game_id").unwrap();
-
-        // Parse query and search
-        let query = query_parser.parse_query(query)?;
-        let reader = index.reader()?;
-
-        let searcher = reader.searcher();
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(self.config.fulltext_limit))?;
-
-        let mut results = Vec::new();
-        for (_score, doc_address) in top_docs {
-            if let Ok(retrieved_doc) = searcher.doc::<TantivyDocument>(doc_address)
-                && let Some(game_id_value) = retrieved_doc.get_first(game_id_field)
-                && let Some(game_id) = game_id_value.as_u64()
-            {
-                results.push(game_id as usize);
-            }
-        }
-
-        Ok(results)
+    /// Legacy compatibility stub (use `search_candidates` or `enhanced_search`)
+    pub fn fulltext_search(&self, _query: &str) -> Result<Vec<usize>> {
+        Ok(Vec::new())
     }
 
-    /// Perform regex search with caching
+    /// Perform full-text multi-term AND search across all game fields via rayon
+    pub fn fulltext_search_games(&self, games: &[Game], query: &str) -> Vec<usize> {
+        let indices: Vec<usize> = (0..games.len()).collect();
+        self.fulltext_search_indices(games, &indices, query)
+    }
+
+    fn fulltext_search_indices(
+        &self,
+        games: &[Game],
+        indices: &[usize],
+        query: &str,
+    ) -> Vec<usize> {
+        if !self.config.enable_fulltext || query.is_empty() || indices.is_empty() {
+            return Vec::new();
+        }
+
+        let terms: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+
+        let matches_all_terms = |idx: usize| -> bool {
+            let Some(game) = games.get(idx) else {
+                return false;
+            };
+            terms.iter().all(|term| Self::game_matches_term(game, term))
+        };
+
+        let mut results: Vec<usize> = if indices.len() >= PARALLEL_THRESHOLD {
+            indices
+                .par_iter()
+                .copied()
+                .filter(|&idx| matches_all_terms(idx))
+                .collect()
+        } else {
+            indices
+                .iter()
+                .copied()
+                .filter(|&idx| matches_all_terms(idx))
+                .collect()
+        };
+
+        if self.config.fulltext_limit < usize::MAX {
+            results.truncate(self.config.fulltext_limit);
+        }
+
+        results
+    }
+
+    fn game_matches_term(game: &Game, term_lower: &str) -> bool {
+        contains_ci(&game.name, term_lower)
+            || contains_ci(&game.description, term_lower)
+            || contains_ci(&game.manufacturer, term_lower)
+            || contains_ci(&game.year, term_lower)
+            || contains_ci(&game.driver, term_lower)
+            || contains_ci(&game.category, term_lower)
+            || contains_ci(&game.controls, term_lower)
+            || game
+                .cpus
+                .iter()
+                .any(|c| contains_ci(&c.name, term_lower) || contains_ci(&c.tag, term_lower))
+            || game
+                .audio_chips
+                .iter()
+                .any(|c| contains_ci(&c.name, term_lower) || contains_ci(&c.tag, term_lower))
+            || game
+                .software_lists
+                .iter()
+                .any(|s| contains_ci(s, term_lower))
+    }
+
+    /// Perform case-insensitive regex search with bounded caching.
+    /// Invalid partial regexes return empty results cleanly without panicking.
     pub fn regex_search(
         &self,
         games: &[Game],
         pattern: &str,
         search_mode: &SearchMode,
     ) -> Result<Vec<usize>> {
-        if !self.config.enable_regex || pattern.is_empty() {
+        if pattern.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !matches!(search_mode, SearchMode::Regex) && !self.config.enable_regex {
             return Ok(Vec::new());
         }
 
-        // Get or create cached regex
-        let regex = {
-            let mut cache = REGEX_CACHE.lock().unwrap();
-            if let Some(cached_regex) = cache.get(pattern) {
-                cached_regex.clone()
-            } else {
-                let new_regex = Regex::new(pattern)?;
-                cache.insert(pattern.to_string(), new_regex.clone());
-                new_regex
+        let indices: Vec<usize> = (0..games.len()).collect();
+        Ok(self.regex_search_indices(games, &indices, pattern, search_mode))
+    }
+
+    fn regex_search_indices(
+        &self,
+        games: &[Game],
+        indices: &[usize],
+        pattern: &str,
+        search_mode: &SearchMode,
+    ) -> Vec<usize> {
+        if pattern.is_empty() || indices.is_empty() {
+            return Vec::new();
+        }
+
+        let Some(regex) = Self::get_or_compile_regex(pattern) else {
+            return Vec::new();
+        };
+
+        let matches_regex = |idx: usize| -> bool {
+            let Some(game) = games.get(idx) else {
+                return false;
+            };
+            match search_mode {
+                SearchMode::GameTitle => regex.is_match(&game.description),
+                SearchMode::TitleOrRom => {
+                    regex.is_match(&game.description) || regex.is_match(&game.name)
+                }
+                SearchMode::Manufacturer => regex.is_match(&game.manufacturer),
+                SearchMode::RomFileName => regex.is_match(&game.name),
+                SearchMode::Year => regex.is_match(&game.year),
+                SearchMode::Status => regex.is_match(game.status.description()),
+                SearchMode::Cpu => {
+                    regex.is_match(&game.driver)
+                        || game
+                            .cpus
+                            .iter()
+                            .any(|c| regex.is_match(&c.name) || regex.is_match(&c.tag))
+                }
+                SearchMode::Device => {
+                    regex.is_match(&game.controls)
+                        || regex.is_match(&game.driver)
+                        || game
+                            .displays
+                            .iter()
+                            .any(|d| regex.is_match(&d.display_type) || regex.is_match(&d.tag))
+                }
+                SearchMode::Sound => {
+                    regex.is_match(&game.category)
+                        || game
+                            .audio_chips
+                            .iter()
+                            .any(|c| regex.is_match(&c.name) || regex.is_match(&c.tag))
+                }
+                SearchMode::FuzzySearch | SearchMode::FullText | SearchMode::Regex => {
+                    regex.is_match(&game.description) || regex.is_match(&game.name)
+                }
             }
         };
 
-        let mut results = Vec::new();
+        if indices.len() >= PARALLEL_THRESHOLD {
+            indices
+                .par_iter()
+                .copied()
+                .filter(|&idx| matches_regex(idx))
+                .collect()
+        } else {
+            indices
+                .iter()
+                .copied()
+                .filter(|&idx| matches_regex(idx))
+                .collect()
+        }
+    }
 
-        for (idx, game) in games.iter().enumerate() {
-            let search_text = match search_mode {
-                SearchMode::GameTitle => &game.description,
-                SearchMode::Manufacturer => &game.manufacturer,
-                SearchMode::RomFileName => &game.name,
-                SearchMode::Year => &game.year,
-                SearchMode::Status => game.status.description(),
-                SearchMode::Cpu => &game.driver,
-                SearchMode::Device => &game.controls,
-                SearchMode::Sound => &game.category,
-                // Enhanced search modes should use enhanced_search() instead
-                SearchMode::FuzzySearch | SearchMode::FullText | SearchMode::Regex => {
-                    &game.description
-                }
-            };
-
-            if regex.is_match(search_text) {
-                results.push(idx);
+    fn get_or_compile_regex(pattern: &str) -> Option<Regex> {
+        {
+            let cache = REGEX_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.get(pattern) {
+                return Some(cached.clone());
             }
         }
 
-        Ok(results)
+        let compiled = RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+            .ok()?;
+
+        let mut cache = REGEX_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= MAX_REGEX_CACHE_ENTRIES
+            && !cache.contains_key(pattern)
+            && let Some(evict_key) = cache.keys().next().cloned()
+        {
+            cache.remove(&evict_key);
+        }
+        cache.insert(pattern.to_string(), compiled.clone());
+        Some(compiled)
     }
 
-    /// Combined search using multiple strategies
+    /// Scoped search over optional candidate subset with optional HardwareFilter
+    pub fn search_candidates(
+        &mut self,
+        games: &[Game],
+        candidates: Option<&[usize]>,
+        query: &str,
+        search_mode: &SearchMode,
+        hardware_filter: Option<&HardwareFilter>,
+    ) -> Vec<usize> {
+        let started = Instant::now();
+        self.search_count += 1;
+
+        let owned_all: Vec<usize>;
+        let active_indices: &[usize] = match candidates {
+            Some(slice) => slice,
+            None => {
+                owned_all = (0..games.len()).collect();
+                &owned_all
+            }
+        };
+
+        if query.is_empty() {
+            self.last_search_duration = started.elapsed();
+            return active_indices.to_vec();
+        }
+
+        let results = match search_mode {
+            SearchMode::FuzzySearch => self
+                .fuzzy_search_indices(games, active_indices, query, search_mode)
+                .into_iter()
+                .map(|(idx, _)| idx)
+                .collect(),
+            SearchMode::FullText => self.fulltext_search_indices(games, active_indices, query),
+            SearchMode::Regex => {
+                self.regex_search_indices(games, active_indices, query, search_mode)
+            }
+            SearchMode::GameTitle
+            | SearchMode::TitleOrRom
+            | SearchMode::Manufacturer
+            | SearchMode::RomFileName
+            | SearchMode::Year
+            | SearchMode::Status
+            | SearchMode::Cpu
+            | SearchMode::Device
+            | SearchMode::Sound => {
+                let query_lower = query.to_lowercase();
+                let matches_scoped = |idx: usize| -> bool {
+                    let Some(game) = games.get(idx) else {
+                        return false;
+                    };
+                    match search_mode {
+                        SearchMode::GameTitle => contains_ci(&game.description, &query_lower),
+                        SearchMode::TitleOrRom => {
+                            contains_ci(&game.description, &query_lower)
+                                || contains_ci(&game.name, &query_lower)
+                        }
+                        SearchMode::Manufacturer => contains_ci(&game.manufacturer, &query_lower),
+                        SearchMode::RomFileName => contains_ci(&game.name, &query_lower),
+                        SearchMode::Year => contains_ci(&game.year, &query_lower),
+                        SearchMode::Status => contains_ci(game.status.description(), &query_lower),
+                        SearchMode::Cpu => {
+                            hardware_filter.is_some_and(|hw| hw.game_uses_cpu(&game.name, query))
+                                || game.cpus.iter().any(|c| {
+                                    contains_ci(&c.name, &query_lower)
+                                        || contains_ci(&c.tag, &query_lower)
+                                })
+                        }
+                        SearchMode::Sound => {
+                            hardware_filter.is_some_and(|hw| hw.game_uses_sound(&game.name, query))
+                                || game.audio_chips.iter().any(|c| {
+                                    contains_ci(&c.name, &query_lower)
+                                        || contains_ci(&c.tag, &query_lower)
+                                })
+                        }
+                        SearchMode::Device => {
+                            hardware_filter.is_some_and(|hw| hw.game_uses_device(&game.name, query))
+                                || contains_ci(&game.controls, &query_lower)
+                                || contains_ci(&game.driver, &query_lower)
+                                || game.displays.iter().any(|d| {
+                                    contains_ci(&d.display_type, &query_lower)
+                                        || contains_ci(&d.tag, &query_lower)
+                                })
+                                || game
+                                    .software_lists
+                                    .iter()
+                                    .any(|s| contains_ci(s, &query_lower))
+                        }
+                        _ => false,
+                    }
+                };
+
+                if active_indices.len() >= PARALLEL_THRESHOLD {
+                    active_indices
+                        .par_iter()
+                        .copied()
+                        .filter(|&idx| matches_scoped(idx))
+                        .collect()
+                } else {
+                    active_indices
+                        .iter()
+                        .copied()
+                        .filter(|&idx| matches_scoped(idx))
+                        .collect()
+                }
+            }
+        };
+
+        self.last_search_duration = started.elapsed();
+        results
+    }
+
+    /// Backward-compatible scoped search without external HardwareFilter
     pub fn enhanced_search(
         &mut self,
         games: &[Game],
         query: &str,
         search_mode: &SearchMode,
     ) -> Result<Vec<usize>> {
-        self.search_count += 1;
-        self.last_search_time = std::time::Instant::now();
-
-        let mut all_results = Vec::new();
-        let mut result_scores: HashMap<usize, f64> = HashMap::new();
-
-        // 1. Fuzzy search (gives scores)
-        if self.config.enable_fuzzy {
-            let fuzzy_results = self.fuzzy_search(games, query, search_mode);
-            for (idx, score) in fuzzy_results {
-                let normalized_score = (score as f64) / 100.0; // Normalize to 0-1
-                result_scores.insert(idx, normalized_score * 0.4); // 40% weight for fuzzy
-                if !all_results.contains(&idx) {
-                    all_results.push(idx);
-                }
-            }
+        if query.is_empty() {
+            self.search_count += 1;
+            self.last_search_duration = Duration::ZERO;
+            return Ok(Vec::new());
         }
+        Ok(self.search_candidates(games, None, query, search_mode, None))
+    }
 
-        // 2. Full-text search
-        if self.config.enable_fulltext
-            && let Ok(fulltext_results) = self.fulltext_search(query)
-        {
-            for idx in fulltext_results {
-                let current_score = result_scores.get(&idx).unwrap_or(&0.0);
-                result_scores.insert(idx, current_score + 0.6); // 60% weight for full-text
-                if !all_results.contains(&idx) {
-                    all_results.push(idx);
-                }
-            }
+    /// Scoped search with optional HardwareFilter
+    pub fn enhanced_search_with_hardware(
+        &mut self,
+        games: &[Game],
+        query: &str,
+        search_mode: &SearchMode,
+        hardware_filter: Option<&HardwareFilter>,
+    ) -> Result<Vec<usize>> {
+        if query.is_empty() {
+            self.search_count += 1;
+            self.last_search_duration = Duration::ZERO;
+            return Ok(Vec::new());
         }
-
-        // 3. Regex search (if enabled)
-        if self.config.enable_regex
-            && (query.contains(".*") || query.contains("^") || query.contains("$"))
-            && let Ok(regex_results) = self.regex_search(games, query, search_mode)
-        {
-            for idx in regex_results {
-                let current_score = result_scores.get(&idx).unwrap_or(&0.0);
-                result_scores.insert(idx, current_score + 0.8); // High weight for regex matches
-                if !all_results.contains(&idx) {
-                    all_results.push(idx);
-                }
-            }
-        }
-
-        // Sort by combined score (highest first)
-        all_results.sort_by(|a, b| {
-            let score_a = result_scores.get(a).unwrap_or(&0.0);
-            let score_b = result_scores.get(b).unwrap_or(&0.0);
-            score_b
-                .partial_cmp(score_a)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        Ok(all_results)
+        Ok(self.search_candidates(games, None, query, search_mode, hardware_filter))
     }
 
     /// Get search performance stats
     pub fn get_stats(&self) -> SearchStats {
+        let regex_cache_size = REGEX_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+
         SearchStats {
             total_searches: self.search_count,
-            last_search_duration: self.last_search_time.elapsed(),
-            fulltext_enabled: self.fulltext_index.is_some(),
+            last_search_duration: self.last_search_duration,
+            fulltext_enabled: self.config.enable_fulltext || self.fulltext_ready,
             fuzzy_enabled: self.config.enable_fuzzy,
             regex_enabled: self.config.enable_regex,
-            regex_cache_size: {
-                let cache = REGEX_CACHE.lock().unwrap();
-                cache.len()
-            },
+            regex_cache_size,
         }
     }
 
     /// Clear regex cache (for memory management)
     pub fn clear_regex_cache() {
-        let mut cache = REGEX_CACHE.lock().unwrap();
+        let mut cache = REGEX_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.clear();
     }
 
@@ -376,13 +544,256 @@ impl EnhancedSearchEngine {
     }
 }
 
+/// Fast case-insensitive substring check (`needle_lower` must already be lowercase)
+#[inline]
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() && haystack.is_ascii() && needle_lower.is_ascii() {
+        return false;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let needle_bytes = needle_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(needle_bytes.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_bytes));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 /// Search performance statistics
 #[derive(Debug, Clone)]
 pub struct SearchStats {
     pub total_searches: usize,
-    pub last_search_duration: std::time::Duration,
+    pub last_search_duration: Duration,
     pub fulltext_enabled: bool,
     pub fuzzy_enabled: bool,
     pub regex_enabled: bool,
     pub regex_cache_size: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ChipInfo, DisplayInfo, RomStatus};
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    fn make_game(name: &str, desc: &str, mfr: &str, year: &str) -> Game {
+        Game {
+            name: name.to_string(),
+            description: desc.to_string(),
+            manufacturer: mfr.to_string(),
+            year: year.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scoped_modes_match_only_target_field() {
+        let mut engine = SearchEngine::new(SearchConfig::default());
+        let mut g1 = make_game("a_tribute", "A Namco 1985 Tribute", "Bootleg Corp", "1990");
+        g1.status = RomStatus::Missing;
+        let mut g2 = make_game("z_pac", "Z Pac", "Namco", "1980");
+        g2.status = RomStatus::Available;
+        let games = vec![g1, g2];
+
+        // Manufacturer must NOT match description "A Namco 1985 Tribute"
+        let mfr_hits = engine
+            .enhanced_search(&games, "namco", &SearchMode::Manufacturer)
+            .unwrap();
+        assert_eq!(mfr_hits, vec![1]);
+
+        // Year must NOT match description "1985"
+        let year_hits = engine
+            .enhanced_search(&games, "1985", &SearchMode::Year)
+            .unwrap();
+        assert!(year_hits.is_empty());
+        let year_hits_1980 = engine
+            .enhanced_search(&games, "1980", &SearchMode::Year)
+            .unwrap();
+        assert_eq!(year_hits_1980, vec![1]);
+
+        // RomFileName must NOT match description
+        let rom_hits = engine
+            .enhanced_search(&games, "tribute", &SearchMode::RomFileName)
+            .unwrap();
+        assert_eq!(rom_hits, vec![0]);
+
+        // Status matches RomStatus::description()
+        let status_hits = engine
+            .enhanced_search(&games, "available", &SearchMode::Status)
+            .unwrap();
+        assert_eq!(status_hits, vec![1]);
+    }
+
+    #[test]
+    fn cpu_sound_device_match_listxml_chips_and_hardware_filter() {
+        let mut engine = SearchEngine::new(SearchConfig::default());
+
+        let mut g_z80 = make_game("z_z80", "Zeta Game", "Namco", "1982");
+        g_z80.cpus.push(ChipInfo {
+            chip_type: "cpu".to_string(),
+            tag: "maincpu".to_string(),
+            name: "Zilog Z80".to_string(),
+            clock: Some(3_072_000),
+        });
+        g_z80.audio_chips.push(ChipInfo {
+            chip_type: "audio".to_string(),
+            tag: "namco".to_string(),
+            name: "Namco WSG".to_string(),
+            clock: Some(96_000),
+        });
+        g_z80.displays.push(DisplayInfo {
+            tag: "screen".to_string(),
+            display_type: "vector".to_string(),
+            ..Default::default()
+        });
+
+        let mut g_68k = make_game("a_other", "Alpha 68000", "Capcom", "1989");
+        g_68k.cpus.push(ChipInfo {
+            chip_type: "cpu".to_string(),
+            tag: "maincpu".to_string(),
+            name: "Motorola 68000".to_string(),
+            clock: Some(10_000_000),
+        });
+
+        let g_ini_only = make_game("pacman", "Pac-Man", "Namco", "1980");
+
+        let games = vec![g_z80, g_68k, g_ini_only];
+
+        // Without HardwareFilter: matches -listxml chips
+        assert_eq!(
+            engine.search_candidates(&games, None, "z80", &SearchMode::Cpu, None),
+            vec![0]
+        );
+        assert_eq!(
+            engine.search_candidates(&games, None, "wsg", &SearchMode::Sound, None),
+            vec![0]
+        );
+        assert_eq!(
+            engine.search_candidates(&games, None, "vector", &SearchMode::Device, None),
+            vec![0]
+        );
+
+        // With HardwareFilter INI: matches both INI games and -listxml chips
+        let mut cpu_ini = NamedTempFile::new().unwrap();
+        writeln!(cpu_ini, "[Zilog Z80]\npacman").unwrap();
+        let hw = HardwareFilter::load_from_ini_files(Some(cpu_ini.path()), None, None).unwrap();
+
+        let combined = engine.search_candidates(&games, None, "z80", &SearchMode::Cpu, Some(&hw));
+        assert_eq!(combined, vec![0, 2]);
+    }
+
+    #[test]
+    fn fulltext_exceeds_500_docs_and_supports_multi_term_and() {
+        let mut engine = SearchEngine::new(SearchConfig::default());
+        let games: Vec<Game> = (0..650)
+            .map(|i| {
+                make_game(
+                    &format!("g{i:03}"),
+                    &format!("Arcade {i:03}"),
+                    if i % 2 == 0 { "Namco" } else { "Capcom" },
+                    "1985",
+                )
+            })
+            .collect();
+
+        let all_arcade = engine
+            .enhanced_search(&games, "Arcade", &SearchMode::FullText)
+            .unwrap();
+        assert_eq!(all_arcade.len(), 650);
+
+        let specific = engine
+            .enhanced_search(&games, "Namco 648", &SearchMode::FullText)
+            .unwrap();
+        assert_eq!(specific, vec![648]);
+    }
+
+    #[test]
+    fn regex_search_always_enabled_and_handles_invalid_patterns_cleanly() {
+        SearchEngine::clear_regex_cache();
+        let mut engine = SearchEngine::new(SearchConfig {
+            enable_regex: false, // Even if disabled in config, SearchMode::Regex must work
+            ..SearchConfig::default()
+        });
+        let games = vec![
+            make_game("pacman", "Pac-Man (Midway)", "Namco", "1980"),
+            make_game("galaga", "Galaga", "Namco", "1981"),
+        ];
+
+        // Plain literal regex without .* ^ $ still works
+        let plain_hits = engine
+            .enhanced_search(&games, "pac-man", &SearchMode::Regex)
+            .unwrap();
+        assert_eq!(plain_hits, vec![0]);
+
+        let regex_hits = engine
+            .enhanced_search(&games, r"^pac.*midway\)$", &SearchMode::Regex)
+            .unwrap();
+        assert_eq!(regex_hits, vec![0]);
+        assert!(engine.get_stats().regex_cache_size >= 2);
+
+        // Invalid partial regex must not panic and must not fall back to substring
+        let games_with_bracket = vec![make_game("brk", "Game [unclosed", "Test", "1990")];
+        let invalid_hits = engine
+            .enhanced_search(&games_with_bracket, "[unclosed", &SearchMode::Regex)
+            .unwrap();
+        assert!(invalid_hits.is_empty());
+
+        // Bounded regex cache eviction test
+        SearchEngine::clear_regex_cache();
+        for i in 0..(MAX_REGEX_CACHE_ENTRIES + 10) {
+            let pat = format!("pat_{i}");
+            let _ = engine.enhanced_search(&games, &pat, &SearchMode::Regex);
+        }
+        assert!(engine.get_stats().regex_cache_size <= MAX_REGEX_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn fuzzy_search_filters_candidates_and_sorts_by_score() {
+        let mut engine = SearchEngine::new(SearchConfig::default());
+        let games = vec![
+            make_game("galaga", "Galaga", "Namco", "1981"),
+            make_game("pacman", "Pac-Man", "Namco", "1980"),
+            make_game("puckman", "Puck Man", "Namco", "1980"),
+        ];
+
+        let hits = engine.search_candidates(
+            &games,
+            Some(&[0, 1]),
+            "pcmn",
+            &SearchMode::FuzzySearch,
+            None,
+        );
+        assert_eq!(hits, vec![1]);
+    }
+
+    #[test]
+    fn title_or_rom_matches_rom_name_and_description_while_game_title_matches_description_only() {
+        let mut engine = SearchEngine::new(SearchConfig::default());
+        let games = vec![
+            make_game("pacman", "Pac-Man (Midway)", "Namco", "1980"),
+            make_game("puckman", "Puck Man (Japan set 1)", "Namco", "1980"),
+        ];
+
+        // GameTitle searches description only: "pacman" does not match "Pac-Man (Midway)"
+        let title_only = engine
+            .enhanced_search(&games, "pacman", &SearchMode::GameTitle)
+            .unwrap();
+        assert!(title_only.is_empty());
+
+        // TitleOrRom matches both ROM set name ("pacman") and description ("Midway")
+        let rom_match = engine
+            .enhanced_search(&games, "pacman", &SearchMode::TitleOrRom)
+            .unwrap();
+        assert_eq!(rom_match, vec![0]);
+
+        let desc_match = engine
+            .enhanced_search(&games, "midway", &SearchMode::TitleOrRom)
+            .unwrap();
+        assert_eq!(desc_match, vec![0]);
+    }
 }

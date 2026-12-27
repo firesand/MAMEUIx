@@ -2,7 +2,11 @@
 // Modern list view implementation matching the mockup design
 
 use crate::models::{
-    FilterCategory, FilterSettings, Game, GameIndex, RomSetType, RomStatus, SortColumn,
+    FilterCategory, FilterSettings, Game, GameIndex, GameListColors, RomSetType, RomStatus,
+    SortColumn,
+};
+use crate::ui::panels::game_list::{
+    contrast_text_colors, ensure_contrast, is_light_color, resolve_clone_text_color,
 };
 use crate::utils::hardware_filter::HardwareFilter;
 use eframe::egui;
@@ -14,52 +18,19 @@ use std::time::Instant;
 pub struct AnimationState {
     start_time: Instant,
     duration: f32,
-    from: f32,
-    to: f32,
 }
 
 impl AnimationState {
-    fn new(duration: f32, from: f32, to: f32) -> Self {
-        Self {
-            start_time: Instant::now(),
-            duration,
-            from,
-            to,
-        }
-    }
-
-    fn value(&self) -> f32 {
-        let elapsed = self.start_time.elapsed().as_secs_f32();
-        let t = (elapsed / self.duration).min(1.0);
-
-        // Ease-out cubic
-        let t = 1.0 - (1.0 - t).powi(3);
-
-        self.from + (self.to - self.from) * t
-    }
-
     fn is_finished(&self) -> bool {
         self.start_time.elapsed().as_secs_f32() >= self.duration
     }
 }
 
 /// State management for the list view
+#[derive(Default)]
 pub struct ListViewState {
     expansion_animations: HashMap<String, AnimationState>,
     hovered_item: Option<String>,
-    selected_item: Option<String>,
-    scroll_position: f32,
-}
-
-impl Default for ListViewState {
-    fn default() -> Self {
-        Self {
-            expansion_animations: HashMap::new(),
-            hovered_item: None,
-            selected_item: None,
-            scroll_position: 0.0,
-        }
-    }
 }
 
 /// Modern list view widget for games
@@ -76,6 +47,9 @@ pub struct GameListView {
     // Sorting
     sort_column: SortColumn,
     sort_ascending: bool,
+
+    // Clone text color override
+    clone_color: Option<[f32; 3]>,
 }
 
 impl GameListView {
@@ -89,7 +63,12 @@ impl GameListView {
             last_search_text: String::new(),
             sort_column: SortColumn::Name,
             sort_ascending: true,
+            clone_color: None,
         }
+    }
+
+    pub fn set_clone_color(&mut self, color: Option<[f32; 3]>) {
+        self.clone_color = color;
     }
 
     pub fn invalidate_cache(&mut self) {
@@ -131,16 +110,19 @@ impl GameListView {
         hardware_filter: Option<&HardwareFilter>, // Placeholder for hardware filter
         _has_catver: bool,
         pre_filtered_indices: Option<&[usize]>,
-        _theme_colors: Option<&crate::models::GameListColors>,
+        theme_colors: Option<&GameListColors>,
     ) -> (bool, Option<String>, bool) {
         let mut double_clicked = false;
         let mut favorite_toggled = None;
         let mut properties_requested = false;
 
-        // Apply dark theme colors
-        ui.style_mut().visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(15, 15, 15);
-        ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 26, 26);
-        ui.style_mut().visuals.widgets.hovered.bg_fill = Color32::from_rgb(34, 34, 34);
+        let colors = theme_colors.cloned().unwrap_or_default();
+        let (_, secondary_text) = contrast_text_colors(colors.row_bg_even);
+
+        // Apply theme-aware widget fills
+        ui.style_mut().visuals.widgets.noninteractive.bg_fill = colors.header_bg;
+        ui.style_mut().visuals.widgets.inactive.bg_fill = colors.row_bg_even;
+        ui.style_mut().visuals.widgets.hovered.bg_fill = colors.row_bg_odd;
         ui.style_mut().animation_time = 0.15;
 
         // Check if filter changed
@@ -181,13 +163,13 @@ impl GameListView {
                         filtered_count, total_count
                     ))
                     .size(12.0)
-                    .color(Color32::from_rgb(136, 136, 136)),
+                    .color(secondary_text),
                 );
             } else {
                 ui.label(
                     RichText::new(format!("Showing {} games", total_count))
                         .size(12.0)
-                        .color(Color32::from_rgb(136, 136, 136)),
+                        .color(secondary_text),
                 );
             }
         });
@@ -207,28 +189,6 @@ impl GameListView {
         // Virtual scrolling implementation
         let item_height = 80.0; // Height of each item including spacing
         let clone_item_height = 64.0; // Height of clone items
-
-        // Calculate total height considering expanded items
-        let mut total_height = 0.0;
-        let mut item_positions = Vec::new();
-
-        for &game_idx in &self.filtered_indices_cache {
-            if let Some(game) = games.get(game_idx) {
-                item_positions.push((game_idx, total_height, false)); // (index, y_position, is_clone)
-                total_height += item_height;
-
-                // Add height for clones if expanded
-                let is_expanded = expanded_parents.get(&game.name).copied().unwrap_or(false)
-                    || filters.auto_expand_clones;
-                if is_expanded
-                    && !game.is_clone
-                    && let Some(index) = game_index
-                {
-                    let clone_count = index.get_clones(&game.name).len();
-                    total_height += clone_count as f32 * clone_item_height;
-                }
-            }
-        }
 
         // Main scroll area with virtual scrolling
         let mut scroll_target = self.scroll_to_row.take();
@@ -273,6 +233,7 @@ impl GameListView {
                                             ui,
                                             game,
                                             game_idx,
+                                            row,
                                             games,
                                             selected,
                                             expanded_parents,
@@ -282,6 +243,7 @@ impl GameListView {
                                             game_index,
                                             default_icon,
                                             game_stats,
+                                            &colors,
                                         );
 
                                     if clicked {
@@ -303,7 +265,7 @@ impl GameListView {
                                     && !game.is_clone
                                     && let Some(index) = game_index
                                 {
-                                    for clone_idx in index.get_clones(&game.name) {
+                                    for &clone_idx in index.get_clone_indices(&game.name) {
                                         if let Some(clone_game) = games.get(clone_idx) {
                                             // Allocate space for clone
                                             let (clone_rect, _) = ui.allocate_exact_size(
@@ -328,6 +290,7 @@ impl GameListView {
                                                             icons,
                                                             show_icons,
                                                             default_icon,
+                                                            &colors,
                                                         );
 
                                                         if clone_clicked {
@@ -357,11 +320,13 @@ impl GameListView {
     }
 
     /// Render a single game item
+    #[allow(clippy::too_many_arguments)]
     fn render_game_item(
         &mut self,
         ui: &mut Ui,
         game: &Game,
         game_idx: usize,
+        row_idx: usize,
         _games: &[Game],
         selected: &mut Option<usize>,
         expanded_parents: &mut HashMap<String, bool>,
@@ -371,6 +336,7 @@ impl GameListView {
         game_index: Option<&GameIndex>,
         default_icon: Option<&egui::TextureHandle>,
         _game_stats: &HashMap<String, crate::models::GameStats>,
+        colors: &GameListColors,
     ) -> (bool, Option<String>, bool) {
         let mut double_clicked = false;
         let mut favorite_toggled = None;
@@ -384,37 +350,44 @@ impl GameListView {
         let available_width = ui.available_width();
         let item_height = 72.0;
 
-        // Calculate expansion height for clones
-        let clone_count = if let Some(index) = game_index {
-            index.get_clones(&game.name).len()
+        let clone_count = game_index.map_or(0, |index| index.clone_count(&game.name));
+
+        let card_bg = if is_selected {
+            colors.row_bg_selected
+        } else if row_idx.is_multiple_of(2) {
+            colors.row_bg_even
         } else {
-            0
+            colors.row_bg_odd
+        };
+        let (primary_text, secondary_text) = contrast_text_colors(card_bg);
+        let title_color = if game.is_clone {
+            resolve_clone_text_color(self.clone_color, colors, card_bg)
+        } else {
+            primary_text
+        };
+
+        let border_color = if is_selected {
+            Color32::from_rgb(74, 158, 255)
+        } else {
+            Color32::from_rgb(
+                colors.row_separator.r(),
+                colors.row_separator.g(),
+                colors.row_separator.b(),
+            )
+            .gamma_multiply(0.35)
         };
 
         // Create frame for the game item
         let frame = egui::Frame::NONE
-            .fill(if is_selected {
-                Color32::from_rgb(26, 63, 95)
-            } else if is_hovered {
-                Color32::from_rgb(34, 34, 34)
-            } else {
-                Color32::from_rgb(26, 26, 26)
-            })
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                if is_selected {
-                    Color32::from_rgb(74, 158, 255)
-                } else {
-                    Color32::from_rgb(51, 51, 51)
-                },
-            ))
+            .fill(card_bg)
+            .stroke(egui::Stroke::new(1.0_f32, border_color))
             .corner_radius(8.0)
             .shadow(if is_hovered || is_selected {
                 egui::epaint::Shadow {
                     offset: [0, 2],
                     blur: 4,
                     spread: 0,
-                    color: Color32::from_rgba_premultiplied(0, 0, 0, 80),
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 80),
                 }
             } else {
                 egui::epaint::Shadow::default()
@@ -422,31 +395,30 @@ impl GameListView {
 
         // Make the entire frame interactive
         let _frame_response = frame.show(ui, |ui| {
-            // Create an invisible interactive area that covers the entire item
             let item_response = ui.allocate_response(
                 Vec2::new(available_width - 16.0, item_height),
                 Sense::click(),
             );
+            if is_hovered {
+                ui.painter()
+                    .rect_filled(item_response.rect, 8.0, colors.row_bg_hover);
+            }
 
             // Draw content on top of the interactive area
             ui.scope_builder(egui::UiBuilder::new().max_rect(item_response.rect), |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
 
-                    // Fixed width for expand arrow area (always allocate same space)
                     let arrow_width = 24.0;
                     let arrow_rect = ui.allocate_space(Vec2::new(arrow_width, 20.0)).1;
 
-                    // Only draw arrow if this is a parent with clones
                     if clone_count > 0 && !game.is_clone {
                         let arrow = if is_expanded { "▼" } else { "▶" };
                         let arrow_response = ui
                             .scope_builder(egui::UiBuilder::new().max_rect(arrow_rect), |ui| {
                                 ui.add(
                                     egui::Button::new(
-                                        RichText::new(arrow)
-                                            .color(Color32::from_rgb(150, 150, 150))
-                                            .size(14.0),
+                                        RichText::new(arrow).color(secondary_text).size(14.0),
                                     )
                                     .fill(Color32::TRANSPARENT)
                                     .stroke(egui::Stroke::NONE)
@@ -467,11 +439,9 @@ impl GameListView {
                     let preview_size = Vec2::new(64.0, 48.0);
                     let preview_rect = ui.allocate_space(preview_size).1;
 
-                    // Background for preview
                     ui.painter()
-                        .rect_filled(preview_rect, 4.0, Color32::from_rgb(34, 34, 34));
+                        .rect_filled(preview_rect, 4.0, colors.header_bg);
 
-                    // Icon or placeholder
                     if show_icons {
                         if let Some(texture) = icons.get(&game.name).or(default_icon) {
                             ui.scope_builder(egui::UiBuilder::new().max_rect(preview_rect), |ui| {
@@ -484,23 +454,21 @@ impl GameListView {
                                 });
                             });
                         } else {
-                            // Emoji placeholder
                             ui.painter().text(
                                 preview_rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 "🎮",
                                 FontId::proportional(24.0),
-                                Color32::WHITE,
+                                primary_text,
                             );
                         }
                     } else {
-                        // Just emoji if no icons
                         ui.painter().text(
                             preview_rect.center(),
                             egui::Align2::CENTER_CENTER,
                             "🎮",
                             FontId::proportional(24.0),
-                            Color32::WHITE,
+                            primary_text,
                         );
                     }
 
@@ -515,15 +483,15 @@ impl GameListView {
                             ui.label(
                                 RichText::new(&game.description)
                                     .size(16.0)
-                                    .color(Color32::from_rgb(224, 224, 224))
+                                    .color(title_color)
                                     .strong(),
                             );
 
-                            // Parent badge
                             if clone_count > 0 && !game.is_clone {
                                 ui.add_space(8.0);
+                                let badge_bg = Color32::from_rgb(42, 63, 95);
                                 egui::Frame::NONE
-                                    .fill(Color32::from_rgb(42, 63, 95))
+                                    .fill(badge_bg)
                                     .corner_radius(4.0)
                                     .inner_margin(6.0)
                                     .show(ui, |ui| {
@@ -542,13 +510,13 @@ impl GameListView {
                             ui.label(
                                 RichText::new(format!("{} • {}", game.manufacturer, game.year))
                                     .size(13.0)
-                                    .color(Color32::from_rgb(136, 136, 136)),
+                                    .color(secondary_text),
                             );
                             if !game.category.is_empty() {
                                 ui.label(
                                     RichText::new(format!(" • {}", game.category))
                                         .size(13.0)
-                                        .color(Color32::from_rgb(102, 102, 102)),
+                                        .color(secondary_text),
                                 );
                             }
                         });
@@ -558,22 +526,19 @@ impl GameListView {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(16.0);
 
-                        // Clone count badge
                         if clone_count > 0 && !game.is_clone {
-                            self.render_clone_badge(ui, clone_count);
+                            self.render_clone_badge(ui, clone_count, card_bg);
                             ui.add_space(8.0);
                         }
 
-                        // Status badge
-                        self.render_status_badge(ui, game);
+                        self.render_status_badge(ui, game, card_bg);
                         ui.add_space(8.0);
 
-                        // Favorite star
                         let star = if is_favorite { "★" } else { "☆" };
                         let star_color = if is_favorite {
-                            Color32::from_rgb(255, 200, 50)
+                            colors.favorite_active
                         } else {
-                            Color32::from_rgb(100, 100, 110)
+                            ensure_contrast(colors.favorite_inactive, card_bg)
                         };
 
                         let star_response = ui.add(
@@ -589,7 +554,6 @@ impl GameListView {
                 });
             });
 
-            // Handle interactions
             if item_response.clicked() {
                 *selected = Some(game_idx);
             }
@@ -605,7 +569,6 @@ impl GameListView {
                 self.state.hovered_item = None;
             }
 
-            // Context menu
             item_response.context_menu(|ui| {
                 ui.style_mut().spacing.item_spacing = egui::vec2(8.0, 4.0);
 
@@ -640,6 +603,7 @@ impl GameListView {
     }
 
     /// Render a clone item
+    #[allow(clippy::too_many_arguments)]
     fn render_clone_item(
         &mut self,
         ui: &mut Ui,
@@ -650,6 +614,7 @@ impl GameListView {
         icons: &HashMap<String, egui::TextureHandle>,
         show_icons: bool,
         default_icon: Option<&egui::TextureHandle>,
+        colors: &GameListColors,
     ) -> (bool, Option<String>, bool) {
         let mut double_clicked = false;
         let mut favorite_toggled = None;
@@ -659,24 +624,31 @@ impl GameListView {
         let is_selected = selected.is_some_and(|s| s == clone_idx);
         let is_favorite = favorites.contains(&clone.name);
 
+        let card_bg = if is_selected {
+            colors.row_bg_selected
+        } else {
+            colors.row_bg_odd
+        };
+        let (primary_text, secondary_text) = contrast_text_colors(card_bg);
+        let clone_title_color = resolve_clone_text_color(self.clone_color, colors, card_bg);
+
         // Clone item with indentation
         ui.horizontal(|ui| {
             ui.add_space(40.0); // Indent for clone
 
             let frame = egui::Frame::NONE
-                .fill(if is_selected {
-                    Color32::from_rgb(26, 63, 95)
-                } else if is_hovered {
-                    Color32::from_rgb(30, 30, 30)
-                } else {
-                    Color32::from_rgb(20, 20, 20)
-                })
+                .fill(card_bg)
                 .stroke(egui::Stroke::new(
                     1.0_f32,
                     if is_selected {
                         Color32::from_rgb(74, 158, 255)
                     } else {
-                        Color32::from_rgb(40, 40, 40)
+                        Color32::from_rgb(
+                            colors.row_separator.r(),
+                            colors.row_separator.g(),
+                            colors.row_separator.b(),
+                        )
+                        .gamma_multiply(0.35)
                     },
                 ))
                 .corner_radius(6.0)
@@ -685,6 +657,10 @@ impl GameListView {
             frame.show(ui, |ui| {
                 let response =
                     ui.allocate_response(Vec2::new(ui.available_width(), 56.0), Sense::click());
+                if is_hovered {
+                    ui.painter()
+                        .rect_filled(response.rect, 6.0, colors.row_bg_hover);
+                }
 
                 if response.clicked() {
                     *selected = Some(clone_idx);
@@ -699,7 +675,6 @@ impl GameListView {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
 
-                // Context menu
                 response.context_menu(|ui| {
                     if ui.button("🎮 Play Clone").clicked() {
                         double_clicked = true;
@@ -717,16 +692,12 @@ impl GameListView {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(response.rect), |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
-
-                        // Match parent's arrow space (24px) + spacing (8px) = 32px
                         ui.add_space(32.0);
 
-                        // Clone icon with same size as parent preview
                         let icon_size = Vec2::new(64.0, 48.0);
                         let icon_rect = ui.allocate_space(icon_size).1;
 
-                        ui.painter()
-                            .rect_filled(icon_rect, 4.0, Color32::from_rgb(34, 34, 34));
+                        ui.painter().rect_filled(icon_rect, 4.0, colors.header_bg);
 
                         if show_icons {
                             if let Some(texture) = icons.get(&clone.name).or(default_icon) {
@@ -748,7 +719,7 @@ impl GameListView {
                                     egui::Align2::CENTER_CENTER,
                                     "🎯",
                                     FontId::proportional(20.0),
-                                    Color32::WHITE,
+                                    primary_text,
                                 );
                             }
                         } else {
@@ -757,7 +728,7 @@ impl GameListView {
                                 egui::Align2::CENTER_CENTER,
                                 "🎯",
                                 FontId::proportional(20.0),
-                                Color32::WHITE,
+                                primary_text,
                             );
                         }
 
@@ -769,13 +740,13 @@ impl GameListView {
                             ui.label(
                                 RichText::new(&clone.description)
                                     .size(14.0)
-                                    .color(Color32::from_rgb(200, 200, 200)),
+                                    .color(clone_title_color),
                             );
 
                             ui.label(
                                 RichText::new(format!("Clone • {} • {}", clone.year, clone.name))
                                     .size(12.0)
-                                    .color(Color32::from_rgb(102, 102, 102)),
+                                    .color(secondary_text),
                             );
                         });
 
@@ -783,12 +754,11 @@ impl GameListView {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
 
-                            // Favorite star
                             let star = if is_favorite { "★" } else { "☆" };
                             let star_color = if is_favorite {
-                                Color32::from_rgb(255, 200, 50)
+                                colors.favorite_active
                             } else {
-                                Color32::from_rgb(80, 80, 90)
+                                ensure_contrast(colors.favorite_inactive, card_bg)
                             };
 
                             let star_response = ui.add(
@@ -810,22 +780,35 @@ impl GameListView {
     }
 
     /// Render status badge
-    fn render_status_badge(&self, ui: &mut Ui, game: &Game) {
+    fn render_status_badge(&self, ui: &mut Ui, game: &Game, card_bg: Color32) {
+        let light = is_light_color(card_bg);
         let (text, bg_color, text_color) = match game.driver_status.as_str() {
             "good" => (
                 "WORKING",
-                Color32::from_rgba_premultiplied(39, 201, 63, 51),
-                Color32::from_rgb(255, 255, 255),
+                Color32::from_rgba_unmultiplied(39, 201, 63, if light { 70 } else { 51 }),
+                if light {
+                    Color32::from_rgb(12, 96, 30)
+                } else {
+                    Color32::from_rgb(255, 255, 255)
+                },
             ),
             "imperfect" => (
                 "ISSUES",
-                Color32::from_rgba_premultiplied(255, 189, 46, 51),
-                Color32::from_rgb(255, 255, 255),
+                Color32::from_rgba_unmultiplied(255, 189, 46, if light { 85 } else { 51 }),
+                if light {
+                    Color32::from_rgb(110, 72, 0)
+                } else {
+                    Color32::from_rgb(255, 255, 255)
+                },
             ),
             _ => (
                 "NOT WORKING",
-                Color32::from_rgba_premultiplied(255, 95, 86, 51),
-                Color32::from_rgb(255, 255, 255),
+                Color32::from_rgba_unmultiplied(255, 95, 86, if light { 70 } else { 51 }),
+                if light {
+                    Color32::from_rgb(145, 24, 24)
+                } else {
+                    Color32::from_rgb(255, 255, 255)
+                },
             ),
         };
 
@@ -839,16 +822,27 @@ impl GameListView {
     }
 
     /// Render clone count badge
-    fn render_clone_badge(&self, ui: &mut Ui, count: usize) {
+    fn render_clone_badge(&self, ui: &mut Ui, count: usize, card_bg: Color32) {
+        let light = is_light_color(card_bg);
+        let text_color = if light {
+            Color32::from_rgb(20, 70, 145)
+        } else {
+            Color32::from_rgb(255, 255, 255)
+        };
         egui::Frame::NONE
-            .fill(Color32::from_rgba_premultiplied(74, 158, 255, 51))
+            .fill(Color32::from_rgba_unmultiplied(
+                74,
+                158,
+                255,
+                if light { 70 } else { 51 },
+            ))
             .corner_radius(6.0)
             .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(format!("{} versions", count))
                         .size(12.0)
-                        .color(Color32::from_rgb(255, 255, 255))
+                        .color(text_color)
                         .strong(),
                 );
             });
@@ -899,8 +893,8 @@ impl GameListView {
 
         let elapsed = start.elapsed();
         if elapsed.as_millis() > 500 {
-            println!(
-                "Warning: Cache update took {}ms for {} games",
+            log::warn!(
+                "Cache update took {}ms for {} games",
                 elapsed.as_millis(),
                 self.filtered_indices_cache.len()
             );
@@ -922,6 +916,8 @@ impl GameListView {
                 SortColumn::Year => game_a.year.cmp(&game_b.year),
                 SortColumn::Status => game_a.status.description().cmp(game_b.status.description()),
                 SortColumn::Category => game_a.category.cmp(&game_b.category),
+                SortColumn::Set => game_a.name.cmp(&game_b.name),
+                SortColumn::PlayCount => game_a.play_count.cmp(&game_b.play_count),
             };
 
             if sort_ascending {
@@ -938,22 +934,15 @@ impl GameListView {
         games: &[Game],
         filters: &FilterSettings,
         favorites: &HashSet<String>,
-        index: &GameIndex,
+        _index: &GameIndex,
         _category: FilterCategory,
-        _hardware_filter: Option<&HardwareFilter>, // Placeholder for hardware filter
+        hardware_filter: Option<&HardwareFilter>,
     ) -> Vec<usize> {
-        // Check search cache first
-        if !filters.search_text.is_empty()
-            && let Some(cached) = index.get_cached_search(&filters.search_text)
-        {
-            return cached.to_vec();
-        }
-
         // Start with all games
         let mut result: Vec<usize> = (0..games.len()).collect();
 
         // Apply new multi-selection filters
-        result = self.apply_categorized_filters(games, filters, favorites, result);
+        result = self.apply_categorized_filters(games, filters, favorites, hardware_filter, result);
 
         // Apply catver category filter if set
         if let Some(ref catver_category) = filters.catver_category {
@@ -969,6 +958,7 @@ impl GameListView {
         // Apply text search last
         if !filters.search_text.is_empty() {
             let search_lower = filters.search_text.to_lowercase();
+            let (compiled_regex, fuzzy_matcher) = Self::compile_search_matchers(filters);
 
             // Use parallel search for large datasets
             if result.len() > 1000 {
@@ -976,99 +966,138 @@ impl GameListView {
                 result = result
                     .into_par_iter()
                     .filter(|&idx| {
-                        if let Some(game) = games.get(idx) {
-                            match filters.search_mode {
-                                crate::models::filters::SearchMode::GameTitle => {
-                                    game.description.to_lowercase().contains(&search_lower)
-                                }
-                                crate::models::filters::SearchMode::Manufacturer => {
-                                    game.manufacturer.to_lowercase().contains(&search_lower)
-                                }
-                                crate::models::filters::SearchMode::RomFileName => {
-                                    game.name.to_lowercase().contains(&search_lower)
-                                }
-                                crate::models::filters::SearchMode::Year => {
-                                    game.year.to_lowercase().contains(&search_lower)
-                                }
-                                crate::models::filters::SearchMode::Status => game
-                                    .status
-                                    .description()
-                                    .to_lowercase()
-                                    .contains(&search_lower),
-                                crate::models::filters::SearchMode::Cpu => {
-                                    // Hardware filter not available
-                                    false
-                                }
-                                crate::models::filters::SearchMode::Device => {
-                                    // Hardware filter not available
-                                    false
-                                }
-                                crate::models::filters::SearchMode::Sound => {
-                                    // Hardware filter not available
-                                    false
-                                }
-                                // Enhanced search modes are handled by GameIndexManager
-                                crate::models::filters::SearchMode::FuzzySearch
-                                | crate::models::filters::SearchMode::FullText
-                                | crate::models::filters::SearchMode::Regex => {
-                                    // These are handled by enhanced search in GameIndexManager
-                                    game.description.to_lowercase().contains(&search_lower)
-                                }
-                            }
-                        } else {
-                            false
-                        }
+                        games.get(idx).is_some_and(|game| {
+                            Self::matches_search_fallback(
+                                game,
+                                &filters.search_text,
+                                &search_lower,
+                                &filters.search_mode,
+                                hardware_filter,
+                                compiled_regex.as_ref(),
+                                fuzzy_matcher.as_ref(),
+                            )
+                        })
                     })
                     .collect();
             } else {
                 result.retain(|&idx| {
-                    if let Some(game) = games.get(idx) {
-                        match filters.search_mode {
-                            crate::models::filters::SearchMode::GameTitle => {
-                                game.description.to_lowercase().contains(&search_lower)
-                            }
-                            crate::models::filters::SearchMode::Manufacturer => {
-                                game.manufacturer.to_lowercase().contains(&search_lower)
-                            }
-                            crate::models::filters::SearchMode::RomFileName => {
-                                game.name.to_lowercase().contains(&search_lower)
-                            }
-                            crate::models::filters::SearchMode::Year => {
-                                game.year.to_lowercase().contains(&search_lower)
-                            }
-                            crate::models::filters::SearchMode::Status => game
-                                .status
-                                .description()
-                                .to_lowercase()
-                                .contains(&search_lower),
-                            crate::models::filters::SearchMode::Cpu => {
-                                // Hardware filter not available
-                                false
-                            }
-                            crate::models::filters::SearchMode::Device => {
-                                // Hardware filter not available
-                                false
-                            }
-                            crate::models::filters::SearchMode::Sound => {
-                                // Hardware filter not available
-                                false
-                            }
-                            // Enhanced search modes are handled by GameIndexManager
-                            crate::models::filters::SearchMode::FuzzySearch
-                            | crate::models::filters::SearchMode::FullText
-                            | crate::models::filters::SearchMode::Regex => {
-                                // These are handled by enhanced search in GameIndexManager
-                                game.description.to_lowercase().contains(&search_lower)
-                            }
-                        }
-                    } else {
-                        false
-                    }
+                    games.get(idx).is_some_and(|game| {
+                        Self::matches_search_fallback(
+                            game,
+                            &filters.search_text,
+                            &search_lower,
+                            &filters.search_mode,
+                            hardware_filter,
+                            compiled_regex.as_ref(),
+                            fuzzy_matcher.as_ref(),
+                        )
+                    })
                 });
             }
         }
 
         result
+    }
+
+    pub(crate) fn compile_search_matchers(
+        filters: &FilterSettings,
+    ) -> (
+        Option<regex::Regex>,
+        Option<fuzzy_matcher::skim::SkimMatcherV2>,
+    ) {
+        let compiled_regex = if matches!(
+            filters.search_mode,
+            crate::models::filters::SearchMode::Regex
+        ) && !filters.search_text.is_empty()
+        {
+            regex::RegexBuilder::new(&filters.search_text)
+                .case_insensitive(true)
+                .build()
+                .ok()
+        } else {
+            None
+        };
+        let fuzzy_matcher = if matches!(
+            filters.search_mode,
+            crate::models::filters::SearchMode::FuzzySearch
+        ) && !filters.search_text.is_empty()
+        {
+            Some(fuzzy_matcher::skim::SkimMatcherV2::default())
+        } else {
+            None
+        };
+        (compiled_regex, fuzzy_matcher)
+    }
+
+    pub(crate) fn matches_search_fallback(
+        game: &Game,
+        search_raw: &str,
+        search_lower: &str,
+        search_mode: &crate::models::filters::SearchMode,
+        hardware_filter: Option<&HardwareFilter>,
+        compiled_regex: Option<&regex::Regex>,
+        fuzzy_matcher: Option<&fuzzy_matcher::skim::SkimMatcherV2>,
+    ) -> bool {
+        use crate::models::filters::SearchMode;
+        use fuzzy_matcher::FuzzyMatcher;
+        match search_mode {
+            SearchMode::GameTitle => game.description.to_lowercase().contains(search_lower),
+            SearchMode::TitleOrRom => {
+                game.description.to_lowercase().contains(search_lower)
+                    || game.name.to_lowercase().contains(search_lower)
+            }
+            SearchMode::Manufacturer => game.manufacturer.to_lowercase().contains(search_lower),
+            SearchMode::RomFileName => game.name.to_lowercase().contains(search_lower),
+            SearchMode::Year => game.year.to_lowercase().contains(search_lower),
+            SearchMode::Status => game
+                .status
+                .description()
+                .to_lowercase()
+                .contains(search_lower),
+            SearchMode::Cpu => {
+                hardware_filter.is_some_and(|hw| hw.game_uses_cpu(&game.name, search_lower))
+                    || game.cpus.iter().any(|c| {
+                        c.name.to_lowercase().contains(search_lower)
+                            || c.tag.to_lowercase().contains(search_lower)
+                    })
+            }
+            SearchMode::Device => {
+                hardware_filter.is_some_and(|hw| hw.game_uses_device(&game.name, search_lower))
+                    || game.controls.to_lowercase().contains(search_lower)
+                    || game.driver.to_lowercase().contains(search_lower)
+                    || game.displays.iter().any(|d| {
+                        d.display_type.to_lowercase().contains(search_lower)
+                            || d.tag.to_lowercase().contains(search_lower)
+                    })
+                    || game
+                        .software_lists
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(search_lower))
+            }
+            SearchMode::Sound => {
+                hardware_filter.is_some_and(|hw| hw.game_uses_sound(&game.name, search_lower))
+                    || game.audio_chips.iter().any(|c| {
+                        c.name.to_lowercase().contains(search_lower)
+                            || c.tag.to_lowercase().contains(search_lower)
+                    })
+            }
+            SearchMode::FuzzySearch => fuzzy_matcher.is_some_and(|matcher| {
+                matcher.fuzzy_match(&game.description, search_raw).is_some()
+                    || matcher.fuzzy_match(&game.name, search_raw).is_some()
+            }),
+            SearchMode::FullText => search_lower.split_whitespace().all(|term| {
+                game.description.to_lowercase().contains(term)
+                    || game.name.to_lowercase().contains(term)
+                    || game.manufacturer.to_lowercase().contains(term)
+                    || game.year.to_lowercase().contains(term)
+                    || game.category.to_lowercase().contains(term)
+            }),
+            SearchMode::Regex => compiled_regex.is_some_and(|re| {
+                re.is_match(&game.description)
+                    || re.is_match(&game.name)
+                    || re.is_match(&game.manufacturer)
+            }),
+        }
     }
 
     /// Apply the new categorized multi-selection filters
@@ -1077,8 +1106,13 @@ impl GameListView {
         games: &[Game],
         filters: &FilterSettings,
         favorites: &HashSet<String>,
+        hardware_filter: Option<&HardwareFilter>,
         indices: Vec<usize>,
     ) -> Vec<usize> {
+        let hardware_fields_active = !filters.cpu_filter.is_empty()
+            || !filters.device_filter.is_empty()
+            || !filters.sound_filter.is_empty();
+
         indices
             .into_iter()
             .filter(|&idx| {
@@ -1086,7 +1120,6 @@ impl GameListView {
                     // AVAILABILITY check (OR within category)
                     let availability_match = {
                         let avail = &filters.availability_filters;
-                        // If no filters selected, show all
                         if !avail.show_available && !avail.show_unavailable {
                             true
                         } else {
@@ -1099,7 +1132,6 @@ impl GameListView {
                     // STATUS check (OR within category)
                     let status_match = {
                         let status = &filters.status_filters;
-                        // If no filters selected, show all
                         if !status.show_working && !status.show_not_working {
                             true
                         } else {
@@ -1110,27 +1142,34 @@ impl GameListView {
                         }
                     };
 
-                    // OTHERS check (OR within category)
+                    // OTHERS check (AND across active predicates)
                     let others_match = {
                         let others = &filters.other_filters;
-                        // If no filters selected, show all
-                        if !others.show_favorites
-                            && !others.show_parents_only
-                            && !others.show_chd_games
-                        {
-                            true
-                        } else {
-                            (others.show_favorites && favorites.contains(&game.name))
-                                || (others.show_parents_only && !game.is_clone)
-                                || (others.show_chd_games && game.requires_chd)
-                        }
+                        (!others.show_favorites || favorites.contains(&game.name))
+                            && (!others.show_parents_only || !game.is_clone)
+                            && (!others.show_chd_games || game.requires_chd)
+                    };
+
+                    let hardware_match = if !hardware_fields_active {
+                        true
+                    } else if let Some(hw) = hardware_filter {
+                        hw.matches_hardware_filters(
+                            &game.name,
+                            &filters.cpu_filter,
+                            &filters.device_filter,
+                            &filters.sound_filter,
+                        )
+                    } else {
+                        false
                     };
 
                     // AND logic between categories
                     availability_match
                         && status_match
                         && others_match
+                        && hardware_match
                         && filters.manufacturer_matches(&game.manufacturer)
+                        && filters.year_matches(&game.year)
                 } else {
                     false
                 }
@@ -1297,9 +1336,10 @@ impl GameListView {
         filters: &FilterSettings,
         favorites: &HashSet<String>,
         _category: FilterCategory,
-        _hardware_filter: Option<&HardwareFilter>, // Placeholder for hardware filter
+        hardware_filter: Option<&HardwareFilter>,
     ) -> Vec<usize> {
         let search_lower = filters.search_text.to_lowercase();
+        let (compiled_regex, fuzzy_matcher) = Self::compile_search_matchers(filters);
 
         games
             .iter()
@@ -1307,7 +1347,13 @@ impl GameListView {
             .filter(|(idx, game)| {
                 // Apply new categorized filters
                 let indices = vec![*idx];
-                let filtered = self.apply_categorized_filters(games, filters, favorites, indices);
+                let filtered = self.apply_categorized_filters(
+                    games,
+                    filters,
+                    favorites,
+                    hardware_filter,
+                    indices,
+                );
                 if filtered.is_empty() {
                     return false;
                 }
@@ -1320,48 +1366,18 @@ impl GameListView {
                 }
 
                 // Search filter
-                if !search_lower.is_empty() {
-                    let matches = match filters.search_mode {
-                        crate::models::filters::SearchMode::GameTitle => {
-                            game.description.to_lowercase().contains(&search_lower)
-                        }
-                        crate::models::filters::SearchMode::Manufacturer => {
-                            game.manufacturer.to_lowercase().contains(&search_lower)
-                        }
-                        crate::models::filters::SearchMode::RomFileName => {
-                            game.name.to_lowercase().contains(&search_lower)
-                        }
-                        crate::models::filters::SearchMode::Year => {
-                            game.year.to_lowercase().contains(&search_lower)
-                        }
-                        crate::models::filters::SearchMode::Status => game
-                            .status
-                            .description()
-                            .to_lowercase()
-                            .contains(&search_lower),
-                        crate::models::filters::SearchMode::Cpu => {
-                            // Hardware filter not available
-                            false
-                        }
-                        crate::models::filters::SearchMode::Device => {
-                            // Hardware filter not available
-                            false
-                        }
-                        crate::models::filters::SearchMode::Sound => {
-                            // Hardware filter not available
-                            false
-                        }
-                        // Enhanced search modes are handled by GameIndexManager
-                        crate::models::filters::SearchMode::FuzzySearch
-                        | crate::models::filters::SearchMode::FullText
-                        | crate::models::filters::SearchMode::Regex => {
-                            // These are handled by enhanced search in GameIndexManager
-                            game.description.to_lowercase().contains(&search_lower)
-                        }
-                    };
-                    if !matches {
-                        return false;
-                    }
+                if !search_lower.is_empty()
+                    && !Self::matches_search_fallback(
+                        game,
+                        &filters.search_text,
+                        &search_lower,
+                        &filters.search_mode,
+                        hardware_filter,
+                        compiled_regex.as_ref(),
+                        fuzzy_matcher.as_ref(),
+                    )
+                {
+                    return false;
                 }
 
                 true
@@ -1406,6 +1422,12 @@ impl GameListView {
         filters.other_filters.show_parents_only.hash(&mut hasher);
         filters.other_filters.show_chd_games.hash(&mut hasher);
 
+        // Hash year range, search mode, and hidden category flag
+        filters.year_from.hash(&mut hasher);
+        filters.year_to.hash(&mut hasher);
+        std::mem::discriminant(&filters.search_mode).hash(&mut hasher);
+        filters.apply_hidden_categories.hash(&mut hasher);
+
         // Hash catver category filter - CRITICAL for cache invalidation
         if let Some(ref catver_category) = filters.catver_category {
             catver_category.hash(&mut hasher);
@@ -1414,9 +1436,22 @@ impl GameListView {
             "NONE".hash(&mut hasher);
         }
 
-        // Hash collection sizes (cheaper than hashing contents)
-        favorites.len().hash(&mut hasher);
-        expanded.len().hash(&mut hasher);
+        // Hash favorites and expanded contents (order-independent) so swaps invalidate cache
+        let mut favs: Vec<_> = favorites.iter().collect();
+        favs.sort_unstable();
+        favs.len().hash(&mut hasher);
+        for fav in favs {
+            fav.hash(&mut hasher);
+        }
+        let mut exp: Vec<_> = expanded
+            .iter()
+            .filter_map(|(k, v)| (*v).then_some(k))
+            .collect();
+        exp.sort_unstable();
+        exp.len().hash(&mut hasher);
+        for parent in exp {
+            parent.hash(&mut hasher);
+        }
 
         // Hash sort state
         self.sort_column.hash(&mut hasher);
@@ -1437,5 +1472,65 @@ impl GameListView {
         }
 
         hasher.finish()
+    }
+}
+
+impl Default for GameListView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ChipInfo, SearchMode};
+
+    fn sample_game(name: &str, desc: &str, year: &str) -> Game {
+        Game {
+            name: name.to_string(),
+            description: desc.to_string(),
+            year: year.to_string(),
+            driver_status: "good".to_string(),
+            status: RomStatus::Available,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn list_view_fallback_ands_others_and_applies_year_and_chips() {
+        let mut g1 = sample_game("fav_chd", "Fav CHD", "1996");
+        g1.requires_chd = true;
+        g1.cpus.push(ChipInfo {
+            chip_type: "cpu".to_string(),
+            tag: "maincpu".to_string(),
+            name: "Zilog Z80".to_string(),
+            clock: None,
+        });
+        let g2 = sample_game("fav_only", "Fav Only", "1982");
+        let games = vec![g1, g2];
+
+        let mut favs = HashSet::new();
+        favs.insert("fav_chd".to_string());
+        favs.insert("fav_only".to_string());
+
+        let mut filters = FilterSettings::default();
+        filters.other_filters.show_favorites = true;
+        filters.other_filters.show_chd_games = true;
+        filters.year_from = "1990".to_string();
+        filters.year_to = "1999".to_string();
+        filters.search_mode = SearchMode::Cpu;
+        filters.search_text = "z80".to_string();
+
+        let mut view = GameListView::new();
+        view.set_clone_color(Some([0.2, 0.4, 0.8]));
+        assert_eq!(view.clone_color, Some([0.2, 0.4, 0.8]));
+
+        let idx = GameIndex::build_from_slice(&games, favs.clone());
+        let res = view.filter_with_index(&games, &filters, &favs, &idx, FilterCategory::All, None);
+        assert_eq!(res, vec![0]);
+
+        let manual = view.filter_manual(&games, &filters, &favs, FilterCategory::All, None);
+        assert_eq!(manual, vec![0]);
     }
 }

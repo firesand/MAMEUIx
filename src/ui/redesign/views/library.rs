@@ -2,19 +2,19 @@ use super::super::fonts;
 use super::super::state::{RedesignCollection, RedesignState, YearDecade};
 use super::super::tokens::RedesignTokens;
 use super::super::widgets::{
-    checkbox_row, collapsible_header, collection_dot, section_header, sidebar_row, text_link,
+    checkbox_row, collapsible_header, collection_dot, secondary_button, section_header,
+    sidebar_row, text_link,
 };
 use crate::app::MameApp;
 use crate::models::{FilterSettings, SearchMode, StatusFilter};
 use eframe::egui;
 use std::collections::HashMap;
 
-// Kept as a switch so the existing manufacturer implementation can be restored
-// later without affecting the shared filter engine or the legacy shell.
-const SHOW_MANUFACTURER_FILTER: bool = false;
-
 pub struct LibraryAction {
     pub open_detail: Option<usize>,
+    pub play_game: Option<usize>,
+    pub open_properties: Option<usize>,
+    pub verify_game: Option<usize>,
     pub toggle_favorite: Option<String>,
     pub filters_changed: bool,
 }
@@ -22,11 +22,18 @@ pub struct LibraryAction {
 pub fn show(ctx: &egui::Context, app: &mut MameApp, state: &mut RedesignState) -> LibraryAction {
     let mut action = LibraryAction {
         open_detail: None,
+        play_game: None,
+        open_properties: None,
+        verify_game: None,
         toggle_favorite: None,
         filters_changed: false,
     };
 
-    enforce_visible_filter_state(state);
+    state.ensure_filters_initialized(
+        &app.config.filter_settings,
+        app.config.sort_column,
+        app.config.sort_direction,
+    );
     state.ensure_search_buf(&app.config.filter_settings.search_text);
     apply_search_debounce(ctx, app, state, &mut action);
 
@@ -64,6 +71,7 @@ pub fn show(ctx: &egui::Context, app: &mut MameApp, state: &mut RedesignState) -
                 .inner_margin(0.0),
         )
         .show(ctx, |ui| {
+            show_launch_error_banner(ui, app);
             if narrow {
                 show_compact_toolbar(ui, state);
             }
@@ -73,10 +81,50 @@ pub fn show(ctx: &egui::Context, app: &mut MameApp, state: &mut RedesignState) -
     action
 }
 
-fn enforce_visible_filter_state(state: &mut RedesignState) {
-    if !SHOW_MANUFACTURER_FILTER {
-        state.selected_manufacturer = None;
-        state.manufacturer_open = false;
+pub(crate) fn show_launch_error_banner(ui: &mut egui::Ui, app: &mut MameApp) {
+    let Some((rom_name, err_text)) = app.last_launch_error.clone() else {
+        return;
+    };
+
+    let mut dismiss = false;
+    egui::Frame::new()
+        .fill(RedesignTokens::BG_SURFACE)
+        .stroke(egui::Stroke::new(1.0_f32, RedesignTokens::STATUS_MISSING))
+        .corner_radius(egui::CornerRadius::same(RedesignTokens::RADIUS_MD))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .outer_margin(egui::Margin::symmetric(16, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("MAME launch failed ({rom_name})"))
+                        .font(fonts::bold(13.0))
+                        .color(RedesignTokens::STATUS_MISSING),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, "Dismiss").clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt(("redesign_launch_error_scroll", &rom_name))
+                .max_height(84.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&err_text)
+                                .monospace()
+                                .size(11.5)
+                                .color(RedesignTokens::TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                });
+        });
+
+    if dismiss {
+        app.last_launch_error = None;
     }
 }
 
@@ -154,7 +202,7 @@ fn apply_search_debounce(
     }
 }
 
-fn sync_filters_to_config(
+pub(crate) fn sync_filters_to_config(
     app: &mut MameApp,
     state: &mut RedesignState,
     action: &mut LibraryAction,
@@ -165,6 +213,7 @@ fn sync_filters_to_config(
     let old_chd = fs.other_filters.show_chd_games;
     let old_mfr = fs.manufacturer.clone();
     let old_selected_mfrs = fs.selected_manufacturers.clone();
+    let old_cat = fs.catver_category.clone();
     let old_year_from = fs.year_from.clone();
     let old_year_to = fs.year_to.clone();
     let old_fav = fs.other_filters.show_favorites;
@@ -173,6 +222,7 @@ fn sync_filters_to_config(
     let hidden_filters_changed = normalize_hidden_redesign_filters(fs);
 
     fs.other_filters.show_chd_games = state.chd_only;
+    fs.catver_category = state.selected_category.clone();
 
     sync_manufacturer_and_year(
         fs,
@@ -186,6 +236,7 @@ fn sync_filters_to_config(
         || old_chd != fs.other_filters.show_chd_games
         || old_mfr != fs.manufacturer
         || old_selected_mfrs != fs.selected_manufacturers
+        || old_cat != fs.catver_category
         || old_year_from != fs.year_from
         || old_year_to != fs.year_to
         || old_fav != fs.other_filters.show_favorites
@@ -201,23 +252,28 @@ fn sync_filters_to_config(
     let collection = state.collection;
     let chd_only = state.chd_only;
     let manufacturer = state.selected_manufacturer.clone();
+    let category = state.selected_category.clone();
     let year_decade = state.year_decade;
     let search_text = fs.search_text.clone();
+    let sort_column = state.sort_column;
+    let sort_direction = state.sort_direction;
     state.mark_filters_synced(
         collection,
         chd_only,
         &manufacturer,
+        &category,
         year_decade,
         &search_text,
+        sort_column,
+        sort_direction,
     );
 }
 
-/// The redesign only exposes title search, collection, CHD, manufacturer, and
-/// decade controls. Clear legacy-only predicates so they cannot silently
+/// The redesign exposes title/ROM search, collection, CHD, manufacturer, catver category,
+/// and decade controls. Clear legacy-only predicates so they cannot silently
 /// constrain the visible redesign library.
 fn normalize_hidden_redesign_filters(fs: &mut FilterSettings) -> bool {
-    let changed = fs.search_mode != SearchMode::GameTitle
-        || fs.catver_category.is_some()
+    let changed = fs.search_mode != SearchMode::TitleOrRom
         || !fs.cpu_filter.is_empty()
         || !fs.device_filter.is_empty()
         || !fs.sound_filter.is_empty()
@@ -227,8 +283,7 @@ fn normalize_hidden_redesign_filters(fs: &mut FilterSettings) -> bool {
         || !fs.status_filters.show_not_working
         || fs.other_filters.show_parents_only;
 
-    fs.search_mode = SearchMode::GameTitle;
-    fs.catver_category = None;
+    fs.search_mode = SearchMode::TitleOrRom;
     fs.cpu_filter.clear();
     fs.device_filter.clear();
     fs.sound_filter.clear();
@@ -270,21 +325,18 @@ fn apply_collection(fs: &mut FilterSettings, collection: RedesignCollection) {
     fs.other_filters.show_favorites = false;
 
     match collection {
-        RedesignCollection::AllGames => {}
+        RedesignCollection::AllGames
+        | RedesignCollection::RecentlyPlayed
+        | RedesignCollection::MostPlayed => {}
         RedesignCollection::Available => {
             fs.availability_filters.show_unavailable = false;
         }
         RedesignCollection::Favorites => {
             fs.other_filters.show_favorites = true;
         }
-        RedesignCollection::Missing => {
+        RedesignCollection::Missing | RedesignCollection::Issues => {
             // Broad pre-filter only. The table applies the collection's exact
             // ROM-status predicate after the shared filters and search.
-            fs.availability_filters.show_available = false;
-        }
-        RedesignCollection::Issues => {
-            // Issues and Missing are both unavailable to the shared engine, but
-            // their disjoint status predicates are enforced by the redesign table.
             fs.availability_filters.show_available = false;
         }
     }
@@ -363,6 +415,18 @@ fn show_sidebar(
                                 RedesignTokens::STATUS_WARN,
                                 sidebar.issues,
                             ),
+                            (
+                                RedesignCollection::RecentlyPlayed,
+                                "Recently Played",
+                                RedesignTokens::ACCENT,
+                                sidebar.recently_played,
+                            ),
+                            (
+                                RedesignCollection::MostPlayed,
+                                "Most Played",
+                                RedesignTokens::STATUS_OK,
+                                sidebar.most_played,
+                            ),
                         ] {
                             let selected = state.collection == collection;
                             let row = sidebar_row(ui, selected, |ui| {
@@ -391,6 +455,7 @@ fn show_sidebar(
                             });
                             if row.clicked() {
                                 state.collection = collection;
+                                state.user_sort_override = false;
                                 action.filters_changed = true;
                                 state.mark_table_dirty();
                             }
@@ -399,7 +464,10 @@ fn show_sidebar(
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             section_header(ui, "FILTERS");
-                            let has_filters = state.year_decade.is_some() || state.chd_only;
+                            let has_filters = state.selected_manufacturer.is_some()
+                                || state.selected_category.is_some()
+                                || state.year_decade.is_some()
+                                || state.chd_only;
                             if has_filters {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -413,6 +481,7 @@ fn show_sidebar(
                                         .clicked()
                                         {
                                             state.selected_manufacturer = None;
+                                            state.selected_category = None;
                                             state.year_decade = None;
                                             state.chd_only = false;
                                             action.filters_changed = true;
@@ -424,82 +493,61 @@ fn show_sidebar(
                         ui.add_space(4.0);
 
                         let chd_count = sidebar.chd_count;
-                        let chd = state.chd_only;
                         if checkbox_row(ui, &mut state.chd_only, "CHD games only", Some(chd_count))
                             .clicked()
                         {
-                            let _ = chd;
                             action.filters_changed = true;
                         }
 
-                        if SHOW_MANUFACTURER_FILTER {
+                        // Searchable Manufacturer filter
+                        ui.add_space(8.0);
+                        let mfr_hint = state.selected_manufacturer.as_deref();
+                        if collapsible_header(
+                            ui,
+                            "MANUFACTURER",
+                            &mut state.manufacturer_open,
+                            mfr_hint,
+                        )
+                        .clicked()
+                        {
+                            state.manufacturer_open = !state.manufacturer_open;
+                        }
+                        if state.manufacturer_open {
+                            show_searchable_facet_list(
+                                ui,
+                                "mfr_filter",
+                                &sidebar.manufacturers,
+                                &mut state.manufacturer_search_buf,
+                                "Filter manufacturers…",
+                                &mut state.selected_manufacturer,
+                                action,
+                            );
+                        }
+
+                        // Searchable Category (catver.ini) filter
+                        if !sidebar.categories.is_empty() || app.config.catver_ini_path.is_some() {
                             ui.add_space(8.0);
-                            let mfr_hint = state.selected_manufacturer.as_deref();
+                            let cat_hint = state.selected_category.as_deref();
                             if collapsible_header(
                                 ui,
-                                "MANUFACTURER",
-                                &mut state.manufacturer_open,
-                                mfr_hint,
+                                "CATEGORY",
+                                &mut state.category_open,
+                                cat_hint,
                             )
                             .clicked()
                             {
-                                state.manufacturer_open = !state.manufacturer_open;
+                                state.category_open = !state.category_open;
                             }
-                            if state.manufacturer_open {
-                                const MAX_MFR_ROWS: usize = 120;
-                                let total = sidebar.manufacturers.len();
-                                for (name, count) in sidebar.manufacturers.iter().take(MAX_MFR_ROWS) {
-                                    let selected = state.selected_manufacturer.as_deref()
-                                        == Some(name.as_str());
-                                    let row = sidebar_row(ui, selected, |ui| {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!("{count}"))
-                                                        .font(fonts::regular(11.0))
-                                                        .color(RedesignTokens::TEXT_MUTED),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::left_to_right(egui::Align::Center),
-                                                    |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(name)
-                                                                    .font(fonts::medium(12.5))
-                                                                    .color(if selected {
-                                                                        RedesignTokens::TEXT_BRIGHT
-                                                                    } else {
-                                                                        RedesignTokens::TEXT_SECONDARY
-                                                                    }),
-                                                            )
-                                                            .truncate()
-                                                            .selectable(false),
-                                                        );
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    });
-                                    if row.clicked() {
-                                        if selected {
-                                            state.selected_manufacturer = None;
-                                        } else {
-                                            state.selected_manufacturer = Some(name.clone());
-                                        }
-                                        action.filters_changed = true;
-                                    }
-                                }
-                                if total > MAX_MFR_ROWS {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "+ {} more manufacturers…",
-                                            total - MAX_MFR_ROWS
-                                        ))
-                                        .size(11.0)
-                                        .color(RedesignTokens::TEXT_FAINT),
-                                    );
-                                }
+                            if state.category_open {
+                                show_searchable_facet_list(
+                                    ui,
+                                    "cat_filter",
+                                    &sidebar.categories,
+                                    &mut state.category_search_buf,
+                                    "Filter categories…",
+                                    &mut state.selected_category,
+                                    action,
+                                );
                             }
                         }
 
@@ -534,8 +582,10 @@ fn show_sidebar(
                                         RedesignTokens::RADIUS_MD,
                                     ));
                                     if selected {
-                                        button = button
-                                            .stroke(egui::Stroke::new(1.0_f32, RedesignTokens::ACCENT));
+                                        button = button.stroke(egui::Stroke::new(
+                                            1.0_f32,
+                                            RedesignTokens::ACCENT,
+                                        ));
                                     }
                                     if ui.add(button).clicked() {
                                         state.year_decade =
@@ -555,24 +605,97 @@ fn show_sidebar(
             |ui| {
                 ui.separator();
                 ui.add_space(6.0);
+                let cat_status = if app.config.catver_ini_path.is_some() {
+                    format!("catver.ini ({})", sidebar.categories.len())
+                } else {
+                    "catver.ini not set".to_string()
+                };
                 ui.label(
-                    egui::RichText::new(format!(
-                        "catver.ini {} · Last scan: {}",
-                        if app.config.catver_ini_path.is_some() {
-                            "loaded"
-                        } else {
-                            "not set"
-                        },
-                        "—"
-                    ))
-                    .size(11.0)
-                    .color(RedesignTokens::TEXT_FAINT)
-                    .line_height(Some(17.0)),
+                    egui::RichText::new(format!("{cat_status} · {} sets", sidebar.all))
+                        .size(11.0)
+                        .color(RedesignTokens::TEXT_FAINT)
+                        .line_height(Some(17.0)),
                 );
                 ui.add_space(8.0);
             },
         );
     });
+}
+
+fn show_searchable_facet_list(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    items: &[(String, usize)],
+    search_buf: &mut String,
+    hint: &str,
+    selected_value: &mut Option<String>,
+    action: &mut LibraryAction,
+) {
+    ui.add_space(4.0);
+    ui.add(
+        egui::TextEdit::singleline(search_buf)
+            .desired_width((ui.available_width() - 8.0).max(80.0))
+            .hint_text(hint)
+            .font(egui::TextStyle::Small),
+    );
+    ui.add_space(4.0);
+
+    let query = search_buf.trim().to_lowercase();
+    let filtered: Vec<&(String, usize)> = items
+        .iter()
+        .filter(|(name, _)| query.is_empty() || name.to_lowercase().contains(&query))
+        .collect();
+
+    if filtered.is_empty() {
+        ui.label(
+            egui::RichText::new("No matching entries")
+                .size(11.0)
+                .color(RedesignTokens::TEXT_FAINT),
+        );
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt((id_salt, "scroll"))
+        .max_height(200.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (name, count) in filtered {
+                let selected = selected_value.as_deref() == Some(name.as_str());
+                let row = sidebar_row(ui, selected, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{count}"))
+                                .font(fonts::regular(11.0))
+                                .color(RedesignTokens::TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(name).font(fonts::medium(12.5)).color(
+                                        if selected {
+                                            RedesignTokens::TEXT_BRIGHT
+                                        } else {
+                                            RedesignTokens::TEXT_SECONDARY
+                                        },
+                                    ),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        });
+                    });
+                });
+                if row.clicked() {
+                    if selected {
+                        *selected_value = None;
+                    } else {
+                        *selected_value = Some(name.clone());
+                    }
+                    action.filters_changed = true;
+                }
+            }
+        });
 }
 
 struct CollectionCounts {
@@ -581,26 +704,33 @@ struct CollectionCounts {
     favorites: usize,
     missing: usize,
     issues: usize,
+    recently_played: usize,
+    most_played: usize,
 }
 
 fn rebuild_sidebar_stats(app: &MameApp, state: &mut RedesignState) {
     let counts = collection_counts(app);
     let mut mfr_counts: HashMap<String, usize> = HashMap::new();
+    let mut cat_counts: HashMap<String, usize> = HashMap::new();
     let mut chd_count = 0usize;
 
     for g in &app.games {
         if g.requires_chd {
             chd_count += 1;
         }
-        // Facets must describe actionable top-level rows. Clone-only metadata
-        // cannot produce a row because clones follow their parent family.
-        if SHOW_MANUFACTURER_FILTER && !g.is_clone && !g.manufacturer.is_empty() {
+        if !g.manufacturer.is_empty() {
             *mfr_counts.entry(g.manufacturer.clone()).or_default() += 1;
+        }
+        if !g.category.is_empty() {
+            *cat_counts.entry(g.category.clone()).or_default() += 1;
         }
     }
 
     let mut manufacturers: Vec<_> = mfr_counts.into_iter().collect();
     manufacturers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut categories: Vec<_> = cat_counts.into_iter().collect();
+    categories.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     state.sidebar_stats = super::super::state::SidebarStats {
         all: counts.all,
@@ -608,8 +738,11 @@ fn rebuild_sidebar_stats(app: &MameApp, state: &mut RedesignState) {
         favorites: counts.favorites,
         missing: counts.missing,
         issues: counts.issues,
+        recently_played: counts.recently_played,
+        most_played: counts.most_played,
         chd_count,
         manufacturers,
+        categories,
         decades: YearDecade::FILTER_CHOICES.to_vec(),
         games_len: app.games.len(),
     };
@@ -618,34 +751,51 @@ fn rebuild_sidebar_stats(app: &MameApp, state: &mut RedesignState) {
 
 fn collection_counts(app: &MameApp) -> CollectionCounts {
     let all = app.games.len();
-    let available = app
-        .games
-        .iter()
-        .filter(|g| RedesignCollection::Available.matches_status(g.status))
-        .count();
-    let favorites = app.config.favorite_games.len();
-    let missing = app
-        .games
-        .iter()
-        .filter(|g| RedesignCollection::Missing.matches_status(g.status))
-        .count();
-    let issues = app
-        .games
-        .iter()
-        .filter(|g| RedesignCollection::Issues.matches_status(g.status))
-        .count();
+    let mut available = 0usize;
+    let mut favorites = 0usize;
+    let mut missing = 0usize;
+    let mut issues = 0usize;
+    let mut recently_played = 0usize;
+    let mut most_played = 0usize;
+
+    for g in &app.games {
+        if RedesignCollection::Available.matches_status(g.status) {
+            available += 1;
+        }
+        if RedesignCollection::Missing.matches_status(g.status) {
+            missing += 1;
+        }
+        if RedesignCollection::Issues.matches_status(g.status) {
+            issues += 1;
+        }
+        if app.config.favorite_games.contains(&g.name) {
+            favorites += 1;
+        }
+        if let Some(stats) = app.config.game_stats.get(&g.name) {
+            if stats.play_count > 0 || stats.last_played.is_some() {
+                recently_played += 1;
+            }
+            if stats.play_count > 0 {
+                most_played += 1;
+            }
+        }
+    }
+
     CollectionCounts {
         all,
         available,
         favorites,
         missing,
         issues,
+        recently_played,
+        most_played,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{SortColumn, SortDirection};
 
     #[test]
     fn pending_search_focus_is_applied_to_the_rendered_text_edit() {
@@ -667,26 +817,37 @@ mod tests {
     }
 
     #[test]
-    fn hidden_manufacturer_is_cleared_while_visible_decade_is_synced() {
+    fn manufacturer_category_and_decade_filters_sync_and_hydrate_cleanly() {
         let mut filters = FilterSettings::default();
         let eighties = YearDecade::from_year(1985).expect("valid year");
         let mut state = RedesignState::default();
         state.selected_manufacturer = Some("Capcom".to_string());
-        state.manufacturer_open = true;
+        state.selected_category = Some("Maze / Collect".to_string());
 
-        enforce_visible_filter_state(&mut state);
         sync_manufacturer_and_year(
             &mut filters,
             state.selected_manufacturer.as_deref(),
             Some(eighties),
         );
+        filters.catver_category = state.selected_category.clone();
 
-        assert_eq!(state.selected_manufacturer, None);
-        assert!(!state.manufacturer_open);
-        assert!(filters.manufacturer.is_empty());
-        assert!(filters.selected_manufacturers.is_empty());
+        assert_eq!(filters.manufacturer, "Capcom");
+        assert!(filters.selected_manufacturers.contains("Capcom"));
+        assert_eq!(filters.catver_category.as_deref(), Some("Maze / Collect"));
         assert_eq!(filters.year_from, "1980");
         assert_eq!(filters.year_to, "1989");
+
+        // Hydrating a fresh RedesignState from config FilterSettings preserves pre-configured filters.
+        let mut hydrated = RedesignState::default();
+        hydrated.ensure_filters_initialized(&filters, SortColumn::Year, SortDirection::Descending);
+        assert_eq!(hydrated.selected_manufacturer.as_deref(), Some("Capcom"));
+        assert_eq!(
+            hydrated.selected_category.as_deref(),
+            Some("Maze / Collect")
+        );
+        assert_eq!(hydrated.year_decade, Some(eighties));
+        assert_eq!(hydrated.sort_column, SortColumn::Year);
+        assert_eq!(hydrated.sort_direction, SortDirection::Descending);
 
         sync_manufacturer_and_year(&mut filters, None, None);
         assert!(filters.manufacturer.is_empty());
@@ -696,21 +857,23 @@ mod tests {
     }
 
     #[test]
-    fn legacy_only_filters_are_cleared_before_redesign_filtering() {
-        let mut filters = FilterSettings::default();
-        filters.search_mode = SearchMode::Cpu;
-        filters.catver_category = Some("Fighter".to_string());
-        filters.cpu_filter = "Z80".to_string();
-        filters.device_filter = "screen".to_string();
-        filters.sound_filter = "YM2151".to_string();
-        filters.show_favorites_only = true;
-        filters.status_filter = StatusFilter::NotWorkingOnly;
+    fn legacy_only_filters_are_cleared_while_catver_category_is_preserved() {
+        let mut filters = FilterSettings {
+            search_mode: SearchMode::Cpu,
+            catver_category: Some("Fighter".to_string()),
+            cpu_filter: "Z80".to_string(),
+            device_filter: "screen".to_string(),
+            sound_filter: "YM2151".to_string(),
+            show_favorites_only: true,
+            status_filter: StatusFilter::NotWorkingOnly,
+            ..Default::default()
+        };
         filters.status_filters.show_working = false;
         filters.other_filters.show_parents_only = true;
 
         assert!(normalize_hidden_redesign_filters(&mut filters));
-        assert_eq!(filters.search_mode, SearchMode::GameTitle);
-        assert!(filters.catver_category.is_none());
+        assert_eq!(filters.search_mode, SearchMode::TitleOrRom);
+        assert_eq!(filters.catver_category.as_deref(), Some("Fighter"));
         assert!(filters.cpu_filter.is_empty());
         assert!(filters.device_filter.is_empty());
         assert!(filters.sound_filter.is_empty());
@@ -724,6 +887,58 @@ mod tests {
     #[test]
     fn default_filters_need_no_hidden_redesign_normalization() {
         let mut filters = FilterSettings::default();
+        assert!(normalize_hidden_redesign_filters(&mut filters));
+        assert_eq!(filters.search_mode, SearchMode::TitleOrRom);
         assert!(!normalize_hidden_redesign_filters(&mut filters));
+    }
+
+    #[test]
+    fn manufacturer_category_decade_and_search_intersect_via_game_index_manager() {
+        use crate::models::{FilterCategory, Game, GameIndex};
+        use crate::ui::panels::GameIndexManager;
+        use std::collections::HashSet;
+
+        let mut g1 = Game {
+            name: "pac_80".to_string(),
+            description: "Pac 80".to_string(),
+            manufacturer: "Namco".to_string(),
+            year: "1980".to_string(),
+            category: "Maze / Collect".to_string(),
+            ..Default::default()
+        };
+        g1.driver_status = "good".to_string();
+        let mut g2 = g1.clone();
+        g2.name = "gal_81".to_string();
+        g2.description = "Galaga 81".to_string();
+        g2.year = "1981".to_string();
+        g2.category = "Shooter / Gallery".to_string();
+        let mut g3 = g1.clone();
+        g3.name = "pac_90".to_string();
+        g3.description = "Pac 90".to_string();
+        g3.year = "1990".to_string();
+
+        let games = vec![g1, g2, g3];
+        let mut manager = GameIndexManager::new();
+        manager.enhanced_search = None;
+        manager.game_index = Some(GameIndex::build_from_slice(&games, HashSet::new()));
+
+        let mut filters = FilterSettings {
+            search_text: "pac".to_string(),
+            search_mode: SearchMode::TitleOrRom,
+            catver_category: Some("Maze / Collect".to_string()),
+            ..FilterSettings::default()
+        };
+        let eighties = YearDecade::from_year(1980).unwrap();
+        sync_manufacturer_and_year(&mut filters, Some("Namco"), Some(eighties));
+        assert!(!normalize_hidden_redesign_filters(&mut filters));
+
+        manager.update_filtered_games_cache(
+            &games,
+            FilterCategory::All,
+            &filters,
+            &HashSet::new(),
+            None,
+        );
+        assert_eq!(manager.get_filtered_games(), &[0]);
     }
 }

@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config cmake \
+            build-essential pkg-config \
             libx11-dev libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev \
             libxcb-shape0-dev \
@@ -45,13 +45,13 @@ jobs:
         run: cargo check --locked
 
       - name: cargo test
-        run: cargo test --bin mameuix --locked
+        run: cargo test --locked
 
       - name: Test the Rust arcade cores and Linux player without external ROMs
         run: cargo test --locked -p 'rmame-*'
 
       - name: cargo clippy
-        run: cargo clippy --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
   build-release:
     name: Release Build
@@ -68,7 +68,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config cmake \
+            build-essential pkg-config \
             libx11-dev libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev \
             libxcb-shape0-dev \
