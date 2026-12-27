@@ -36,7 +36,7 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             libssl-dev \
-            libasound2-dev
+            libasound2-dev libudev-dev
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -46,6 +46,9 @@ jobs:
 
       - name: cargo test
         run: cargo test --bin mameuix --locked
+
+      - name: Test the Rust arcade cores and Linux player without external ROMs
+        run: cargo test --locked -p 'rmame-*'
 
       - name: cargo clippy
         run: cargo clippy --locked -- -D warnings

@@ -1,0 +1,8 @@
+[package]
+name = "rmame-sound"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust YM2151, OKI MSM6295, YM2610, and Capcom QSound synthesizers"
+
+[dependencies]
+rmame-core = { path = "../rmame-core" }

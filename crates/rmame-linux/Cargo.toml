@@ -1,0 +1,26 @@
+[package]
+name = "rmame-linux"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust Linux winit/wgpu/cpal/gilrs frontend for CPS-1, CPS-2, Neo Geo, and CAVE"
+
+[[bin]]
+name = "rmame"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.98"
+bytemuck = { version = "1.23", features = ["derive"] }
+cpal = "0.15"
+env_logger = "0.11"
+gilrs = "0.11"
+log = "0.4.27"
+pollster = "0.4"
+rmame-core = { path = "../rmame-core" }
+rmame-cps = { path = "../rmame-cps" }
+rmame-neogeo = { path = "../rmame-neogeo" }
+rmame-cave = { path = "../rmame-cave" }
+rmame-cv1000 = { path = "../rmame-cv1000" }
+rmame-pgm = { path = "../rmame-pgm" }
+wgpu = "25.0"
+winit = "0.30"

@@ -1,0 +1,11 @@
+[package]
+name = "rmame-cps"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust Capcom CPS-1 and CPS-2 arcade hardware driver"
+
+[dependencies]
+rmame-core = { path = "../rmame-core" }
+rmame-m68k = { path = "../rmame-m68k" }
+rmame-sound = { path = "../rmame-sound" }
+rmame-z80 = { path = "../rmame-z80" }

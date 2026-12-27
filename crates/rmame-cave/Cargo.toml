@@ -1,0 +1,11 @@
+[package]
+name = "rmame-cave"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust CAVE 68000 arcade board driver"
+
+[dependencies]
+rmame-core = { path = "../rmame-core" }
+rmame-m68k = { path = "../rmame-m68k" }
+rmame-sound = { path = "../rmame-sound" }
+rmame-z80 = { path = "../rmame-z80" }
