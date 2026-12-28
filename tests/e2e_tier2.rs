@@ -4069,6 +4069,8 @@ fn t2_f13_03_directory_change_clears_history_cache_and_reloads_updated_dat() {
     fs::write(&h2, FixtureFactory::sample_history_xml()).expect("write h2");
 
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     cfg.insert(
         "history_path".into(),
         toml::Value::String(h1.display().to_string()),
@@ -4764,6 +4766,8 @@ fn t2_f15_03_preferences_dialog_wires_window_width_fullscreen_vsync_confirm_exit
     };
     let (env, _mock, mut cfg) = setup_mock_env(MockMameBuilder::new(), &[]);
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     set_table_bool(&mut cfg, "preferences", "confirm_exit", false);
     set_table_bool(&mut cfg, "preferences", "fullscreen", false);
     set_table_bool(&mut cfg, "preferences", "vsync", true);
@@ -4874,6 +4878,8 @@ fn t2_f15_04_legacy_rom_verify_dialog_x_close_button_closes_window() {
         &[("pacman", &[("pacman.6e", b"ROM")])],
     );
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     env.write_config_toml(&FixtureFactory::toml_table_to_string(&cfg))
         .expect("write config");
 
@@ -5740,6 +5746,8 @@ fn t2_f18_01_legacy_table_and_list_survive_theme_and_filter_changes() {
         ],
     );
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     cfg.insert("view_mode".into(), toml::Value::String("Table".into()));
     cfg.insert("theme".into(), toml::Value::String("DarkBlue".into()));
     env.write_config_toml(&FixtureFactory::toml_table_to_string(&cfg))

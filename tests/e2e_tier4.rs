@@ -2100,6 +2100,8 @@ fn t4_w10_legacy_shells_dock_and_classic_full_regression_journey() {
 
     // Step 2: LegacyClassic + LightClassic + show_fps + Cpu("Zilog Z80")
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     set_table_bool(&mut cfg, "preferences", "show_fps", true);
     set_table_bool(&mut cfg, "preferences", "search_new_games", true);
     cfg.insert("theme".into(), toml::Value::String("LightClassic".into()));

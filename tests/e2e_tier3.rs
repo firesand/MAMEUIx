@@ -2264,6 +2264,8 @@ fn t3_p22_preferences_dialog_cancel_vs_ok_atomic_config() {
     };
     let (env, _mock, mut cfg) = setup_mock_env(MockMameBuilder::new(), &[]);
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     set_table_bool(&mut cfg, "preferences", "search_new_games", true);
     cfg.insert("theme".into(), toml::Value::String("DarkBlue".into()));
     env.write_config_toml(&FixtureFactory::toml_table_to_string(&cfg))
@@ -2449,6 +2451,8 @@ fn t3_p23_mame_finder_switch_revalidates_and_invalidates_games_cache() {
         .expect("build mame1 in ~/.local/bin");
 
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     env.write_config_toml(&FixtureFactory::toml_table_to_string(&cfg))
         .expect("write initial config with mame0");
 
@@ -2602,6 +2606,8 @@ fn t3_p25_game_properties_partial_eq_in_advanced_mame_settings() {
         &[("pacman", &[("pacman.6e", b"ROM")])],
     );
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     env.write_config_toml(&FixtureFactory::toml_table_to_string(&cfg))
         .expect("write baseline config");
 
@@ -3019,6 +3025,8 @@ fn t3_p29_extended_listxml_metadata_renders_in_detail_and_rom_info() {
     for xml in [xml_empty, xml_rich] {
         let (env, _mock, mut cfg) = setup_mock_env(MockMameBuilder::new().with_listxml(xml), &[]);
         set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+        // The "Games loaded" pop-up would push the dialog down while it shows.
+        set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
         env.write_config_toml(&FixtureFactory::toml_table_to_string(&cfg))
             .expect("write legacy config");
         let m = env

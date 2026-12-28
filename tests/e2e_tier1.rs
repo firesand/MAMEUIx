@@ -4349,6 +4349,8 @@ fn t1_f15_04_preferences_dialog_cancel_discards_and_ok_persists_atomically() {
     };
     let (env, _mock, mut cfg) = setup_mock_env(MockMameBuilder::new(), &[]);
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     set_table_bool(&mut cfg, "preferences", "search_new_games", true);
     cfg.insert("theme".into(), toml::Value::String("DarkBlue".into()));
     env.write_config_toml(&FixtureFactory::toml_table_to_string(&cfg))
