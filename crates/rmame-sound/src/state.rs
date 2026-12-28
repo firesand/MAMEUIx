@@ -29,7 +29,7 @@ macro_rules! number {
         }
     )*};
 }
-number!(u8, u16, u32, u64, i32, f32);
+number!(u8, u16, u32, u64, i16, i32, i64, f32);
 
 impl Binary for usize {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -76,8 +76,8 @@ impl<T: Binary, const N: usize> Binary for [T; N] {
 // Keep read and write order in one place. Do not serialize struct padding,
 // native-size indexes, or Rust enum layouts.
 macro_rules! fields {
-    ($ty:ty, $($field:ident),+ $(,)?) => {
-        impl $crate::state::Binary for $ty {
+    ($ty:ty $([$($generic:tt)+])?, $($field:ident),+ $(,)?) => {
+        impl $(<$($generic)+>)? $crate::state::Binary for $ty {
             fn encode(&self, out: &mut Vec<u8>) {
                 $( $crate::state::Binary::encode(&self.$field, out); )+
             }
@@ -94,6 +94,12 @@ pub(super) trait Chip: Binary + Clone {
     const TAG: [u8; 4];
     fn config(&self) -> [u64; 3];
     fn valid(&self) -> bool;
+    /// Rebuilds what follows from the decoded fields.
+    fn restored(&mut self) {}
+    /// Reads the fields of a snapshot that has another tag.
+    fn upgrade(&mut self, _tag: [u8; 4], _data: &mut &[u8]) -> Result<(), CoreError> {
+        Err(invalid())
+    }
 }
 
 pub(super) fn save<T: Chip>(chip: &T, out: &mut Vec<u8>) {
@@ -107,20 +113,25 @@ pub(super) fn save<T: Chip>(chip: &T, out: &mut Vec<u8>) {
 pub(super) fn load<T: Chip>(chip: &mut T, data: &mut &[u8]) -> Result<(), CoreError> {
     // Immutable ROM slices are shared. No field in the input controls an
     // allocation or loop bound. Commit state and cursor together only on success.
-    let mut input = data.strip_prefix(&T::TAG).ok_or_else(invalid)?;
+    let (&tag, mut input) = data.split_first_chunk().ok_or_else(invalid)?;
     let mut config = [0u64; 3];
     config.decode(&mut input)?;
     if config != chip.config() {
         return Err(invalid());
     }
     let mut next = chip.clone();
-    next.decode(&mut input)?;
+    if tag == T::TAG {
+        next.decode(&mut input)?;
+    } else {
+        next.upgrade(tag, &mut input)?;
+    }
     let payload_len = data.len() - input.len();
     let mut expected = 0u32;
     expected.decode(&mut input)?;
     if crc32_ieee(&data[..payload_len]) != expected || !next.valid() {
         return Err(invalid());
     }
+    next.restored();
     *chip = next;
     *data = input;
     Ok(())
