@@ -12,8 +12,8 @@ use zip::CompressionMethod;
 
 use common::{
     FixtureFactory, IsolatedEnv, MockMameBuilder, X11Driver, XvfbGuard, count_defunct_children,
-    find_system_mame, git_ls_files, image_is_non_uniform, mameuix_bin, proc_cpu_ticks,
-    proc_vm_rss_kb, repo_root, write_executable_script,
+    find_system_mame, git_ls_files, image_is_non_uniform, is_git_checkout, mameuix_bin,
+    proc_cpu_ticks, proc_vm_rss_kb, repo_root, write_executable_script,
 };
 
 #[test]
@@ -31,8 +31,10 @@ fn self_test_repo_root_and_git_ls_files() {
         bin.display()
     );
 
-    let tracked = git_ls_files("Cargo.toml").expect("git ls-files Cargo.toml");
-    assert_eq!(tracked, vec!["Cargo.toml".to_string()]);
+    if is_git_checkout() {
+        let tracked = git_ls_files("Cargo.toml").expect("git ls-files Cargo.toml");
+        assert_eq!(tracked, vec!["Cargo.toml".to_string()]);
+    }
 }
 
 #[test]

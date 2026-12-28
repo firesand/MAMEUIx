@@ -370,6 +370,16 @@ impl RomSetLoader {
         blobs
     }
 
+    /// Whether there is an archive or an unpacked chip of `meta` itself. The
+    /// sets it shares chips with don't count.
+    pub fn has_own(&self, meta: &MachineMetadata) -> bool {
+        self.search_dirs.iter().any(|dir| {
+            let folder = dir.join(meta.short_name);
+            dir.join(format!("{}.zip", meta.short_name)).is_file()
+                || meta.roms.iter().any(|r| folder.join(r.name).is_file())
+        })
+    }
+
     /// Whether every required chip is listed in the archives or folders of
     /// `meta`. Reads archive indexes only. A damaged file can still fail to load.
     pub fn has_all(&self, meta: &MachineMetadata) -> bool {

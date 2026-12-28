@@ -14,8 +14,8 @@ use zip::CompressionMethod;
 use common::{
     FixtureFactory, IsolatedEnv, MockMameBuilder, MockMameHandle, X11Driver, XvfbGuard,
     count_defunct_children, find_system_mame, git_ls_files, image_has_pixel, image_is_non_uniform,
-    image_median_luma, image_median_rgb_in_rect, image_rect_diff_count, pixel_luma, proc_cpu_ticks,
-    proc_vm_rss_kb, repo_root,
+    image_median_luma, image_median_rgb_in_rect, image_rect_diff_count, is_git_checkout,
+    pixel_luma, proc_cpu_ticks, proc_vm_rss_kb, repo_root,
 };
 
 fn require_xvfb_and_x11() -> Option<(XvfbGuard, X11Driver)> {
@@ -376,11 +376,13 @@ fn t1_f01_03_manpages_reconciled_and_up_to_date() {
 #[test]
 #[ignore = "E2E suite - enabled in Final Milestone"]
 fn t1_f01_04_cfg_untracked_and_pkgbuild_clean() {
-    let tracked_cfg = git_ls_files("cfg/").expect("git ls-files cfg/");
-    assert!(
-        tracked_cfg.is_empty(),
-        "cfg/ must have zero git-tracked files, found: {tracked_cfg:?}"
-    );
+    if is_git_checkout() {
+        let tracked_cfg = git_ls_files("cfg/").expect("git ls-files cfg/");
+        assert!(
+            tracked_cfg.is_empty(),
+            "cfg/ must have zero git-tracked files, found: {tracked_cfg:?}"
+        );
+    }
 
     let pkgbuild = fs::read_to_string(repo_root().join("PKGBUILD")).expect("read PKGBUILD");
     assert!(

@@ -56,6 +56,14 @@ struct Keys {
 }
 
 impl Keys {
+    /// Forget taps and motion meant for the game before a break in it. Keys
+    /// still held go on counting, as F2 does through a reset.
+    fn settle(&mut self) {
+        self.pressed.clear();
+        self.motion = [0.; 2];
+        self.panels.settle();
+    }
+
     fn sample(&mut self) -> ArcadeInput {
         use KeyCode::*;
         let active = |k| self.held.contains(&k) || self.pressed.contains(&k);
@@ -226,7 +234,7 @@ impl Player {
     }
 
     fn resync(&mut self) {
-        self.keys = Keys::default();
+        self.keys.settle();
         if let Some(sound) = &self.sound {
             sound.hush();
         }
@@ -718,6 +726,22 @@ mod tests {
         let next = keys.sample();
         assert_eq!(next.mahjong, [0; 3]);
         assert_eq!(next.motion, [0, -1]);
+    }
+
+    #[test]
+    fn a_held_key_outlasts_a_reset_and_a_tap_does_not() {
+        let mut keys = Keys::default();
+        keys.held.insert(KeyCode::F2);
+        keys.pressed.extend([KeyCode::F2, KeyCode::Digit5]);
+        keys.motion = [3., 3.];
+        keys.settle();
+        for _ in 0..3 {
+            let input = keys.sample();
+            assert!(input.test && !input.p1.coin);
+            assert_eq!(input.motion, [0, 0]);
+        }
+        keys.held.remove(&KeyCode::F2);
+        assert!(!keys.sample().test);
     }
 
     #[test]

@@ -34,6 +34,12 @@ pub fn mameuix_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mameuix"))
 }
 
+/// Whether the source is a Git checkout. An archive of it, as distributions
+/// build, is not. In a linked worktree `.git` is a file.
+pub fn is_git_checkout() -> bool {
+    repo_root().join(".git").exists()
+}
+
 /// Runs `git ls-files -- <pathspec>` in `repo_root()` and returns non-empty lines.
 pub fn git_ls_files(pathspec: &str) -> io::Result<Vec<String>> {
     let output = Command::new("git")

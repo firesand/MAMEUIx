@@ -61,7 +61,7 @@ fn t5_salvage_config_clamps_negative_selected_mame_index() {
         "selected_mame_index = -5\n[filter_settings]\n[broken",
     )
     .unwrap();
-    let cfg = load_config_from_path(&path).unwrap();
+    let cfg = load_config_from_path(&path).config;
     assert_eq!(cfg.selected_mame_index, 0);
 }
 

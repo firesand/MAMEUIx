@@ -27,7 +27,7 @@ There are five commands. Anything else is the name of a game, or words from its 
 | `rmame ketsui` | Plays a game by set name or by words from its title. |
 | `rmame games cave 1995-2003` | Finds games. Narrow with words, years, `playable`, `ready`, `beyond-mame` or `parents`. Add `all` for sets that can't be played. |
 | `rmame show mmmbanc` | Shows how well a set runs, its hardware, its files and the keys of an unusual cabinet. |
-| `rmame check [GAME ...]` | Tests your files chip by chip. |
+| `rmame check [GAME ...]` | Tests your files chip by chip. A game counts as not in your folders when all you have of it are the system ROMs or its parent's. |
 | `rmame set [NAME VALUE]` | Shows or changes the settings. |
 
 Seven settings replace MAME's several hundred. Each one also works for a single run, as in `rmame ketsui --picture sharp`.
@@ -131,7 +131,7 @@ install -m644 crates/rmame-linux/pipewire.conf target/arcade/
 
 Neo Geo uses the first four buttons in A, B, C, D order. Street Fighter II uses the first three for punches and the last three for kicks. Use `--no-gamepad` for keyboard only. Use `--mute` to skip opening a sound device while keeping the sound chips running.
 
-P pauses or resumes. F4 changes the picture and F11 the full screen. F3 resets the board. F2 and 9 request test and service inputs where implemented. Esc exits.
+P pauses or resumes. F4 changes the picture and F11 the full screen. F3 resets the board. F2 and 9 request test and service inputs where implemented. Keys you hold count through a reset, so hold F2 and press F3 for boards that enter service mode at startup. Esc exits.
 
 ### Cabinet-specific controls
 

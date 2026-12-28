@@ -295,6 +295,8 @@ pub struct RomVerifyDialog {
     // Export options
     export_format: ExportFormat,
     export_error: Option<String>,
+    /// Why the last run ended before it had checked every game.
+    failure: Option<String>,
     // Verification manager
     verification_manager: Arc<VerificationManager>,
 }
@@ -384,6 +386,7 @@ impl Default for RomVerifyDialog {
             stats: VerificationStats::default(),
             export_format: ExportFormat::default(),
             export_error: None,
+            failure: None,
             verification_manager: Arc::new(VerificationManager::new()),
         }
     }
@@ -510,6 +513,8 @@ impl RomVerifyDialog {
                         self.verified_games = 0;
                         self.stats = VerificationStats::default();
                         self.export_error = None;
+                        self.failure = None;
+                        self.should_stop = false;
                         self.verification_manager.clear_results();
                     }
                 } else {
@@ -548,6 +553,9 @@ impl RomVerifyDialog {
 
             if let Some(err) = &self.export_error {
                 ui.colored_label(egui::Color32::RED, format!("⚠ {err}"));
+            }
+            if self.failure.is_some() || (self.should_stop && !self.is_verifying) {
+                ui.colored_label(egui::Color32::RED, format!("⚠ {}", self.outcome()));
             }
         });
 
@@ -881,6 +889,7 @@ impl RomVerifyDialog {
 
         self.is_verifying = true;
         self.should_stop = false;
+        self.failure = None;
         self.is_paused = false;
         if matches!(mode, VerifyMode::AllStreaming) {
             self.verification_results.clear();
@@ -1211,13 +1220,21 @@ impl RomVerifyDialog {
         }
         flush_batches(&mut pending_manager_batch, &mut pending_ui_batch);
 
-        if total_mame_sets_seen == 0 && !saw_romsets_summary && exit_code != Some(0) {
-            let detail = if stderr_tail.is_empty() {
-                format!("mame -verifyroms exited with {:?}", exit_code)
-            } else {
-                stderr_tail.join(" | ")
+        // Both emulators also fail when a set is bad, so the exit code alone
+        // doesn't tell whether they got to the end. MAME's last line does, and
+        // rmame has a line for every set.
+        let finished = saw_romsets_summary
+            || exit_code == Some(0)
+            || entries.iter().all(|(name, _)| seen_sets.contains(name));
+        if !finished {
+            let mut why = match total_mame_sets_seen {
+                0 => "nothing could be checked".to_string(),
+                _ => format!("{} of {total} sets checked", seen_sets.len()),
             };
-            let _ = tx.send(VerifyMessage::Error(detail));
+            if !stderr_tail.is_empty() {
+                why += &format!(" ({})", stderr_tail.join(" | "));
+            }
+            let _ = tx.send(VerifyMessage::Error(why));
             return;
         }
 
@@ -1625,6 +1642,22 @@ impl RomVerifyDialog {
         self.is_paused = false;
     }
 
+    /// How the last run ended.
+    fn outcome(&self) -> String {
+        if let Some(why) = &self.failure {
+            format!("Ended early, {why}")
+        } else if self.should_stop {
+            format!(
+                "Stopped, {} of {} checked",
+                self.verified_games, self.total_games
+            )
+        } else if self.verification_results.is_empty() {
+            "Idle — press Start to verify all sets".to_string()
+        } else {
+            "Complete".to_string()
+        }
+    }
+
     pub fn toggle_pause(&mut self) {
         self.is_paused = !self.is_paused;
         if let Some(control) = &self.control {
@@ -1645,10 +1678,8 @@ impl RomVerifyDialog {
             } else {
                 format!("Verifying {} …", self.current_game)
             }
-        } else if self.verification_results.is_empty() {
-            "Idle — press Start to verify all sets".to_string()
         } else {
-            "Complete".to_string()
+            self.outcome()
         };
 
         let eta_text = format!(
@@ -2046,6 +2077,7 @@ impl RomVerifyDialog {
                 }
                 VerifyMessage::Error(err) => {
                     log::error!("Verification error: {err}");
+                    self.failure = Some(err);
                     self.is_verifying = false;
                     self.is_paused = false;
                     finished = true;
@@ -2055,6 +2087,7 @@ impl RomVerifyDialog {
 
         if disconnected && !finished {
             log::error!("Verification worker disconnected unexpectedly before completing");
+            self.failure = Some("the check itself failed".to_string());
             self.is_verifying = false;
             self.is_paused = false;
             finished = true;
@@ -2719,6 +2752,50 @@ mod tests {
             VerificationStatus::NotFound
         );
         assert_eq!(dialog.verification_results.len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_that_breaks_off_is_not_complete() {
+        let games = ["alpha", "beta", "gamma"].map(|g| sample_game(g, g));
+        let run = |name: &str, body: &str| {
+            let tmp = TempDir::new().unwrap();
+            let script = write_mock_mame_script(tmp.path(), body);
+            let player = tmp.path().join(name);
+            fs::rename(script, &player).unwrap();
+            let mut config = AppConfig::default();
+            config.mame_executables.push(MameExecutable {
+                path: player.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+            let mut dialog = RomVerifyDialog::default();
+            dialog.start_verification_all(&config, &games);
+            assert!(wait_for_completion(&mut dialog, Duration::from_secs(5)));
+            dialog
+        };
+        let good = |set: &str| format!("echo '{{\"id\":\"{set}\",\"ok\":true}}'\n");
+        let bad = |set: &str| format!("echo '{{\"id\":\"{set}\",\"ok\":false}}'\n");
+
+        // Killed after the first set.
+        let killed = run("rmame", &(good("alpha") + "kill -9 $$"));
+        assert_eq!(killed.outcome(), "Ended early, 1 of 3 sets checked");
+        assert_eq!(killed.verification_results.len(), 1);
+        let status = killed.verification_manager();
+        let status = status.get_verification_status("beta");
+        assert_ne!(status, VerificationStatus::NotFound);
+        // The same exit code as for a bad set, but not all of them.
+        let failed = run("rmame", &(good("alpha") + "echo 'disk gone' >&2\nexit 1"));
+        let why = "Ended early, 1 of 3 sets checked (disk gone)";
+        assert_eq!(failed.outcome(), why);
+        let whole = good("alpha") + &bad("beta") + &good("gamma") + "exit 1";
+        assert_eq!(run("rmame", &whole).outcome(), "Complete");
+
+        let killed = run("mame", "echo 'romset alpha is good'\nkill -9 $$");
+        assert_eq!(killed.outcome(), "Ended early, 1 of 3 sets checked");
+        let mut stopped = run("mame", "echo 'romset alpha is good'\nexit 0");
+        assert_eq!(stopped.outcome(), "Complete");
+        stopped.stop_verification();
+        assert_eq!(stopped.outcome(), "Stopped, 3 of 3 checked");
     }
 
     #[test]

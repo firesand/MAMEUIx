@@ -4,7 +4,9 @@ use crate::catalog;
 use crate::settings::{self, Settings};
 use anyhow::{Context, Result, bail, ensure};
 use rmame_catalog::{Check, Game, Query, Support, parse_years};
-use rmame_core::{ArcadeInput, Machine, MachineMetadata, RomAuditStatus, RomSetLoader};
+use rmame_core::{
+    ArcadeInput, Machine, MachineMetadata, RomAuditEntry, RomAuditStatus, RomSetLoader,
+};
 use std::io::Write;
 
 const VERSION: &str = concat!("rmame ", env!("CARGO_PKG_VERSION"));
@@ -140,15 +142,19 @@ fn choose(words: &[String], loader: &RomSetLoader) -> Result<Game> {
         return Ok(game);
     }
     let (q, _) = query(words);
-    let mut found: Vec<_> = catalog::games()
-        .into_iter()
-        .filter(|g| q.matches(g))
-        .collect();
+    let mut found = catalog::games();
+    // Looking up every game takes longer, so only when that is the question.
+    if q.ready {
+        catalog::mark_ready(&mut found, loader);
+    }
+    found.retain(|g| q.matches(g));
     ensure!(
         !found.is_empty(),
         "nothing matches {text:?}, try rmame games"
     );
-    catalog::mark_ready(&mut found, loader);
+    if !q.ready {
+        catalog::mark_ready(&mut found, loader);
+    }
     // Revisions of one game: take the main one, or the first you own.
     let family = |g: &Game| g.parent.clone().unwrap_or_else(|| g.id.clone());
     let first = family(&found[0]);
@@ -353,24 +359,52 @@ fn check(args: &Args, loader: &RomSetLoader, out: &mut (impl Write + Send)) -> R
     Ok(())
 }
 
+/// Whether the ROM folders hold nothing of `m` but what other sets share with
+/// it, such as the system ROMs. A parent can also have another chip of the
+/// same name, which says nothing about `m`.
+fn is_absent(m: &MachineMetadata, entries: &[RomAuditEntry], loader: &RomSetLoader) -> bool {
+    if loader.has_own(m) {
+        return false;
+    }
+    let sets = [m.clone_of, m.rom_of].map(|set| catalog::find(set?));
+    let shared: Vec<_> = sets.iter().flatten().flat_map(|set| set.roms).collect();
+    // A system's archive also has versions that only a few games use.
+    let system = sets.into_iter().flatten().find(|set| set.is_bios);
+    let system = system.map(|set| {
+        let within = MachineMetadata {
+            short_name: set.short_name,
+            clone_of: None,
+            rom_of: None,
+            ..*m
+        };
+        loader.audit(&within).entries
+    });
+    let good = |e: &RomAuditEntry| matches!(e.status, RomAuditStatus::Ok);
+    !m.roms.iter().zip(entries).enumerate().any(|(n, (r, e))| {
+        good(e)
+            && !system.as_ref().is_some_and(|s| good(&s[n]))
+            && !shared
+                .iter()
+                .any(|s| (s.size, s.crc32) == (r.size, r.crc32))
+    })
+}
+
 fn inspect(m: &MachineMetadata, loader: &RomSetLoader) -> Check {
     use RomAuditStatus::*;
     let entries = loader.audit(m).entries;
     let mut report = Check {
         id: m.short_name.into(),
         ok: true,
-        absent: entries
-            .iter()
-            .all(|e| matches!(e.status, Missing | OptionalMissing)),
+        absent: false,
         missing: vec![],
         wrong: vec![],
     };
     // A chip wired to several places is still one file.
     let mut seen = std::collections::HashSet::new();
-    for e in entries.into_iter().filter(|e| seen.insert(e.name.clone())) {
+    for e in entries.iter().filter(|e| seen.insert(&e.name)) {
         match e.status {
             Ok | OptionalMissing => continue,
-            Missing => report.missing.push(e.name),
+            Missing => report.missing.push(e.name.clone()),
             SizeMismatch { expected, actual } => report
                 .wrong
                 .push(format!("{} is {actual} bytes, not {expected}", e.name)),
@@ -380,6 +414,7 @@ fn inspect(m: &MachineMetadata, loader: &RomSetLoader) -> Check {
         }
         report.ok = false;
     }
+    report.absent = !report.ok && is_absent(m, &entries, loader);
     report
 }
 
@@ -530,6 +565,7 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(Into::into).collect()
@@ -569,6 +605,53 @@ mod tests {
                 .to_string()
                 .contains("nothing matches")
         );
+    }
+
+    /// Files of the right length for `sets` in a folder of its own.
+    fn collection(name: &str, sets: &[&str]) -> (PathBuf, RomSetLoader) {
+        let root = std::env::temp_dir().join(format!("rmame-{name}-{}", std::process::id()));
+        for set in sets {
+            let m = catalog::find(set).unwrap();
+            let folder = root.join(set);
+            std::fs::create_dir_all(&folder).unwrap();
+            for r in m.roms {
+                let file = std::fs::File::create(folder.join(r.name)).unwrap();
+                file.set_len(r.size as u64).unwrap();
+            }
+        }
+        (root.clone(), RomSetLoader::new(vec![root]))
+    }
+
+    #[test]
+    fn ready_narrows_a_search_for_one_game() {
+        let (root, loader) = collection("ready", &["ket", "neogeo"]);
+        let pick = |text: &str| choose(&words(text), &loader).map(|g| g.id);
+        assert_eq!(pick("ready ketsui").unwrap(), "ket");
+        let nothing = pick("ready espgaluda").unwrap_err().to_string();
+        assert!(nothing.contains("nothing matches"), "{nothing}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn games_you_do_not_own_are_no_problem() {
+        // The parent has the system ROMs' names and those of its clones.
+        let (root, loader) = collection("absent", &["neogeo", "kof98"]);
+        let check = |set: &str| inspect(catalog::find(set).unwrap(), &loader);
+        for set in ["mslug", "mslug3", "kof98a", "kof99", "ket"] {
+            let report = check(set);
+            assert!(!report.ok && report.absent, "{set}");
+        }
+        // These are there, and wrong.
+        for set in ["neogeo", "kof98"] {
+            let report = check(set);
+            assert!(!report.ok && !report.absent, "{set}");
+        }
+        std::fs::create_dir(root.join("mslug")).unwrap();
+        assert!(check("mslug").absent);
+        let chip = catalog::find("mslug").unwrap().roms[0].name;
+        std::fs::write(root.join("mslug").join(chip), "half").unwrap();
+        assert!(!check("mslug").absent);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

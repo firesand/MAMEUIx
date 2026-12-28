@@ -117,14 +117,14 @@ pub struct MameApp {
 }
 
 impl MameApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, loaded: crate::config::LoadedConfig) -> Self {
         // Register named Public Sans weight families before the first UI pass.
         // Redesign styles can then safely reference them without affecting the
         // legacy shell's default proportional font family.
         RedesignTokens::install_fonts(&cc.egui_ctx);
 
         let force_redesign = std::env::args().any(|a| a == "--redesign");
-        let mut config = crate::config::load_config().unwrap_or_default();
+        let crate::config::LoadedConfig { mut config, notice } = loaded;
         let runtime_shell_override = if force_redesign {
             log::info!("Redesign preview shell enabled (--redesign)");
             Some(UiShellMode::RedesignPreview)
@@ -156,6 +156,10 @@ impl MameApp {
         config.filter_settings.migrate_from_legacy();
 
         let mut app = Self::build_app(config, runtime_shell_override);
+        if let Some(notice) = notice {
+            log::warn!("{notice}");
+            app.notifications.error_detailed("Settings", notice);
+        }
 
         // Initialize MAME finder dialog if needed
         if show_mame_finder {
@@ -520,6 +524,39 @@ impl MameApp {
         });
     }
 
+    /// The selected emulator, if it is rmame. It knows itself which of its games
+    /// it can start, and finds ROM folders in its own settings too.
+    fn selected_rmame(&self) -> Option<&str> {
+        let selected = self.config.selected_mame_index;
+        let path = &self.config.mame_executables.get(selected)?.path;
+        crate::mame::rmame::is_rmame(path).then_some(path)
+    }
+
+    /// Ask rmame which games it can start, with the folders a launch gets.
+    fn ask_rmame_for_roms(&mut self, player: String) {
+        let folders = crate::mame::rom_folders(&self.config);
+        let mut games = self.games.clone();
+        let (tx, rx) = mpsc::channel();
+        self.loading_rx = Some(rx);
+        self.loading_stage = LoadingStage::ScanningRoms;
+        self.loading_progress = (0, 0);
+        thread::spawn(move || {
+            let _ = tx.send(LoadingMessage::RomScanStarted);
+            let ready = crate::mame::rmame::ready_sets(&player, &folders);
+            if let Err(why) = &ready {
+                log::warn!("No ROM status from {player}: {why}");
+            }
+            for game in &mut games {
+                game.status = match &ready {
+                    Ok(ready) if ready.contains(&game.name) => RomStatus::Available,
+                    Ok(_) => RomStatus::Missing,
+                    Err(_) => RomStatus::Unknown,
+                };
+            }
+            let _ = tx.send(LoadingMessage::RomScanComplete(games));
+        });
+    }
+
     pub fn reload_roms_threaded(&mut self) {
         if self.games.is_empty() {
             log::warn!("No game catalog loaded - need to load MAME data first");
@@ -529,6 +566,11 @@ impl MameApp {
 
         if self.loading_stage == LoadingStage::ScanningRoms {
             log::debug!("ROM scan already in progress");
+            return;
+        }
+
+        if let Some(player) = self.selected_rmame() {
+            self.ask_rmame_for_roms(player.to_string());
             return;
         }
 
@@ -614,7 +656,9 @@ impl MameApp {
                             shell.state.mark_table_dirty();
                         }
 
-                        if !Self::valid_rom_scan_dirs(&self.config).is_empty() {
+                        if self.selected_rmame().is_some()
+                            || !Self::valid_rom_scan_dirs(&self.config).is_empty()
+                        {
                             need_rom_scan = true;
                             should_keep_receiver = false;
                         } else {
@@ -702,7 +746,9 @@ impl MameApp {
             LoadingStage::Idle | LoadingStage::Complete | LoadingStage::Error => {
                 if self.games.is_empty() {
                     self.load_mame_data_threaded();
-                } else if Self::valid_rom_scan_dirs(&self.config).is_empty() {
+                } else if self.selected_rmame().is_none()
+                    && Self::valid_rom_scan_dirs(&self.config).is_empty()
+                {
                     self.load_mame_data_threaded();
                 } else {
                     self.reload_roms_threaded();
@@ -2359,7 +2405,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         app.config.preferences.sync_legacy_layout_flag();
         crate::config::save_config_to_path(&app.config, &path).unwrap();
-        let reloaded = crate::config::load_config_from_path(&path).unwrap();
+        let reloaded = crate::config::load_config_from_path(&path).config;
         assert_eq!(reloaded.preferences.ui_shell, UiShellMode::LegacyClassic);
 
         app.clear_runtime_shell_override();
@@ -2451,6 +2497,78 @@ mod tests {
         assert_eq!(app.all_manufacturers, vec!["Namco".to_string()]);
         assert_eq!(app.category_manager.categories.len(), 2);
         assert!(app.game_index_manager.game_index.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rmame_says_itself_which_games_are_available() {
+        // `keta` is ready from the player's own settings, and `kof98` from the
+        // folders set here.
+        let lines = include_str!("../../tests/fixtures/rmame-games.jsonl");
+        let list = |ready: &str| {
+            let mark = |line: &str| match line.contains(&format!("\"id\":\"{ready}\"")) {
+                true => line.replace("\"ready\":false", "\"ready\":true"),
+                false => line.to_string(),
+            };
+            lines.lines().map(mark).collect::<Vec<_>>().join("\n")
+        };
+        let dir = TempDir::new().unwrap();
+        let player = dir.path().join("rmame");
+        let body = format!(
+            "case \"$*\" in\n'games all --json') cat <<'E'\n{}\nE\n;;\n\
+             'games all --json --roms /not/there') cat <<'E'\n{}\nE\n;;\nesac\n",
+            list("keta"),
+            list("kof98")
+        );
+        crate::mame::write_test_script(&player, &body);
+
+        let mut config = AppConfig::default();
+        config.mame_executables.push(crate::models::MameExecutable {
+            path: player.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let mut app = MameApp::build_app(config, None);
+        let wait = |app: &mut MameApp| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while app.loading_stage != LoadingStage::Complete && Instant::now() < deadline {
+                app.process_loading_messages();
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(app.loading_stage, LoadingStage::Complete);
+            assert!(app.game_index_manager.game_index.is_some());
+            let mut status: Vec<_> = app
+                .games
+                .iter()
+                .map(|g| (g.name.clone(), g.status))
+                .collect();
+            status.sort_by(|a, b| a.0.cmp(&b.0));
+            status
+        };
+        let (tx, rx) = mpsc::channel();
+        app.loading_rx = Some(rx);
+        let games = vec![
+            sample_game("keta", "Shooter"),
+            sample_game("kof98", "Fighter"),
+        ];
+        tx.send(LoadingMessage::MameLoadComplete(games, vec![]))
+            .unwrap();
+        app.loading_stage = LoadingStage::LoadingMame;
+        let own = wait(&mut app);
+
+        app.config.rom_paths.push("/not/there".into());
+        app.on_refresh_clicked();
+        let given = wait(&mut app);
+        let named = |keta, kof98| vec![("keta".to_string(), keta), ("kof98".to_string(), kof98)];
+        assert_eq!(own, named(RomStatus::Available, RomStatus::Missing));
+        assert_eq!(given, named(RomStatus::Missing, RomStatus::Available));
+
+        // A player that can't answer leaves the list, without a claim.
+        crate::mame::write_test_script(&player, "exit 1");
+        app.on_refresh_clicked();
+        assert_eq!(
+            wait(&mut app),
+            named(RomStatus::Unknown, RomStatus::Unknown)
+        );
     }
 
     #[test]

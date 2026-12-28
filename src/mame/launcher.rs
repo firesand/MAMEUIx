@@ -13,6 +13,18 @@ pub struct GameSessionEnded {
     pub stderr_output: String,
 }
 
+/// The ROM folders for a launch. Software-list ROM sets are found through
+/// rompath too.
+pub(crate) fn rom_folders(config: &AppConfig) -> String {
+    let folders = config
+        .rom_paths
+        .iter()
+        .chain(config.extra_rom_dirs.iter())
+        .chain(config.software_rom_paths.iter());
+    let folders: Vec<_> = folders.map(|p| p.to_string_lossy()).collect();
+    folders.join(";")
+}
+
 fn build_launch_command(
     rom_name: &str,
     software_name: Option<&str>,
@@ -33,15 +45,7 @@ fn build_launch_command(
 
     let mut cmd = Command::new(&mame.path);
 
-    // Add ROM paths. Software-list ROM sets are found through rompath too.
-    let rom_paths = config
-        .rom_paths
-        .iter()
-        .chain(config.extra_rom_dirs.iter())
-        .chain(config.software_rom_paths.iter())
-        .map(|p| p.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(";");
+    let rom_paths = rom_folders(config);
     if super::rmame::is_rmame(&mame.path) {
         let cmd = super::rmame::launch_command(&mame.path, rom_name, &rom_paths, config);
         return Ok(cmd);

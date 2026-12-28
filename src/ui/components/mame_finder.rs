@@ -233,7 +233,7 @@ impl MameFinderDialog {
 
             // Estimate game count based on version
             let game_count = if crate::mame::rmame::is_rmame(path) {
-                crate::mame::rmame::count_games(path).unwrap_or(0)
+                crate::mame::rmame::count_games(path)?
             } else if version.contains("0.27") || version.contains("0.28") {
                 48000
             } else if version.contains("0.26") {

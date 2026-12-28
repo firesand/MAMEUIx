@@ -630,7 +630,7 @@ pub struct AppConfig {
 
     // ROM directory configuration
     #[serde(rename = "rom_dirs", default, skip_serializing)]
-    legacy_rom_dirs: Vec<PathBuf>, // Legacy duplicate key migrated into rom_paths
+    pub(crate) legacy_rom_dirs: Vec<PathBuf>, // Legacy duplicate key migrated into rom_paths
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rom_paths: Vec<PathBuf>, // Primary ROM paths
     #[serde(skip_serializing_if = "Vec::is_empty")]

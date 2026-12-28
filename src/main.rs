@@ -6,7 +6,8 @@ fn main() -> Result<()> {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
 
-    let startup_config = mameuix::config::load_config().unwrap_or_default();
+    let loaded = mameuix::config::load_config();
+    let startup_config = &loaded.config;
     let width = startup_config
         .window_width
         .unwrap_or(startup_config.preferences.window_width)
@@ -38,7 +39,7 @@ fn main() -> Result<()> {
     eframe::run_native(
         "MAMEUIx",
         options,
-        Box::new(|cc| Ok(Box::new(MameApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(MameApp::new(cc, loaded)))),
     )
     .map_err(|e| anyhow::anyhow!("Failed to run app: {}", e))
 }

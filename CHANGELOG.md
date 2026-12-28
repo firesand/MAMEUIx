@@ -15,6 +15,9 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 ### Fixed
 
 - Prevented the Classic shell from rendering duplicate legacy toolbars, which made the File, Game, Options, Tools, and Help menus unresponsive; existing Classic preferences now work without deleting user configuration.
+- A damaged settings file no longer costs play statistics, favorites or folders. MAMEUIx keeps every setting it can still read, puts a copy of the file beside it before anything is saved, and names what was reset.
+- A ROM check that breaks off now says so and leaves the games it never reached unmarked. It used to report completion and mark them as not found.
+- The tests pass in source archives without Git metadata, as distributions build them.
 
 ## [0.1.6] - 2026-07-11
 

@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
-/// Queue between the game and the sound card, 170 ms of stereo samples.
-const QUEUE: usize = 1 << 13;
+/// Queue between the game and the sound card, 1.3 seconds of stereo samples.
+/// Only what the sound card's blocks need is ever used.
+const QUEUE: usize = 1 << 16;
 /// Longest burst: the samples of one picture at 55 pictures a second.
 const PICTURE: usize = 873;
 
@@ -98,6 +99,17 @@ impl Kernel {
     }
 }
 
+/// What a block longer than a picture needs on top of its own length. The next
+/// picture can come just after such a block instead of just before it.
+fn slack(need: usize) -> usize {
+    need.saturating_sub(PICTURE).min(PICTURE)
+}
+
+/// Samples to have before a block of `need` starts the sound.
+fn reserve(need: usize) -> usize {
+    need.max(PICTURE) + slack(need)
+}
+
 /// The sound card's side of the queue.
 struct Mixer {
     shared: Arc<Shared>,
@@ -115,6 +127,9 @@ struct Mixer {
     /// Samples that should always remain queued. Grows with each gap.
     margin: usize,
     lowest: usize,
+    /// Samples one block takes. Sound cards that vary their blocks go on
+    /// counting as large for a while after a large one.
+    block: usize,
     until_check: usize,
     rate: usize,
 }
@@ -137,6 +152,7 @@ impl Mixer {
             volume: volume * volume,
             margin: AUDIO_SAMPLE_RATE as usize / 200,
             lowest: usize::MAX,
+            block: 0,
             until_check: rate as usize / 4,
             rate: rate as usize,
         }
@@ -160,14 +176,15 @@ impl Mixer {
             read = written;
             self.stop(false);
         }
-        let enough = self.margin + PICTURE;
+        let need = ((out.len() as f64 * self.step) as usize).min(QUEUE / 2);
+        self.block = need.max(self.block - self.block / 16);
+        let enough = self.margin + reserve(self.block);
         if queued(read) > enough + 3 * PICTURE {
             // The sound card slept. Join the game where it is now.
             read = written.wrapping_sub(enough);
             self.stop(self.playing);
         }
-        let need = (out.len() as f64 * self.step) as usize;
-        if !self.playing && queued(read) >= enough.max(need + self.margin) {
+        if !self.playing && queued(read) >= self.margin + reserve(need) {
             self.playing = true;
             self.fade = 0.;
         }
@@ -206,15 +223,25 @@ impl Mixer {
         }
         self.until_check = self.until_check.saturating_sub(out.len());
         if self.until_check == 0 {
-            self.until_check = self.rate / 4;
+            // What is left differs from block to block, as pictures come in
+            // between. Only the least of several says something.
+            self.until_check = (self.rate / 4).max(8 * out.len()).min(3 * self.rate);
             if self.lowest != usize::MAX {
                 let excess = self.lowest as f64 - self.margin as f64;
+                // What long blocks have on top may come and go.
+                let excess = excess - excess.clamp(0., slack(self.block) as f64);
                 let wanted = (excess * 2e-5).clamp(-0.005, 0.005);
                 self.trim += (wanted - self.trim) * 0.5;
             }
             self.lowest = usize::MAX;
         }
     }
+}
+
+/// Whether the driver used up all it had and fell silent in the time between
+/// two calls. It had `ahead` waiting, and at least the last block.
+fn ran_dry(between: Duration, ahead: Duration, last_block: Duration) -> bool {
+    between > ahead.max(last_block) + Duration::from_millis(40)
 }
 
 pub(crate) struct Sound {
@@ -311,7 +338,7 @@ impl Sound {
         };
         let mut mixer = Mixer::new(shared.clone(), rate, volume);
         let mut mixed = Vec::new();
-        let mut last: Option<Instant> = None;
+        let mut last: Option<(Instant, Duration)> = None;
         let stream = device.build_output_stream(
             config,
             move |out: &mut [T], info| {
@@ -319,12 +346,12 @@ impl Sound {
                 let time = info.timestamp();
                 let ahead = time.playback.duration_since(&time.callback);
                 let ahead = ahead.unwrap_or_default();
-                // The driver restarts silently after running dry.
-                let dry = ahead + Duration::from_millis(40);
-                if last.is_some_and(|t| now - t > dry) && mixer.playing {
+                // The driver restarts without a word after running dry.
+                if last.is_some_and(|(t, block)| ran_dry(now - t, ahead, block)) && mixer.playing {
                     mixer.stop(true);
                 }
-                last = Some(now);
+                let block = (out.len() / channels) as f64 / f64::from(rate);
+                last = Some((now, Duration::from_secs_f64(block)));
                 mixed.clear();
                 mixed.resize(out.len() / channels, [0f32; 2]);
                 let queue = &mixer.shared;
@@ -447,6 +474,73 @@ mod tests {
         assert!((1..=4).contains(&gaps), "{gaps}");
         play(&mut mixer, 60., 384, 48000., 60., late);
         assert_eq!(shared.gaps.load(Relaxed), gaps);
+    }
+
+    #[test]
+    fn sound_cards_that_take_long_blocks_still_get_sound() {
+        for (rate, block) in [
+            (48000, 2048),
+            (48000, 3840),
+            (48000, 4096),
+            (44100, 8192),
+            (48000, 16384),
+            (96000, 16384),
+        ] {
+            let shared = Shared::new();
+            let mut mixer = Mixer::new(shared.clone(), rate, 100);
+            let out = play(&mut mixer, 59.17, block, f64::from(rate), 60., |_| 0.);
+            let gaps = shared.gaps.load(Relaxed);
+            assert_eq!(gaps, 0, "{block} at {rate}");
+            // A tone at this level never rests for 5 ms.
+            let start = out.iter().position(|s| s[0].abs() > 0.1);
+            let start = start.unwrap_or_else(|| panic!("silent, {block} at {rate}"));
+            assert!(start < 4 * block + 9600, "{start}, {block} at {rate}");
+            for part in out[start + 200..].chunks_exact(rate as usize / 200) {
+                assert!(part.iter().any(|s| s[0].abs() > 0.1));
+            }
+            // The two clocks agree, and any correction is heard as pitch.
+            assert!(mixer.trim.abs() < 1e-3, "{}, {block} at {rate}", mixer.trim);
+            for (refresh, error) in [(60., 4e-4), (59.17, -4e-4), (54.25, -1e-3)] {
+                let shared = Shared::new();
+                let mut mixer = Mixer::new(shared.clone(), rate, 100);
+                let real = f64::from(rate) * (1. + error);
+                play(&mut mixer, refresh, block, real, 90., |_| 0.);
+                let gaps = shared.gaps.load(Relaxed);
+                assert!(gaps <= 1, "{gaps}, {block} at {rate}, {refresh} {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_block_is_no_interruption() {
+        let ms = Duration::from_millis;
+        assert!(!ran_dry(ms(8), ms(24), ms(8)));
+        assert!(ran_dry(ms(80), ms(24), ms(8)));
+        // 4096 samples from a driver that doesn't say how much it holds.
+        assert!(!ran_dry(ms(86), ms(0), ms(85)));
+        assert!(ran_dry(ms(140), ms(0), ms(85)));
+    }
+
+    #[test]
+    fn a_block_of_any_size_can_follow_any_other() {
+        for sizes in [&[4096, 256][..], &[256, 256, 256, 6000], &[20000, 100]] {
+            let shared = Shared::new();
+            let mut mixer = Mixer::new(shared.clone(), 48000, 100);
+            let (mut played, mut made, mut heard) = (0, 0, 0);
+            for n in 0..2000 {
+                while made <= played {
+                    mixer.shared.push(&[9000; 1622]);
+                    made += 811;
+                }
+                let mut out = vec![[0f32; 2]; sizes[n % sizes.len()]];
+                mixer.fill(&mut out);
+                played += out.len();
+                heard += out.iter().filter(|s| s[0] > 0.2).count();
+            }
+            let gaps = shared.gaps.load(Relaxed);
+            assert!(gaps <= 8, "{gaps} gaps, {sizes:?}");
+            assert!(heard * 10 > played * 9, "{heard} of {played}, {sizes:?}");
+        }
     }
 
     #[test]

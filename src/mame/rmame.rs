@@ -1,6 +1,7 @@
 //! The bundled Rust emulator has its own commands and reports what it can do
 //! as `rmame-catalog` lines. Everything that differs from MAME is here.
 use crate::models::AppConfig;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
@@ -16,11 +17,33 @@ pub fn is_rmame(path: impl AsRef<Path>) -> bool {
 /// `rmame games all --json`, read with [`rmame_catalog::read`].
 pub const LIST_GAMES: [&str; 3] = ["games", "all", "--json"];
 
-/// The number of sets a build describes, from the first line of its catalog.
-pub fn count_games(path: &str) -> Option<usize> {
-    let output = Command::new(path).args(LIST_GAMES).output().ok()?;
-    let (header, _) = rmame_catalog::read(&output.stdout[..]).ok()?;
-    Some(header.games)
+fn list_games(cmd: &mut Command) -> Result<Vec<rmame_catalog::Game>, String> {
+    let output = cmd.output().map_err(|e| format!("Cannot run: {e}"))?;
+    let (_, games) = rmame_catalog::read(&output.stdout[..]).map_err(|why| {
+        let said = String::from_utf8_lossy(&output.stderr);
+        let why = said.lines().next().map_or(why, str::to_string);
+        format!("This rmame doesn't fit this MAMEUIx, use the one that came with it ({why})")
+    })?;
+    Ok(games)
+}
+
+/// The number of sets a build describes. An error if it is one that MAMEUIx
+/// can't work with.
+pub fn count_games(path: &str) -> Result<usize, String> {
+    list_games(Command::new(path).args(LIST_GAMES)).map(|games| games.len())
+}
+
+/// The sets whose files are all there. Without `rompath` these are the folders
+/// in rmame's own settings, as for a launch.
+pub fn ready_sets(path: &str, rompath: &str) -> Result<HashSet<String>, String> {
+    let mut cmd = Command::new(path);
+    cmd.args(LIST_GAMES);
+    if !rompath.is_empty() {
+        cmd.arg("--roms").arg(rompath);
+    }
+    let games = list_games(&mut cmd)?;
+    let ready = games.into_iter().filter(|g| g.ready == Some(true));
+    Ok(ready.map(|g| g.id).collect())
 }
 
 /// Check one set, or all of them. Each output line is a [`rmame_catalog::Check`].
@@ -52,7 +75,8 @@ pub fn launch_command(path: &str, set: &str, rompath: &str, config: &AppConfig) 
         }
         let decibels = f32::from(p.sound.volume_attenuation);
         if decibels < 0.0 {
-            let percent = 100.0 * 10f32.powf(decibels / 20.0);
+            // Loudness in rmame follows the square of the percentage.
+            let percent = 100.0 * 10f32.powf(decibels / 40.0);
             cmd.args(["--volume", &format!("{percent:.0}")]);
         }
         if p.sound.sound_mode == crate::models::SoundMode::None {
@@ -94,7 +118,47 @@ mod tests {
         props.sound.volume_attenuation = -6;
         config.game_properties.insert("ket".into(), props);
         let tuned = args(&launch_command("rmame", "ket", "", &config));
-        assert_eq!(tuned[3..], ["--fullscreen", "yes", "--volume", "50"]);
+        assert_eq!(tuned[3..], ["--fullscreen", "yes", "--volume", "71"]);
+        let level = 20.0 * (0.71f32 * 0.71).log10();
+        assert!((level + 6.0).abs() < 0.1, "{level}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_player_is_asked_what_it_can_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let player = dir.path().join("rmame");
+        let path = player.to_str().unwrap();
+        let write = |body: &str| crate::mame::write_test_script(&player, body);
+
+        let game = |id: &str, ready: bool| {
+            format!(
+                r#"{{"id":"{id}","title":"","year":"","maker":"","board":"","support":"playable","ready":{ready}}}"#
+            )
+        };
+        let games = [game("ket", true), game("espgal", false)].join("\n");
+        let list = format!(
+            r#"{{"kind":"{}","format":{},"version":"rmame 1","games":2}}"#,
+            rmame_catalog::Header::KIND,
+            rmame_catalog::FORMAT
+        );
+        write(&format!(
+            "[ \"$*\" = 'games all --json --roms /a;/b' ] && echo nothing && exit\ncat <<'E'\n{list}\n{games}\nE"
+        ));
+        assert_eq!(count_games(path), Ok(2));
+        assert_eq!(ready_sets(path, "").unwrap(), ["ket".to_string()].into());
+        // The folders reach the player.
+        assert!(ready_sets(path, "/a;/b").is_err());
+
+        for body in [
+            "echo 'rmame: unknown command games' >&2\nexit 1".to_string(),
+            format!("echo '{}'", list.replace("format\":", "format\":9")),
+            format!("echo '{list}'"),
+        ] {
+            write(&body);
+            let err = count_games(path).unwrap_err();
+            assert!(err.contains("doesn't fit this MAMEUIx"), "{err}");
+        }
     }
 
     #[test]

@@ -30,6 +30,11 @@ pub(super) struct Panels {
 }
 
 impl Panels {
+    /// Forget taps nobody has seen yet. A finger still down goes on counting.
+    pub(super) fn settle(&mut self) {
+        self.taps = Default::default();
+    }
+
     pub(super) fn event(&mut self, event: &WindowEvent, area: [f32; 4], single: bool) {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
