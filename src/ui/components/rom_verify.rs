@@ -1056,13 +1056,8 @@ impl RomVerifyDialog {
         verification_manager: &Arc<VerificationManager>,
         tx: &mpsc::Sender<VerifyMessage>,
     ) {
-        let mut cmd = Command::new(mame_path);
-        if let Some(rp) = rompath {
-            cmd.arg("-rompath").arg(rp);
-        }
-        cmd.arg("-verifyroms")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut cmd = verify_command(mame_path, rompath, None);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -1142,7 +1137,23 @@ impl RomVerifyDialog {
                         stderr_tail.push(trimmed.to_string());
                     }
 
-                    if let Some((set_name, summary_exit)) = parse_romset_summary_line(trimmed) {
+                    if let Some(result) = parse_rmame_check(trimmed, |set| catalog_map.get(set)) {
+                        total_mame_sets_seen += 1;
+                        let set_name = result.game_name.clone();
+                        if catalog_map.contains_key(set_name.as_str())
+                            && seen_sets.insert(set_name.clone())
+                        {
+                            pending_manager_batch.push((set_name.clone(), result.clone()));
+                            pending_ui_batch.push(result);
+                            if pending_ui_batch.len() >= 64 {
+                                flush_batches(&mut pending_manager_batch, &mut pending_ui_batch);
+                                let progress = seen_sets.len() as f32 / total as f32;
+                                let _ = tx.send(VerifyMessage::Progress(progress, set_name));
+                            }
+                        }
+                    } else if let Some((set_name, summary_exit)) =
+                        parse_romset_summary_line(trimmed)
+                    {
                         total_mame_sets_seen += 1;
                         let mut set_lines = pending_lines.remove(&set_name).unwrap_or_default();
                         set_lines.push(trimmed.to_string());
@@ -1239,14 +1250,8 @@ impl RomVerifyDialog {
         description: &str,
         control: &VerifyControl,
     ) -> VerificationResult {
-        let mut cmd = Command::new(mame_path);
-        if let Some(rp) = rompath {
-            cmd.arg("-rompath").arg(rp);
-        }
-        cmd.arg("-verifyroms")
-            .arg(game_name)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut cmd = verify_command(mame_path, rompath, Some(game_name));
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -1337,7 +1342,18 @@ impl RomVerifyDialog {
         }
         let exit_code = control.unregister_and_wait(&child_handle);
 
-        parse_verification_output(game_name, description, &stdout_str, &stderr_str, exit_code)
+        stdout_str
+            .lines()
+            .find_map(|line| parse_rmame_check(line, |_| Some(&description)))
+            .unwrap_or_else(|| {
+                parse_verification_output(
+                    game_name,
+                    description,
+                    &stdout_str,
+                    &stderr_str,
+                    exit_code,
+                )
+            })
     }
 
     pub fn parse_verification_output(
@@ -2053,6 +2069,40 @@ impl RomVerifyDialog {
     }
 }
 
+fn verify_command(path: &str, rompath: Option<&std::ffi::OsStr>, set: Option<&str>) -> Command {
+    if crate::mame::rmame::is_rmame(path) {
+        return crate::mame::rmame::check_command(path, rompath, set);
+    }
+    let mut cmd = Command::new(path);
+    if let Some(folders) = rompath {
+        cmd.arg("-rompath").arg(folders);
+    }
+    cmd.arg("-verifyroms").args(set);
+    cmd
+}
+
+/// One line of `rmame check --json`. MAME never prints a line like it.
+fn parse_rmame_check<'a>(
+    line: &str,
+    describe: impl Fn(&str) -> Option<&'a &'a str>,
+) -> Option<VerificationResult> {
+    let check: rmame_catalog::Check = serde_json::from_str(line.trim()).ok()?;
+    let description = describe(&check.id).map_or(check.id.as_str(), |s| s);
+    Some(VerificationResult {
+        description: description.to_string(),
+        status: match check {
+            _ if check.ok => VerifyStatus::Passed,
+            _ if check.absent => VerifyStatus::NotFound,
+            _ => VerifyStatus::Failed,
+        },
+        missing_files: check.missing,
+        incorrect_files: check.wrong,
+        extra_files: vec![],
+        chd_status: None,
+        game_name: check.id,
+    })
+}
+
 pub fn parse_verification_output(
     game_name: &str,
     description: &str,
@@ -2376,6 +2426,26 @@ mod tests {
         );
         assert_eq!(chd_missing.status, VerifyStatus::Failed);
         assert!(chd_missing.chd_status.is_some());
+    }
+
+    #[test]
+    fn rmame_check_lines_become_results() {
+        let read = |line: &str| parse_rmame_check(line, |_| Some(&"Ketsui"));
+        let good = read(r#"{"id":"ket","ok":true}"#).unwrap();
+        assert_eq!(
+            (good.status, good.description.as_str()),
+            (VerifyStatus::Passed, "Ketsui")
+        );
+        let bad = read(r#"{"id":"ket","ok":false,"missing":["a"],"wrong":["b is damaged"]}"#);
+        let bad = bad.unwrap();
+        assert_eq!(bad.status, VerifyStatus::Failed);
+        assert_eq!(
+            (bad.missing_files, bad.incorrect_files),
+            (vec!["a".into()], vec!["b is damaged".into()])
+        );
+        let gone = read(r#"{"id":"ket","ok":false,"absent":true,"missing":["a"]}"#).unwrap();
+        assert_eq!(gone.status, VerifyStatus::NotFound);
+        assert!(read("romset ket is good").is_none());
     }
 
     #[test]

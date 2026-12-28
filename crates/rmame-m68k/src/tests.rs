@@ -422,3 +422,133 @@ fn data_dependent_clocks_results_and_flags_match_mame() {
         );
     }
 }
+
+/// RAM that only the processor writes, except for one device port.
+struct Board {
+    ram: FlatBus,
+    clocks: u64,
+    fetches: u32,
+    /// A timer on the bus interrupts between two instructions of a slice.
+    timer: u64,
+    every: u64,
+}
+
+impl Bus68k for Board {
+    fn read_u8(&mut self, addr: u32) -> u8 {
+        self.ram.read_u8(addr)
+    }
+    fn read_u16(&mut self, addr: u32) -> u16 {
+        self.ram.read_u16(addr)
+    }
+    fn write_u8(&mut self, addr: u32, val: u8) {
+        self.ram.write_u8(addr, val);
+    }
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        self.ram.write_u16(addr, val);
+    }
+    fn fetch_u16(&mut self, addr: u32) -> u16 {
+        self.fetches += 1;
+        self.ram.read_u16(addr)
+    }
+    fn current_ipl(&self) -> Option<u8> {
+        self.ram.line
+    }
+    fn acknowledge_interrupt(&mut self, level: u8) {
+        self.ram.acknowledge_interrupt(level);
+    }
+    fn steady(&self, addr: u32) -> bool {
+        addr & 0xffff < 0x8000
+    }
+    fn may_wait(&self, clocks: u32) -> bool {
+        self.every == 0 || self.clocks + u64::from(clocks) + 256 < self.timer
+    }
+    fn instruction_done(&mut self, clocks: u32) -> u32 {
+        self.clocks += u64::from(clocks);
+        if self.every != 0 && self.clocks >= self.timer {
+            self.timer += self.every;
+            self.ram.line = Some(2);
+        }
+        0
+    }
+}
+
+/// Run a main loop at $400 with an interrupt handler that sets the flag at
+/// $2000, both as one instruction after another and through `run`. An
+/// interrupt arrives every `period` slices of `slice` clocks and, unless it
+/// is zero, after each `timer` clocks. Returns the
+/// instruction words fetched each way.
+fn compare_with_stepping(main: &[u16], slice: u32, period: u32, timer: u64) -> (u32, u32) {
+    let machine = || {
+        let (mut cpu, mut ram) = boot_program(main);
+        ram.write_words(4 * 26, &[0, 0x600]);
+        // ADDQ.W #1,$2000.W / RTE
+        ram.write_words(0x600, &[0x5278, 0x2000, 0x4e73]);
+        cpu.set_sr(0x2000);
+        let board = Board {
+            ram,
+            clocks: 0,
+            fetches: 0,
+            timer,
+            every: timer,
+        };
+        (cpu, board, 0)
+    };
+    let (mut a, mut slow, mut debt_a) = machine();
+    let (mut b, mut fast, mut debt_b) = machine();
+    for n in 1..2000 {
+        if n % period == 0 {
+            slow.ram.line = Some(2);
+            fast.ram.line = Some(2);
+        }
+        while debt_a < slice {
+            let spent = a.step(&mut slow);
+            debt_a += spent + slow.instruction_done(spent);
+        }
+        debt_a -= slice;
+        b.run(&mut fast, &mut debt_b, slice);
+        // Look at the processor now and then, as a frame boundary does.
+        if n % 37 == 0 {
+            b.settle(&mut fast, &mut debt_b);
+            assert_eq!(a.registers(), b.registers(), "slice {n}");
+            assert_eq!((debt_a, a.total_cycles), (debt_b, b.total_cycles));
+            assert_eq!(slow.clocks, fast.clocks);
+            assert!(slow.ram.mem == fast.ram.mem, "RAM in slice {n}");
+            assert_eq!(slow.ram.ack, fast.ram.ack);
+        }
+    }
+    (slow.fetches, fast.fetches)
+}
+
+#[test]
+fn waiting_for_an_interrupt_is_skipped_without_a_trace() {
+    // loop: TST.W $2000.W / BEQ loop / CLR.W $2000.W / ADDQ.W #1,$2002.W / BRA loop
+    let game = [
+        0x4a78, 0x2000, 0x67fa, 0x4278, 0x2000, 0x5278, 0x2002, 0x60f0,
+    ];
+    for (slice, period) in [(7, 50), (208, 11), (209, 160), (768, 3), (5000, 1)] {
+        let (slow, fast) = compare_with_stepping(&game, slice, period, 0);
+        assert!(slice < 200 || fast < slow, "{slice}: {fast} of {slow}");
+    }
+    let (slow, fast) = compare_with_stepping(&game, 208, 160, 0);
+    assert!(fast * 5 < slow, "{fast} of {slow}");
+    for (slice, timer) in [(192, 1000), (192, 3001), (768, 1537), (5000, 1299)] {
+        let (slow, fast) = compare_with_stepping(&game, slice, 90, timer);
+        assert!(fast <= slow, "{slice}, {timer}: {fast} of {slow}");
+    }
+    // STOP #$2000 / BRA back
+    let (slow, fast) = compare_with_stepping(&[0x4e72, 0x2000, 0x60fa], 208, 100, 0);
+    assert!(fast <= slow);
+}
+
+#[test]
+fn loops_that_do_anything_run_in_full() {
+    // Each differs from a wait by one instruction: counting in RAM, counting
+    // in a register, and polling a device register at $9000.
+    let count_ram = [0x5278, 0x2004, 0x4a78, 0x2000, 0x67f6, 0x60f4];
+    let count_register = [0x5240, 0x4a78, 0x2000, 0x67f8, 0x60f6];
+    let device = [0x4a78, 0x9000, 0x67fa, 0x60f8];
+    for game in [&count_ram[..], &count_register, &device] {
+        let (slow, fast) = compare_with_stepping(game, 208, 40, 0);
+        assert_eq!(slow, fast);
+    }
+}

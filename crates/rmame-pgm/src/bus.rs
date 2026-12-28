@@ -205,6 +205,15 @@ impl Bus {
 }
 
 impl Bus68k for Bus {
+    fn steady(&self, addr: u32) -> bool {
+        matches!(addr & 0xff_ffff, 0..=0x3f_ffff | 0x80_0000..=0x8f_ffff)
+    }
+
+    #[inline]
+    fn instruction_at(&mut self, clock: u32) {
+        self.cycle = clock;
+    }
+
     fn read_u8(&mut self, addr: u32) -> u8 {
         // The RTC is strobed only on the low lane.
         if addr & 0xffffff == 0xc00006 {

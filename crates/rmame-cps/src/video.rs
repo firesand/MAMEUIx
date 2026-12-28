@@ -57,20 +57,42 @@ pub fn refresh_palette(
 
 #[inline]
 fn read_gfx_ram_u16(gfx_ram: &[u8], byte_addr: usize) -> u16 {
+    if let Some(&[a, b]) = gfx_ram.get(byte_addr..byte_addr + 2) {
+        return u16::from_be_bytes([a, b]);
+    }
     let a = byte_addr % gfx_ram.len();
     let b = (byte_addr + 1) % gfx_ram.len();
     u16::from_be_bytes([gfx_ram[a], gfx_ram[b]])
 }
 
-/// Sample one 4bpp pixel (`0..15`, `15` = transparent) from a 32-bit planar row `[p0, p1, p2, p3]`.
+/// One bit plane of eight pixels, leftmost first, spread over eight bytes.
+const SPREAD: [u64; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut x = 0;
+        while x < 8 {
+            table[i] |= ((i as u64 >> (7 - x)) & 1) << (8 * x);
+            x += 1;
+        }
+        i += 1;
+    }
+    table
+};
+/// Eight pixels of pen 15, which is transparent.
+const CLEAR: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+
+/// Decode eight 4bpp pixels from the planes `[p0, p1, p2, p3]`.
 #[inline]
-fn decode_planar_px(planes: &[u8], px_0_to_7: usize) -> u8 {
-    let bit = 7 - (px_0_to_7 & 7);
-    let b0 = (planes[0] >> bit) & 1;
-    let b1 = (planes[1] >> bit) & 1;
-    let b2 = (planes[2] >> bit) & 1;
-    let b3 = (planes[3] >> bit) & 1;
-    b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)
+fn decode_planar(planes: [u8; 4], flip: bool) -> u64 {
+    let [a, b, c, d] = planes.map(|p| SPREAD[usize::from(p)]);
+    let pens = a | b << 1 | c << 2 | d << 3;
+    if flip { pens.swap_bytes() } else { pens }
+}
+
+#[inline]
+fn wrap(unit: usize, count: usize) -> usize {
+    if unit < count { unit } else { unit % count }
 }
 
 /// Render an entire `384x224` CPS-1 or CPS-2 video frame into `fb_rgba`.
@@ -270,11 +292,38 @@ fn draw_scroll_layer(
     fb_rgba: &mut [u8],
     visible_pens: [u16; 4],
 ) {
-    let (base_reg, scx_reg, scy_reg, tile_px, pal_page_base) = match layer {
-        CpsLayer::Scroll1 => (1, 0x0C / 2, 0x0E / 2, 8usize, 512usize),
-        CpsLayer::Scroll2 => (0x04 / 2, 0x10 / 2, 0x12 / 2, 16usize, 1024usize),
-        CpsLayer::Scroll3 => (0x06 / 2, 0x14 / 2, 0x16 / 2, 32usize, 1536usize),
+    // A copy of the loop for each tile size turns its divisions into shifts.
+    let draw = match layer {
+        CpsLayer::Scroll1 => draw_tiles::<8>,
+        CpsLayer::Scroll2 => draw_tiles::<16>,
+        CpsLayer::Scroll3 => draw_tiles::<32>,
         CpsLayer::Sprites => return,
+    };
+    draw(
+        board,
+        gfx_rom,
+        gfx_ram,
+        cps_a_regs,
+        palette_rgba,
+        fb_rgba,
+        visible_pens,
+    );
+}
+
+fn draw_tiles<const TILE: usize>(
+    board: &CpsBoardConfig,
+    gfx_rom: &[u8],
+    gfx_ram: &[u8],
+    cps_a_regs: &[u16; 32],
+    palette_rgba: &[[u8; 4]; 3072],
+    fb_rgba: &mut [u8],
+    visible_pens: [u16; 4],
+) {
+    let tile_px = TILE;
+    let (layer, base_reg, scx_reg, scy_reg, pal_page_base) = match TILE {
+        8 => (CpsLayer::Scroll1, 1, 0x0C / 2, 0x0E / 2, 512usize),
+        16 => (CpsLayer::Scroll2, 0x04 / 2, 0x10 / 2, 0x12 / 2, 1024usize),
+        _ => (CpsLayer::Scroll3, 0x06 / 2, 0x14 / 2, 0x16 / 2, 1536usize),
     };
 
     let mapped_cps1 = matches!(
@@ -351,12 +400,12 @@ fn draw_scroll_layer(
                     base_unit * 128 + lane + eff_y * 8 + (tx & 1) * 4
                 }
                 CpsLayer::Scroll3 if mapped_cps1 => base_unit * 128 + eff_y * 16 + (eff_x / 8) * 4,
-                CpsLayer::Scroll1 => (base_unit % num_128b_units) * 128 + eff_y * 8 + lane,
+                CpsLayer::Scroll1 => wrap(base_unit, num_128b_units) * 128 + eff_y * 8 + lane,
                 CpsLayer::Scroll2 => {
-                    (base_unit % num_128b_units) * 128 + eff_y * 8 + (eff_x / 8) * 4
+                    wrap(base_unit, num_128b_units) * 128 + eff_y * 8 + (eff_x / 8) * 4
                 }
                 CpsLayer::Scroll3 => {
-                    let unit = (base_unit + (eff_y / 16) * 2 + eff_x / 16) % num_128b_units;
+                    let unit = wrap(base_unit + (eff_y / 16) * 2 + eff_x / 16, num_128b_units);
                     unit * 128 + (eff_y & 15) * 8 + (eff_x & 8) / 2
                 }
                 CpsLayer::Sprites => unreachable!(),
@@ -365,20 +414,27 @@ fn draw_scroll_layer(
             if mask == 0 {
                 continue;
             }
-            let Some(planes) = gfx_rom.get(row_addr..row_addr + 4) else {
+            let Some(&planes) = gfx_rom.get(row_addr..).and_then(|r| r.first_chunk()) else {
                 continue;
             };
-            let pal = pal_page_base + usize::from(attr & 31) * 16;
+            let pens = decode_planar(planes, flip_x);
+            if pens == CLEAR {
+                continue;
+            }
+            let pens = pens.to_le_bytes();
+            let colors: &[[u8; 4]; 16] = palette_rgba
+                [pal_page_base + usize::from(attr & 31) * 16..]
+                .first_chunk()
+                .unwrap();
             let pixels = &mut fb_rgba[fb_row_offset + start * 4..fb_row_offset + sx * 4];
-            for (offset, dst) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let x = if flip_x {
-                    eff_x - offset
-                } else {
-                    eff_x + offset
-                };
-                let pen = decode_planar_px(planes, x);
+            for (dst, &pen) in pixels
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&pens[wx & 7..])
+            {
                 if mask & (1 << pen) != 0 {
-                    *dst = palette_rgba[pal + usize::from(pen)];
+                    *dst = colors[usize::from(pen & 15)];
                 }
             }
         }
@@ -515,25 +571,20 @@ fn draw_sprites(
                     };
                     let row_base = unit * 128 + src_y * 8;
 
-                    for px in 0..16i32 {
-                        let dst_x = tile_scr_x + px;
-                        if dst_x < 0 || dst_x >= (CPS_WIDTH as i32) {
+                    let colors: &[[u8; 4]; 16] = palette_rgba[pal * 16..].first_chunk().unwrap();
+                    for half in 0..2 {
+                        let from = row_base + if (half == 1) != flip_x { 4 } else { 0 };
+                        let planes = *gfx_rom[from..].first_chunk().unwrap();
+                        let pens = decode_planar(planes, flip_x);
+                        if pens == CLEAR {
                             continue;
                         }
-                        let src_x = if flip_x {
-                            (15 - px) as usize
-                        } else {
-                            px as usize
-                        };
-                        let half = if src_x >= 8 { 4 } else { 0 };
-                        let pen = decode_planar_px(
-                            &gfx_rom[row_base + half..row_base + half + 4],
-                            src_x & 7,
-                        );
-                        if pen != 15 {
-                            let rgba = palette_rgba[pal * 16 + (pen as usize)];
-                            let dst = (dst_y as usize * CPS_WIDTH + dst_x as usize) * 4;
-                            fb_rgba[dst..dst + 4].copy_from_slice(&rgba);
+                        for (px, pen) in (half * 8..).zip(pens.to_le_bytes()) {
+                            let dst_x = tile_scr_x + px;
+                            if pen != 15 && (0..CPS_WIDTH as i32).contains(&dst_x) {
+                                let dst = (dst_y as usize * CPS_WIDTH + dst_x as usize) * 4;
+                                fb_rgba[dst..dst + 4].copy_from_slice(&colors[usize::from(pen)]);
+                            }
                         }
                     }
                 }

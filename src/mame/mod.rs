@@ -1,6 +1,7 @@
 mod bgfx;
 mod category_loader;
 mod launcher;
+pub mod rmame;
 mod scanner;
 mod software_list;
 

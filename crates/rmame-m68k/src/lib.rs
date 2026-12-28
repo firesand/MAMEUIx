@@ -3,6 +3,7 @@ mod ea;
 mod ops;
 #[cfg(test)]
 mod tests;
+mod wait;
 
 /// 24-bit external address bus interface for the Motorola MC68000.
 pub trait Bus68k {
@@ -46,6 +47,28 @@ pub trait Bus68k {
     /// Assert the interrupt acknowledge signal only when the CPU accepts a request.
     /// Boards with memory-mapped acknowledgement can leave this unconnected.
     fn acknowledge_interrupt(&mut self, _level: u8) {}
+
+    /// Whether only the processor itself can change what `addr` reads, and
+    /// reading has no side effect. See [`M68k::run`].
+    fn steady(&self, _addr: u32) -> bool {
+        false
+    }
+
+    /// Whether no clock kept by this bus needs service within `clocks`.
+    fn may_wait(&self, _clocks: u32) -> bool {
+        true
+    }
+
+    /// [`M68k::run`] starts an instruction this many clocks into the call.
+    #[inline]
+    fn instruction_at(&mut self, _clock: u32) {}
+
+    /// [`M68k::run`] has spent this many clocks. Returns any more for which
+    /// the bus holds the processor.
+    #[inline]
+    fn instruction_done(&mut self, _clocks: u32) -> u32 {
+        0
+    }
 }
 
 /// Clocks from releasing RESET to the first instruction: the vector fetches,
@@ -131,6 +154,7 @@ pub struct M68k {
     prev_ipl: u8,
     nmi_latched: bool,
     pub total_cycles: u64,
+    wait: wait::Wait,
 }
 
 impl Default for M68k {
@@ -154,6 +178,7 @@ impl M68k {
             prev_ipl: 0,
             nmi_latched: false,
             total_cycles: 0,
+            wait: Default::default(),
         }
     }
 
@@ -171,6 +196,7 @@ impl M68k {
         self.pending_ipl = 0;
         self.prev_ipl = 0;
         self.nmi_latched = false;
+        self.wait = Default::default();
     }
 
     #[inline]
@@ -342,7 +368,9 @@ impl M68k {
     }
 
     /// Execute one MC68000 instruction (or interrupt/idle cycle) and return clock cycles used.
+    #[inline]
     pub fn step(&mut self, bus: &mut impl Bus68k) -> u32 {
+        debug_assert!(self.is_settled());
         if self.halted {
             self.total_cycles += 4;
             return 4;
@@ -372,6 +400,7 @@ impl M68k {
     }
 
     pub fn save_state(&self, out: &mut Vec<u8>) {
+        debug_assert!(self.is_settled());
         for &r in &self.d {
             out.extend_from_slice(&r.to_le_bytes());
         }
@@ -413,6 +442,7 @@ impl M68k {
         if cursor[0] > 3 || cursor[1] > 7 || cursor[2] > 7 || cursor[3] > 1 {
             return Err("invalid M68k interrupt state");
         }
+        self.wait = Default::default();
         self.stopped = cursor[0] & 1 != 0;
         self.halted = cursor[0] & 2 != 0;
         self.pending_ipl = cursor[1];

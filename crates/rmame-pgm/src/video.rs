@@ -116,13 +116,26 @@ impl Video {
             tilemap::<8>(&self.text, &self.tiles, &mut self.raster, tx, ty, &[]);
         }
         let palette: [[u8; 4]; 0xa00] = std::array::from_fn(|i| rgba(self.palette[i]));
-        for (i, &pen) in self.raster.iter().enumerate() {
-            let j = if portrait {
-                (WIDTH - 1 - i % WIDTH) * HEIGHT + i / WIDTH
-            } else {
-                i
-            };
-            frame[4 * j..4 * j + 4].copy_from_slice(&palette[(pen & 0xfff) as usize]);
+        let color = |pen: u16| palette[(pen & 0xfff) as usize];
+        let (frame, _) = frame.as_chunks_mut::<4>();
+        if !portrait {
+            for (out, &pen) in frame.iter_mut().zip(&self.raster) {
+                *out = color(pen);
+            }
+            return;
+        }
+        // The bottom row of an upright monitor is the first column scanned.
+        for (column, out) in frame
+            .as_chunks_mut::<HEIGHT>()
+            .0
+            .iter_mut()
+            .rev()
+            .enumerate()
+        {
+            let pens = self.raster[column..].iter().step_by(WIDTH);
+            for (out, &pen) in out.iter_mut().zip(pens) {
+                *out = color(pen);
+            }
         }
     }
 }
@@ -156,27 +169,30 @@ fn tilemap<const SIZE: usize>(
             let v = (sy & mask) ^ flipy;
             let group = (attr >> 1) & 31;
             let last = (x + SIZE - (col & mask)).min(WIDTH);
+            // Eight pixels at a time fill whole bytes at either depth.
+            let line = &rom[tile * stride + v * if text { 4 } else { 20 }..];
+            let (bits, clear, color) = if text {
+                (4, 15, 0x800 + group * 16)
+            } else {
+                (5, 31, 0x400 + group * 32)
+            };
             while x < last {
-                let u = ((sx + x) & mask) ^ flipx;
-                if text {
-                    let pair = rom[tile * 32 + v * 4 + u / 2];
-                    let pen = (pair >> ((u & 1) * 4)) & 15;
-                    if pen != 15 {
-                        output[x] = (0x800 + group * 16 + pen as usize) as u16;
-                    }
-                } else {
-                    let pos = (v * 32 + u) * 5;
-                    let i = tile * 640 + pos / 8;
-                    let mut bits = rom[i] as u16;
-                    if pos & 7 > 3 {
-                        bits |= (rom[i + 1] as u16) << 8;
-                    }
-                    let pen = (bits >> (pos & 7)) & 31;
-                    if pen != 31 {
-                        output[x] = (0x400 + group * 32) as u16 + pen;
+                let u = (sx + x) & mask;
+                let block = (u ^ flipx) / 8 * bits;
+                let mut packed = 0u64;
+                for (n, &byte) in line[block..block + bits].iter().enumerate() {
+                    packed |= u64::from(byte) << (8 * n);
+                }
+                let end = (x + 8 - (u & 7)).min(last);
+                if packed != (1 << (8 * bits)) - 1 {
+                    for (n, out) in output[x..end].iter_mut().enumerate() {
+                        let pen = (packed >> ((((u + n) ^ flipx) & 7) * bits)) as usize & clear;
+                        if pen != clear {
+                            *out = (color + pen) as u16;
+                        }
                     }
                 }
-                x += 1;
+                x = end;
             }
         }
     }
@@ -247,43 +263,81 @@ fn sprite(row: &[u16], zoom: &[u16; 32], colors: &[u8], masks: &[u8], pixels: &m
     let mut mask_addr = ((attr & 127) as usize) << 16 | row[3] as usize;
     let ptr = (word(masks, mask_addr) as usize) | ((word(masks, mask_addr + 1) as usize) << 16);
     mask_addr += 2;
+    // Each color word holds three pens, used in order by the opaque pixels.
     let mut index = (ptr >> 2) * 3;
+    let (plain_x, plain_y) = (sx.flags == 0, sy.flags == 0);
+    let columns = 0..WIDTH as i32;
     let mut dy = 0;
     for v in 0..h {
-        let ny = sy.copies(v);
+        let ny = if plain_y { 1 } else { sy.copies(v) };
+        let mut lines = [None; 2];
+        for (iy, line) in (dy..dy + ny).zip(&mut lines) {
+            let py = y + if fy { height - 1 - iy } else { iy };
+            *line = (0..HEIGHT as i32)
+                .contains(&py)
+                .then_some(py as usize * WIDTH);
+        }
+        dy += ny;
+        let shown = lines != [None; 2];
         let mut dx = 0;
         for group in 0..w / 16 {
-            let bits = word(masks, mask_addr);
+            let mut solid = !word(masks, mask_addr);
             mask_addr += 1;
-            for bit in 0..16 {
-                let nx = sx.copies(group * 16 + bit);
-                if bits & (1 << bit) == 0 {
-                    let color = base + ((word(colors, index / 3) >> ((index % 3) * 5)) & 31);
-                    index += 1;
-                    for iy in dy..dy + ny {
-                        let py = y + if fy { height - 1 - iy } else { iy };
-                        if !(0..HEIGHT as i32).contains(&py) {
-                            continue;
-                        }
-                        for ix in dx..dx + nx {
-                            let px = x + if fx { width - 1 - ix } else { ix };
-                            if !(0..WIDTH as i32).contains(&px) {
-                                continue;
+            let left = if fx { x + width - dx - 16 } else { x + dx };
+            if solid == 0 || !shown || (plain_x && (left <= -16 || left >= WIDTH as i32)) {
+                index += solid.count_ones() as usize;
+                dx = if plain_x {
+                    dx + 16
+                } else {
+                    sx.extent(group * 16 + 16)
+                };
+                continue;
+            }
+            let (mut pens, mut phase) = (word(colors, index / 3), index % 3);
+            index += solid.count_ones() as usize;
+            let start = dx;
+            let mut bit = 0;
+            while solid != 0 {
+                let skip = solid.trailing_zeros() as usize;
+                solid &= solid - 1;
+                let color = base + ((pens >> (phase * 5)) & 31);
+                phase += 1;
+                if phase == 3 && solid != 0 {
+                    phase = 0;
+                    pens = word(colors, (index - solid.count_ones() as usize) / 3);
+                }
+                let nx = if plain_x {
+                    dx = start + skip as i32;
+                    1
+                } else {
+                    while bit < skip {
+                        dx += sx.copies(group * 16 + bit);
+                        bit += 1;
+                    }
+                    sx.copies(group * 16 + skip)
+                };
+                for ix in dx..dx + nx {
+                    let px = x + if fx { width - 1 - ix } else { ix };
+                    if !columns.contains(&px) {
+                        continue;
+                    }
+                    for line in lines.iter().flatten() {
+                        let dst = &mut pixels[line + px as usize];
+                        if *dst & 0x8000 == 0 {
+                            if !under || *dst < 0x400 {
+                                *dst = color;
                             }
-                            let dst = &mut pixels[py as usize * WIDTH + px as usize];
-                            if *dst & 0x8000 == 0 {
-                                if !under || *dst < 0x400 {
-                                    *dst = color;
-                                }
-                                *dst |= 0x8000;
-                            }
+                            *dst |= 0x8000;
                         }
                     }
                 }
-                dx += nx;
             }
+            dx = if plain_x {
+                start + 16
+            } else {
+                sx.extent(group * 16 + 16)
+            };
         }
-        dy += ny;
     }
 }
 

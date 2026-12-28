@@ -42,6 +42,10 @@ fn build_launch_command(
         .map(|p| p.to_string_lossy())
         .collect::<Vec<_>>()
         .join(";");
+    if super::rmame::is_rmame(&mame.path) {
+        let cmd = super::rmame::launch_command(&mame.path, rom_name, &rom_paths, config);
+        return Ok(cmd);
+    }
     if !rom_paths.is_empty() {
         cmd.arg("-rompath").arg(&rom_paths);
     }
@@ -297,6 +301,9 @@ pub fn launch_game_watched_with_repaint(
 
 // Helper function to verify MAME installation supports plugins
 pub fn verify_plugin_support(mame_path: &str) -> Result<PluginSupport, String> {
+    if super::rmame::is_rmame(mame_path) {
+        return Ok(PluginSupport::default());
+    }
     match Command::new(mame_path).arg("-showconfig").output() {
         Ok(output) => {
             let config_output = String::from_utf8_lossy(&output.stdout);

@@ -1,661 +1,647 @@
-//! MAMEUIx invokes the emulator for metadata, verification and gameplay.
-//! All three paths use the same board registry and verified chip tables.
+//! Five commands instead of a page of switches. Anything that isn't a command
+//! is the name of a game, or words from its title.
+use crate::catalog;
+use crate::settings::{self, Settings};
 use anyhow::{Context, Result, bail, ensure};
-use rmame_core::{ArcadeInput, Machine, MachineMetadata, PlatformKind, RomSetLoader};
+use rmame_catalog::{Check, Game, Query, Support, parse_years};
+use rmame_core::{ArcadeInput, Machine, MachineMetadata, RomAuditStatus, RomSetLoader};
 use std::io::Write;
 
-const VERSION: &str = "0.289-rmame (Rust CPS-1 / CPS-2 / Neo Geo / CAVE / CV1000 / PGM)";
+const VERSION: &str = concat!("rmame ", env!("CARGO_PKG_VERSION"));
+const COMMANDS: [&str; 5] = ["games", "show", "check", "set", "help"];
 
-fn machines() -> impl Iterator<Item = &'static MachineMetadata> {
-    rmame_cps::CPS_MACHINES
-        .iter()
-        .chain(rmame_neogeo::NEOGEO_MACHINES)
-        .chain(rmame_neogeo::AUDIT_ONLY)
-        .chain(rmame_cave::CAVE_MACHINES)
-        .chain(rmame_cave::AUDIT_ONLY)
-        .chain(rmame_cv1000::CV1000_MACHINES)
-        .chain(rmame_pgm::PGM_MACHINES)
+const HELP: &str = "\
+Play       rmame ketsui              a set name, or words from the title
+Find       rmame games cave 1995-2003
+           Narrow with words, years, playable, ready, beyond-mame, parents.
+           Add all for sets that can't be played, --json for programs.
+Details    rmame show ket
+Check      rmame check [GAME ...]    test your files, chip by chip
+Settings   rmame set                 or: rmame set roms /path/to/roms
+           Any setting also works for one run, as in --picture sharp
+
+Player 1   5 credit, 1 start, 3 select, arrows, Z X C V B N or numpad 456/123
+Player 2   6 credit, 2 start, 4 select, WASD, G H J K L ;
+Gamepad    D-pad or left stick, A B X Y LB RB, Back for credit, Start to play
+Mahjong    A-N tiles, Z Pon, X Chi, T Kan, V Ron, Space Reach
+Keys       F4 picture, F11 full screen, F5 save, F7 load, P pause,
+           F3 reset, 9 service, F2 test, Esc quit
+
+rmame show GAME names the controls of unusual cabinets.";
+
+/// Everything after the program name, sorted into words and switches.
+#[derive(Default)]
+struct Args {
+    words: Vec<String>,
+    json: bool,
+    mute: bool,
+    no_gamepad: bool,
+    frames: Option<u32>,
+    window_frames: Option<u32>,
+    snapshot: Option<String>,
+    snapshot_size: Option<(u32, u32)>,
 }
 
-fn find(name: &str) -> Result<&'static MachineMetadata> {
-    machines()
-        .find(|m| m.short_name.eq_ignore_ascii_case(name))
-        .with_context(|| format!("unsupported set {name:?}, see -listfull"))
-}
-
-fn instantiate(m: &MachineMetadata, loader: &RomSetLoader) -> Result<Box<dyn Machine>> {
-    ensure!(
-        !m.is_bios || matches!(m.short_name, "pgm" | "neogeo"),
-        "{} is a BIOS",
-        m.short_name
-    );
-    Ok(match m.platform {
-        PlatformKind::Pgm => Box::new(rmame_pgm::instantiate_pgm_machine(m.short_name, loader)?),
-        PlatformKind::Cv1000 => Box::new(rmame_cv1000::instantiate_cv1000_machine(
-            m.short_name,
-            loader,
-        )?),
-        PlatformKind::Cave => Box::new(rmame_cave::instantiate_cave_machine(m.short_name, loader)?),
-        PlatformKind::Cps1 | PlatformKind::Cps2 => {
-            Box::new(rmame_cps::instantiate_cps_machine(m.short_name, loader)?)
-        }
-        PlatformKind::NeoGeo => Box::new(rmame_neogeo::instantiate_neogeo_machine(
-            m.short_name,
-            loader,
-        )?),
+/// MAME's spelling of things that exist here under a simpler name.
+fn successor(option: &str) -> Option<&'static str> {
+    Some(match option {
+        "-listxml" | "-lx" => "rmame games all --json",
+        "-listfull" | "-ll" | "-listsource" | "-ls" | "-listclones" | "-lc" => "rmame games",
+        "-listroms" | "-lr" | "-listcrc" | "-listbios" => "rmame show GAME",
+        "-verifyroms" => "rmame check",
+        "-showconfig" | "-sc" | "-createconfig" | "-cc" => "rmame set",
+        "-showusage" | "-su" => "rmame help",
+        "-rompath" | "-rp" => "--roms",
+        "-state_directory" => "--saves",
+        "-volume" | "-vol" => "--volume",
+        "-window" | "-w" | "-maximize" | "-max" => "--fullscreen",
+        "-filter" | "-effect" | "-gl_glsl" => "--picture",
+        "-keepaspect" | "-ka" | "-aspect" => "--shape",
+        "-lowlatency" => "--run-ahead",
+        "-nosound" => "--mute",
+        _ => return None,
     })
 }
 
-fn xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn pgm_game(m: &MachineMetadata) -> bool {
-    m.platform == PlatformKind::Pgm
-        && rmame_pgm::support(m.short_name) == Some(rmame_pgm::PgmSupport::Game)
-}
-
-// Keep discovery and auditing available for incomplete hardware, while
-// excluding it from the default game browser.
-fn audit_only(m: &MachineMetadata) -> bool {
-    m.short_name == "kof98"
-        || rmame_neogeo::AUDIT_ONLY
-            .iter()
-            .chain(rmame_cave::AUDIT_ONLY)
-            .any(|x| x.short_name == m.short_name)
-        || rmame_pgm::support(m.short_name) == Some(rmame_pgm::PgmSupport::AuditOnly)
-}
-fn experimental(m: &MachineMetadata) -> bool {
-    m.platform == PlatformKind::Cps2
-        || (m.platform == PlatformKind::Pgm && !pgm_game(m))
-        || audit_only(m)
-        || matches!(
-            m.short_name,
-            "dragonsh" | "mvstemp" | "stakwindev" | "cellage"
-        )
-}
-fn game(m: &MachineMetadata) -> bool {
-    !m.is_bios && !m.is_synthetic_demo && !experimental(m)
-}
-
-fn support(m: &MachineMetadata) -> &'static str {
-    if let Some(board) = rmame_pgm::support(m.short_name) {
-        return match board {
-            rmame_pgm::PgmSupport::Game => "game",
-            rmame_pgm::PgmSupport::SystemBios => "BIOS and service menu",
-            rmame_pgm::PgmSupport::BoardBios => "BIOS to handoff only",
-            rmame_pgm::PgmSupport::AuditOnly => "ROM audit only",
+fn parse(args: impl IntoIterator<Item = String>, settings: &mut Settings) -> Result<Args> {
+    let mut args = args.into_iter();
+    let mut parsed = Args::default();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
+        let count = |v: String| -> Result<u32> {
+            let n = v.parse().ok().filter(|&n| n > 0);
+            n.with_context(|| format!("{v:?} is not a frame count"))
         };
+        match arg.as_str() {
+            "--json" => parsed.json = true,
+            "--mute" => parsed.mute = true,
+            "--no-gamepad" => parsed.no_gamepad = true,
+            // Unattended runs for tests and bug reports.
+            "--frames" => parsed.frames = Some(count(value()?)?),
+            "--window-frames" => parsed.window_frames = Some(count(value()?)?),
+            "--snapshot" => parsed.snapshot = Some(value()?),
+            "--snapshot-size" => {
+                let size = value()?;
+                let sides = size
+                    .split_once('x')
+                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                parsed.snapshot_size =
+                    Some(sides.with_context(|| format!("{size:?} is not WIDTHxHEIGHT"))?);
+            }
+            s if s.strip_prefix("--").is_some_and(settings::is_name) => {
+                settings.apply(&s[2..], &value()?)?;
+            }
+            s if s.starts_with('-') && s.len() > 1 => match successor(s) {
+                Some(new) => bail!("{s} is MAME's option. Here it is: {new}"),
+                None => bail!("unknown option {s}, see rmame help"),
+            },
+            _ => parsed.words.push(arg),
+        }
     }
-    if m.short_name == "neogeo" {
-        "empty-slot BIOS"
-    } else if m.is_bios {
-        "BIOS dependency"
-    } else if audit_only(m) {
-        "ROM audit only"
-    } else if m.is_synthetic_demo {
-        "synthetic demo"
-    } else if experimental(m) {
-        "experimental"
-    } else {
-        "game"
-    }
+    Ok(parsed)
 }
-fn best_available(m: &MachineMetadata) -> bool {
-    // Some PGM sets identify an undumped companion chip. Only the
-    // available dumps can be checked in that case.
-    if rmame_pgm::undumped_companion(m.short_name).is_some() {
-        return true;
+
+/// Turn plain words into a search. A word is a filter only when it can't be
+/// part of a title, which a test checks against every game.
+fn query(words: &[String]) -> (Query, bool) {
+    let mut q = Query::default();
+    let mut all = false;
+    for word in words {
+        let w = word.to_lowercase();
+        if let Ok(level) = w.parse::<Support>() {
+            q.support.push(level);
+        } else if w == "ready" {
+            q.ready = true;
+        } else if w == "beyond-mame" {
+            q.beyond_mame = true;
+        } else if w == "parents" {
+            q.parents_only = true;
+        } else if w == "all" {
+            all = true;
+        } else if let Some(years) = parse_years(&w).ok().filter(|_| w.contains('-')) {
+            q.years = Some(years);
+        } else {
+            q.words.push(w);
+        }
     }
-    // ROMs flagged BAD_DUMP, missing link MCUs, or undumped board PLDs.
-    matches!(
-        m.short_name,
-        "dragonsh"
-            | "kof97oro"
-            | "2020bbh"
-            | "burningfpb"
-            | "ridheroh"
-            | "lbowling"
-            | "trally"
-            | "guwange"
-            | "guwanges"
-            | "jumbogod"
-            | "paccarn"
-            | "pacslot"
-            | "tekkenbs"
-            | "tekkencw"
+    if !all && q.support.is_empty() {
+        q.support = vec![Support::Playable, Support::Partial, Support::System];
+    }
+    (q, all)
+}
+
+/// The one game meant by `words`, or the list to choose from.
+fn choose(words: &[String], loader: &RomSetLoader) -> Result<Game> {
+    let text = words.join(" ");
+    if let [word] = words
+        && let Ok(mut game) = catalog::game(word)
+    {
+        catalog::mark_ready(std::slice::from_mut(&mut game), loader);
+        return Ok(game);
+    }
+    let (q, _) = query(words);
+    let mut found: Vec<_> = catalog::games()
+        .into_iter()
+        .filter(|g| q.matches(g))
+        .collect();
+    ensure!(
+        !found.is_empty(),
+        "nothing matches {text:?}, try rmame games"
+    );
+    catalog::mark_ready(&mut found, loader);
+    // Revisions of one game: take the main one, or the first you own.
+    let family = |g: &Game| g.parent.clone().unwrap_or_else(|| g.id.clone());
+    let first = family(&found[0]);
+    if found.iter().all(|g| family(g) == first) {
+        let best = found
+            .iter()
+            .position(|g| g.id == first && g.ready == Some(true))
+            .or_else(|| found.iter().position(|g| g.ready == Some(true)))
+            .or_else(|| found.iter().position(|g| g.id == first));
+        return Ok(found.swap_remove(best.unwrap_or(0)));
+    }
+    let mut list = Vec::new();
+    table(&mut list, &found)?;
+    bail!(
+        "{text:?} could be any of these\n\n{}",
+        String::from_utf8(list)?
     )
 }
 
-fn write_machine(out: &mut impl Write, m: &MachineMetadata) -> Result<()> {
-    write!(
-        out,
-        r#"  <machine name="{}" sourcefile="{}""#,
-        m.short_name,
-        m.platform.mame_sourcefile()
-    )?;
-    for (key, value) in [("cloneof", m.clone_of), ("romof", m.rom_of)] {
-        if let Some(value) = value {
-            write!(out, r#" {key}="{}""#, xml(value))?;
-        }
-    }
-    if m.is_bios {
-        write!(out, r#" isbios="yes""#)?;
-    }
-    if (m.is_bios && !matches!(m.short_name, "pgm" | "neogeo"))
-        || audit_only(m)
-        || (m.platform == PlatformKind::Pgm && !m.is_bios && !pgm_game(m))
-    {
-        write!(out, r#" runnable="no""#)?;
-    }
-    writeln!(out, ">")?;
-    writeln!(out, "    <description>{}</description>", xml(m.description))?;
-    writeln!(out, "    <year>{}</year>", xml(m.year))?;
-    writeln!(
-        out,
-        "    <manufacturer>{}</manufacturer>",
-        xml(m.manufacturer)
-    )?;
-    for chip in m.roms {
-        write!(
-            out,
-            r#"    <rom name="{}" size="{}" region="{}" offset="{:x}""#,
-            xml(chip.name),
-            chip.size,
-            xml(chip.region),
-            chip.offset
-        )?;
-        if chip.crc32 != 0 {
-            write!(out, r#" crc="{:08x}""#, chip.crc32)?;
-        }
-        if let Some(hash) = chip.sha1 {
-            write!(out, r#" sha1="{hash}""#)?;
-        }
-        if chip.optional {
-            write!(out, r#" optional="yes""#)?;
-        }
-        writeln!(out, "/>")?;
-    }
-    if let Some(chip) = rmame_pgm::undumped_companion(m.short_name) {
-        writeln!(
-            out,
-            r#"    <rom name="{chip}" size="16384" status="nodump" region="prot" offset="0"/>"#
-        )?;
-    }
-    let (width, height, rotation) = if m.platform == PlatformKind::Cave {
-        let hw = rmame_cave::cave_hardware(m.short_name).context("missing CAVE hardware")?;
-        writeln!(
-            out,
-            r#"    <chip type="cpu" tag="maincpu" name="Motorola MC68000" clock="{}"/>"#,
-            hw.main_hz
-        )?;
-        if let Some(clock) = hw.z80_hz {
-            writeln!(
-                out,
-                r#"    <chip type="cpu" tag="audiocpu" name="Zilog Z80" clock="{clock}"/>"#
-            )?;
-        }
-        for (tag, name, clock) in hw.audio {
-            writeln!(
-                out,
-                r#"    <chip type="audio" tag="{tag}" name="{name}" clock="{clock}"/>"#
-            )?;
-        }
-        // Framebuffers already show the cabinet orientation. XML consumers
-        // expect the unrotated raster and the rotation separately.
-        if hw.rotation % 180 != 0 {
-            (m.screen_height, m.screen_width, hw.rotation)
-        } else {
-            (m.screen_width, m.screen_height, hw.rotation)
-        }
-    } else if m.platform == PlatformKind::Cv1000 {
-        writeln!(
-            out,
-            r#"    <chip type="cpu" tag="maincpu" name="Hitachi SH7709S" clock="102400000"/>"#
-        )?;
-        writeln!(
-            out,
-            r#"    <chip type="audio" tag="ymz770" name="Yamaha YMZ770C AMMS-A" clock="16384000"/>"#
-        )?;
-        (320, 240, if m.screen_width == 240 { 270 } else { 0 })
-    } else if m.platform == PlatformKind::Pgm {
-        writeln!(
-            out,
-            r#"    <chip type="cpu" tag="maincpu" name="Motorola MC68000" clock="20000000"/>"#
-        )?;
-        writeln!(
-            out,
-            r#"    <chip type="cpu" tag="soundcpu" name="Zilog Z80" clock="8467200"/>"#
-        )?;
-        if !m.is_bios && m.short_name != "ddpdojp" {
-            writeln!(
-                out,
-                r#"    <chip type="cpu" tag="prot" name="ARM7 (little)" clock="20000000"/>"#
-            )?;
-        }
-        writeln!(
-            out,
-            r#"    <chip type="audio" tag="ics" name="ICS2115 WaveFront Synthesizer" clock="33868800"/>"#
-        )?;
-        (448, 224, if m.is_bios { 0 } else { 270 })
-    } else {
-        let (main, audio) = match m.platform {
-            PlatformKind::NeoGeo => (12_000_000, 4_000_000),
-            PlatformKind::Cps1 => (10_000_000, 3_579_545),
-            PlatformKind::Cps2 => (16_000_000, 8_000_000),
-            PlatformKind::Cave | PlatformKind::Cv1000 | PlatformKind::Pgm => unreachable!(),
+fn table(out: &mut impl Write, games: &[Game]) -> Result<()> {
+    let looked_up = games.iter().any(|g| g.ready == Some(true));
+    let width = games.iter().map(|g| g.id.len()).max().unwrap_or(0);
+    for g in games {
+        // A mark in front of the games whose files are in your folders.
+        let mark = match (looked_up, g.ready) {
+            (true, Some(true)) => "* ",
+            (true, _) => "  ",
+            _ => "",
         };
-        writeln!(
-            out,
-            r#"    <chip type="cpu" tag="maincpu" name="Motorola MC68000" clock="{main}"/>"#
-        )?;
-        writeln!(
-            out,
-            r#"    <chip type="cpu" tag="audiocpu" name="Zilog Z80" clock="{audio}"/>"#
-        )?;
-        if m.platform == PlatformKind::NeoGeo {
-            writeln!(
-                out,
-                r#"    <chip type="audio" tag="ymsnd" name="Yamaha YM2610" clock="8000000"/>"#
-            )?;
-        }
-        if m.short_name == "1941" {
-            (m.screen_height, m.screen_width, 270)
-        } else {
-            (m.screen_width, m.screen_height, 0)
-        }
-    };
-    if m.short_name == "ppsatan" {
-        // The player composites three independent monitors into one window.
-        for idx in 0..3 {
-            writeln!(
-                out,
-                r#"    <display tag="screen.{idx}" type="raster" width="320" height="224" rotate="0" refresh="{}"/>"#,
-                m.refresh_hz
-            )?;
-        }
-    } else {
-        writeln!(
-            out,
-            r#"    <display type="raster" width="{width}" height="{height}" rotate="{rotation}" refresh="{}"/>"#,
-            m.refresh_hz
-        )?;
+        let grade = match g.support {
+            _ if g.beyond_mame => "beyond MAME".into(),
+            Support::Playable => String::new(),
+            s => s.to_string(),
+        };
+        let line = format!(
+            "{mark}{:<width$}  {:<5} {:<60} {grade}",
+            g.id, g.year, g.title
+        );
+        writeln!(out, "{}", line.trim_end())?;
     }
-    writeln!(
-        out,
-        "    <driver status=\"{}\"/>",
-        if experimental(m) {
-            "preliminary"
-        } else {
-            "imperfect"
-        }
-    )?;
-    writeln!(out, "  </machine>")?;
+    if looked_up {
+        writeln!(out, "\n* found in your ROM folders")?;
+    }
     Ok(())
 }
 
-#[derive(Default, PartialEq)]
-enum Action {
-    #[default]
-    Play,
-    List,
-    Games,
-    Status,
-    Xml,
-    Verify,
+fn games(args: &Args, loader: &RomSetLoader, out: &mut impl Write) -> Result<()> {
+    let (q, all) = query(&args.words);
+    let mut found = catalog::games();
+    catalog::mark_ready(&mut found, loader);
+    let total = found.len();
+    found.retain(|g| q.matches(g));
+    if args.json {
+        rmame_catalog::write(out, VERSION, &found)?;
+        return Ok(());
+    }
+    table(out, &found)?;
+    let count = found.len();
+    writeln!(out, "{count} game{}", if count == 1 { "" } else { "s" })?;
+    if !all && args.words.is_empty() {
+        let rest = total - count;
+        writeln!(
+            out,
+            "{rest} more sets can't be played yet, see rmame games all"
+        )?;
+    }
+    Ok(())
+}
+
+fn show(args: &Args, loader: &RomSetLoader, out: &mut impl Write) -> Result<()> {
+    ensure!(
+        !args.words.is_empty(),
+        "which game? For example rmame show ket"
+    );
+    let mut g = choose(&args.words, loader)?;
+    let m = catalog::find(&g.id).context("missing set")?;
+    g.roms = catalog::roms(m);
+    if args.json {
+        return Ok(rmame_catalog::write(out, VERSION, &[g])?);
+    }
+    writeln!(out, "{}\n{}, {}\n", g.title, g.maker, g.year)?;
+    let mut line = |name: &str, text: String| writeln!(out, "{name:<11}{text}");
+    line("Set", g.id.clone())?;
+    if let Some(parent) = &g.parent {
+        line("Version of", parent.clone())?;
+    }
+    line("Runs", g.support.to_string())?;
+    if let Some(mame) = &g.mame {
+        let better = if g.beyond_mame {
+            ", rmame does better"
+        } else {
+            ""
+        };
+        line("In MAME", format!("{mame}{better}"))?;
+    }
+    if !g.notes.is_empty() {
+        line("Notes", g.notes.clone())?;
+    }
+    if let Some(keys) = catalog::controls(m) {
+        line("Controls", keys.into())?;
+    }
+    for part in &g.simulated {
+        line("Simulated", part.clone())?;
+    }
+    line("Board", g.board.clone())?;
+    for (n, d) in g.displays.iter().enumerate() {
+        let name = if n == 0 { "Monitor" } else { "" };
+        let turn = if d.rotation == 0 {
+            String::new()
+        } else {
+            ", upright".into()
+        };
+        line(
+            name,
+            format!("{}x{} at {:.2} Hz{turn}", d.width, d.height, d.refresh_hz),
+        )?;
+    }
+    for (n, c) in g.processors.iter().chain(&g.sound).enumerate() {
+        let name = if n == 0 { "Chips" } else { "" };
+        line(
+            name,
+            format!("{} ({}, {:.2} MHz)", c.name, c.role, f64::from(c.hz) / 1e6),
+        )?;
+    }
+    let bytes: usize = g.roms.iter().map(|r| r.size).sum();
+    let size = if bytes < 1 << 20 {
+        format!("{} KB", bytes >> 10)
+    } else {
+        format!("{:.1} MB", bytes as f64 / f64::from(1 << 20))
+    };
+    let found = match g.ready {
+        Some(true) => "all found",
+        _ => "not all found, see rmame check",
+    };
+    line("Files", format!("{} chips, {size}, {found}", g.roms.len()))?;
+    Ok(())
+}
+
+fn check(args: &Args, loader: &RomSetLoader, out: &mut (impl Write + Send)) -> Result<()> {
+    let named = !args.words.is_empty();
+    let sets = if named {
+        let find = |w: &String| catalog::find(w).with_context(|| format!("no set is called {w:?}"));
+        args.words.iter().map(find).collect::<Result<Vec<_>>>()?
+    } else {
+        catalog::machines()
+            .filter(|m| !m.is_synthetic_demo)
+            .collect()
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // Good, damaged or incomplete, absent.
+    let tally = std::sync::Mutex::new((out, [0usize; 3]));
+    // Reading is limited by the disk. A few readers help, many only fight.
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(6));
+    std::thread::scope(|scope| -> Result<()> {
+        let work = || -> Result<()> {
+            while let Some(m) = sets.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let report = inspect(m, loader);
+                let mut guard = tally.lock().unwrap();
+                let (out, counts) = &mut *guard;
+                counts[if report.ok {
+                    0
+                } else if report.absent {
+                    2
+                } else {
+                    1
+                }] += 1;
+                if args.json {
+                    serde_json::to_writer(&mut *out, &report)?;
+                    writeln!(out)?;
+                } else if report.ok && named {
+                    writeln!(out, "{:<12} good", report.id)?;
+                } else if report.absent && named {
+                    writeln!(out, "{:<12} not found", report.id)?;
+                } else if !report.ok && !report.absent {
+                    for name in &report.missing {
+                        writeln!(out, "{:<12} {name} is missing", report.id)?;
+                    }
+                    for problem in &report.wrong {
+                        writeln!(out, "{:<12} {problem}", report.id)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        let threads: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+        threads
+            .into_iter()
+            .try_for_each(|t| t.join().expect("a checker panicked"))
+    })?;
+    let (out, [good, bad, absent]) = tally.into_inner().unwrap();
+    if !args.json {
+        writeln!(
+            out,
+            "{good} good, {bad} with problems, {absent} not in your ROM folders"
+        )?;
+    }
+    out.flush()?;
+    ensure!(
+        bad == 0 && (!named || absent == 0),
+        "some files need attention"
+    );
+    Ok(())
+}
+
+fn inspect(m: &MachineMetadata, loader: &RomSetLoader) -> Check {
+    use RomAuditStatus::*;
+    let entries = loader.audit(m).entries;
+    let mut report = Check {
+        id: m.short_name.into(),
+        ok: true,
+        absent: entries
+            .iter()
+            .all(|e| matches!(e.status, Missing | OptionalMissing)),
+        missing: vec![],
+        wrong: vec![],
+    };
+    // A chip wired to several places is still one file.
+    let mut seen = std::collections::HashSet::new();
+    for e in entries.into_iter().filter(|e| seen.insert(e.name.clone())) {
+        match e.status {
+            Ok | OptionalMissing => continue,
+            Missing => report.missing.push(e.name),
+            SizeMismatch { expected, actual } => report
+                .wrong
+                .push(format!("{} is {actual} bytes, not {expected}", e.name)),
+            ChecksumMismatch { .. } | Sha1Mismatch => report
+                .wrong
+                .push(format!("{} is damaged or from another version", e.name)),
+        }
+        report.ok = false;
+    }
+    report
+}
+
+fn play(args: Args, settings: Settings, loader: &RomSetLoader) -> Result<()> {
+    // Test programs built into rmame have no catalog entry and need no files.
+    let demo = args
+        .words
+        .first()
+        .and_then(|w| catalog::find(w))
+        .filter(|m| m.is_synthetic_demo);
+    let m = match demo {
+        Some(m) => m,
+        None => {
+            let g = choose(&args.words, loader)?;
+            let why = if g.notes.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", g.notes)
+            };
+            match g.support {
+                Support::RomsOnly => bail!("{} can't run yet, only be checked{why}", g.title),
+                Support::BootOnly if args.frames.is_none() => {
+                    bail!("{} stops before the game starts{why}", g.title)
+                }
+                Support::Blocked => eprintln!("{} doesn't work yet{why}", g.title),
+                _ => {}
+            }
+            if g.ready != Some(true) {
+                eprintln!("Some files of {} weren't found in {}", g.id, settings.roms);
+            }
+            catalog::find(&g.id).context("missing set")?
+        }
+    };
+    let mut machine = catalog::instantiate(m, loader)?;
+    if let Some(frames) = args.frames {
+        headless(&mut *machine, frames)?;
+        let Some(path) = args.snapshot else {
+            return Ok(());
+        };
+        // The board's own pixels, or what a window of some size would show.
+        let (size, picture) = (machine.screen_size(), machine.framebuffer_rgba());
+        let (look, square) = (settings.picture, settings.square_pixels);
+        let shown;
+        let ((w, h), pixels) = match args.snapshot_size {
+            Some(window) => {
+                shown = crate::picture::render(look, square, picture, size, window)?;
+                (window, &shown[..])
+            }
+            None => (size, picture),
+        };
+        rmame_core::save_rgba_png(path.as_ref(), w, h, pixels)?;
+        return Ok(());
+    }
+    ensure!(args.snapshot.is_none(), "--snapshot needs --frames");
+    super::window::play(
+        machine,
+        settings,
+        args.mute,
+        !args.no_gamepad,
+        args.window_frames,
+    )
+}
+
+fn headless(machine: &mut dyn Machine, frames: u32) -> Result<()> {
+    let mut pcm = Vec::new();
+    let (mut pairs, mut peak) = (0u64, 0u16);
+    for _ in 0..frames {
+        machine.run_frame(&ArcadeInput::default());
+        pcm.clear();
+        machine.take_audio_samples(&mut pcm);
+        pairs += (pcm.len() / 2) as u64;
+        peak = pcm.iter().map(|x| x.unsigned_abs()).fold(peak, u16::max);
+    }
+    let (w, h) = machine.screen_size();
+    println!(
+        "{} {w}x{h} audio_frames={pairs} peak={peak}",
+        machine.debug_summary()
+    );
+    Ok(())
 }
 
 pub fn run() -> Result<()> {
-    let mut args = std::env::args().skip(1).peekable();
-    if args.peek().is_none() {
-        println!("{VERSION}");
-        return Ok(());
+    let mut settings = Settings::load();
+    if let Some(roms) = std::env::var("RMAME_ROMPATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        settings.roms = roms;
     }
-    let mut action = Action::Play;
-    let mut paths = std::env::var("RMAME_ROMPATH").unwrap_or_else(|_| "roms".into());
-    let mut muted = false;
-    let mut maximize = false;
-    let mut pads = true;
-    let mut state_dir = None;
-    let mut names = Vec::new();
-    let mut frames: Option<u32> = None;
-    let mut window_frames: Option<u32> = None;
-    let mut snapshot = None;
-    while let Some(arg) = args.next() {
-        let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
-        match arg.as_str() {
-            "-version" | "--version" => {
-                println!("{VERSION}");
-                return Ok(());
-            }
-            "-help" | "--help" | "-h" => {
-                println!(
-                    "{VERSION}
-rmame SET [-rompath DIR] [-state_directory DIR] [--mute] [--no-gamepad]
-          [--frames N [--snapshot FILE.png] | --window-frames N]
-rmame -listgames | -listfull | -liststatus | -listxml | -verifyroms [SET ...]
-Use RMAME_ROMPATH or -rompath for semicolon-separated directories.
-P1    5 credit, 1 start, 3 select, arrows, Z X C V B N or numpad 456/123
-P2    6 credit, 2 start, 4 select, WASD, G H J K L and semicolon
-Pads  D-pad or left stick, A/B/X/Y/LB/RB, Back for credit, Start to play
-Last Hope starts with Z. On V-Liner, C exits setup, X bets, V starts, C stops.
-Kizuna 4P uses pads 3 and 4. Trackball and dial use the mouse or directions.
-Click or touch either lower screen in Poka Poka Satan or the display in mmmbanc.
-Run neogeo for the empty-slot grid or pgm for the PGM BIOS. Hold F2 at reset
-for PGM service. Ketsui (ket), Espgaluda (espgal), Dai-Ou-Jou (ddpdoj, ddp3) and
-their retail clones run with a simulated companion chip.
-Dragon’s Heaven has no sound. Choose FIGHT with Down twice and Z, then Z and G.
--liststatus separates games, experimental drivers and preservation-only sets.
-Mahjong  A-N tiles, Z Pon, X Chi, T Kan, V Ron, Space Reach
-9 service, F2 test, F3 reset, P pause, F5 save, F7 load, Esc exit"
-                );
-                return Ok(());
-            }
-            "-listxml" => action = Action::Xml,
-            "-listgames" => action = Action::Games,
-            "-liststatus" => action = Action::Status,
-            "-listfull" => action = Action::List,
-            "-verifyroms" => action = Action::Verify,
-            "-rompath" => paths = value()?,
-            "-state_directory" => state_dir = Some(value()?.into()),
-            "--no-gamepad" => pads = false,
-            "--window-frames" => {
-                window_frames = Some(value()?.parse().context("invalid window frame count")?)
-            }
-            "--frames" => frames = Some(value()?.parse().context("invalid frame count")?),
-            "--snapshot" => snapshot = Some(value()?),
-            "--mute" | "-nosound" => muted = true,
-            "-sound" => muted = value()? == "none",
-            "-maximize" => maximize = true,
-            "-nomaximize" => maximize = false,
-            "-output" => ensure!(value()? == "none", "only -output none is supported"),
-            // Directory and display options supplied by MAMEUIx when its
-            // default launcher profile is selected. No MAME config is written.
-            "-readconfig" | "-noreadconfig" | "-nowriteconfig" | "-skip_gameinfo" | "-window"
-            | "-noplugins" | "-keepaspect" | "-unevenstretch" | "-nofilter" | "-sleep"
-            | "-samples" => {}
-            s if s.starts_with('-')
-                && (s.ends_with("_directory") || s.ends_with("path") || s == "-language") =>
-            {
-                value()?;
-            }
-            s if s.starts_with('-') => bail!("unsupported option {s}, see --help"),
-            _ => names.push(arg),
-        }
-    }
-    let loader = RomSetLoader::from_rompath_str(&paths);
-    if action == Action::Play {
-        ensure!(names.len() == 1, "specify one game, see -listfull");
-        ensure!(window_frames != Some(0), "--window-frames must be positive");
-        ensure!(
-            window_frames.is_none() || frames.is_none(),
-            "choose --frames or --window-frames"
-        );
-        let m = find(&names[0])?;
-        if m.platform == PlatformKind::Pgm && !m.is_bios && !pgm_game(m) {
-            ensure!(
-                frames.is_some()
-                    && rmame_pgm::support(m.short_name) == Some(rmame_pgm::PgmSupport::BoardBios),
-                "{} supports {}. Use pgm for the motherboard menu or -verifyroms {} to check the set.",
-                m.short_name,
-                support(m),
-                m.short_name
-            );
-            eprintln!(
-                "{} runs the board BIOS only and stops at cartridge handoff.",
-                m.short_name
-            );
-        }
-        ensure!(
-            !audit_only(m),
-            "{} supports ROM verification only. Use -verifyroms {}.",
-            m.short_name,
-            m.short_name
-        );
-        let mut machine = instantiate(m, &loader)?;
-        if let Some(frames) = frames {
-            ensure!(frames > 0, "--frames must be positive");
-            let mut pcm = Vec::new();
-            let mut pairs = 0u64;
-            let mut peak = 0u16;
-            for _ in 0..frames {
-                machine.run_frame(&ArcadeInput::default());
-                pcm.clear();
-                machine.take_audio_samples(&mut pcm);
-                pairs += (pcm.len() / 2) as u64;
-                peak = peak.max(
-                    pcm.iter()
-                        .map(|x| x.unsigned_abs())
-                        .max()
-                        .unwrap_or_default(),
-                );
-            }
-            let (w, h) = machine.screen_size();
-            if let Some(path) = snapshot {
-                rmame_core::save_rgba_png(path.as_ref(), w, h, machine.framebuffer_rgba())?;
-            }
-            println!(
-                "{} {w}x{h} audio_frames={pairs} peak={peak}",
-                machine.debug_summary()
-            );
+    let mut raw: Vec<String> = std::env::args().skip(1).collect();
+    match raw.first().map(String::as_str) {
+        None | Some("help" | "--help" | "-help" | "-h" | "-?") => {
+            println!("{VERSION}\n\n{HELP}");
             return Ok(());
         }
-        ensure!(snapshot.is_none(), "--snapshot requires --frames N");
-        return super::window::play(machine, muted, maximize, pads, state_dir, window_frames);
+        Some("--version" | "-version" | "-V") => {
+            println!("{VERSION}");
+            return Ok(());
+        }
+        _ => {}
     }
-    let sets = if names.is_empty() {
-        machines().collect::<Vec<_>>()
-    } else {
-        names.iter().map(|s| find(s)).collect::<Result<Vec<_>>>()?
+    let command = COMMANDS.contains(&raw[0].as_str()).then(|| raw.remove(0));
+    if command.as_deref() == Some("set") {
+        // Values such as `-5` must reach the setting that explains them.
+        return match &raw[..] {
+            [] => {
+                print!("{}", settings.show());
+                Ok(())
+            }
+            [name, value @ ..] if !value.is_empty() => {
+                let path = settings::store(name, &value.join(" "))?;
+                println!("Saved in {}", path.display());
+                Ok(())
+            }
+            [name, ..] => bail!("rmame set {name} needs a value, or default"),
+        };
+    }
+    let args = parse(raw, &mut settings)?;
+    let loader = RomSetLoader::from_rompath_str(&settings.roms);
+    let needs_files = matches!(command.as_deref(), None | Some("check"));
+    let demo = args
+        .words
+        .first()
+        .and_then(|w| catalog::find(w))
+        .is_some_and(|m| m.is_synthetic_demo);
+    ensure!(
+        !needs_files || demo || !settings.roms.trim().is_empty(),
+        "tell rmame where your games are first: rmame set roms /path/to/roms"
+    );
+    let mut out = std::io::BufWriter::new(std::io::stdout());
+    let result = match command.as_deref() {
+        Some("games") => games(&args, &loader, &mut out),
+        Some("show") => show(&args, &loader, &mut out),
+        Some("check") => check(&args, &loader, &mut out),
+        _ => return play(args, settings, &loader),
     };
-    let mut out = std::io::stdout().lock();
-    match action {
-        Action::Xml => {
-            writeln!(out, r#"<?xml version="1.0" encoding="UTF-8"?>"#)?;
-            writeln!(out, r#"<mame build="0.289-rmame">"#)?;
-            for m in sets {
-                write_machine(&mut out, m)?;
-            }
-            writeln!(out, "</mame>")?;
-        }
-        Action::Status => {
-            writeln!(out, "set\tboard\tsupport\tdescription")?;
-            for m in sets {
-                writeln!(
-                    out,
-                    "{}\t{}\t{}\t{}",
-                    m.short_name,
-                    m.platform.as_str(),
-                    support(m),
-                    m.description
-                )?;
-            }
-        }
-        Action::List | Action::Games => {
-            writeln!(out, "Name:             Description:")?;
-            for m in sets {
-                if action == Action::Games && !game(m) {
-                    continue;
-                }
-                writeln!(out, "{:<18}\"{}\"", m.short_name, m.description)?;
-            }
-        }
-        Action::Verify => {
-            let mut ok = 0;
-            for m in &sets {
-                let result = if audit_only(m) || m.platform == PlatformKind::Pgm {
-                    let report = loader.audit(m);
-                    if report.is_ok() {
-                        Ok(())
-                    } else {
-                        use rmame_core::RomAuditStatus::{Ok as Good, OptionalMissing};
-                        let bad = report
-                            .entries
-                            .into_iter()
-                            .filter(|x| !matches!(x.status, Good | OptionalMissing))
-                            .map(|x| format!("{} ({:?})", x.name, x.status))
-                            .collect::<Vec<_>>();
-                        Err(anyhow::anyhow!("{}: {}", m.short_name, bad.join(", ")))
-                    }
-                } else {
-                    loader
-                        .load_verified(m)
-                        .map(|_| ())
-                        .map_err(anyhow::Error::from)
-                };
-                match result {
-                    Ok(_) => {
-                        ok += 1;
-                        if let Some(chip) = rmame_pgm::undumped_companion(m.short_name) {
-                            writeln!(out, "{}: {chip} undumped (16384 bytes)", m.short_name)?;
-                        }
-                        let quality = if best_available(m) {
-                            "best available"
-                        } else {
-                            "good"
-                        };
-                        writeln!(out, "romset {} is {quality}", m.short_name)?;
-                    }
-                    Err(err) => {
-                        writeln!(out, "{err}\nromset {} is bad", m.short_name)?;
-                    }
-                }
-            }
-            writeln!(out, "{} romsets found, {ok} were OK.", sets.len())?;
-            ensure!(ok == sets.len(), "ROM verification failed");
-        }
-        Action::Play => unreachable!(),
+    // `rmame games | head` closes the pipe early. That isn't a failure.
+    let closed = |e: &anyhow::Error| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+    };
+    match result.and_then(|()| Ok(out.flush()?)) {
+        Err(e) if closed(&e) => Ok(()),
+        other => other,
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn words(text: &str) -> Vec<String> {
+        text.split_whitespace().map(Into::into).collect()
+    }
+    fn nowhere() -> RomSetLoader {
+        RomSetLoader::from_rompath_str("")
+    }
+
     #[test]
-    fn all_sets_have_unique_names_and_a_valid_status() {
-        let mut names = std::collections::HashSet::new();
-        for m in machines() {
-            assert!(names.insert(m.short_name), "duplicate {}", m.short_name);
-            assert_eq!(game(m), support(m) == "game");
-            if audit_only(m) {
-                assert_eq!(support(m), "ROM audit only");
+    fn commands_and_filters_never_hide_a_game() {
+        for g in catalog::games() {
+            assert!(!COMMANDS.contains(&g.id.as_str()), "{}", g.id);
+            for word in words(&format!("{} {} {}", g.id, g.title, g.maker)) {
+                let (q, all) = query(std::slice::from_ref(&word));
+                let anywhere = Query {
+                    support: vec![g.support],
+                    ..q
+                };
+                assert!(!all && anywhere.matches(&g), "{word:?} loses {}", g.title);
             }
-            write_machine(&mut std::io::sink(), m).unwrap();
         }
     }
 
     #[test]
-    fn browser_excludes_bios_and_experimental_entries() {
-        for name in [
-            "neogeo",
-            "neogeo_demo",
-            "pgm",
-            "ketbl",
-            "espgalbl",
-            "ddpdojblkbl",
-            "ddp2",
-            "avsp",
-            "cellage",
-            "kof98",
-            "stakwindev",
-            "garou",
-            "mslugx",
-            "mazinger",
-            "sailormn",
-        ] {
-            assert!(!game(find(name).unwrap()), "{name}");
-        }
-        for name in [
-            "ket",
-            "ketarr",
-            "espgal",
-            "ddp3",
-            "ddpdoj",
-            "ddpdojblk",
-            "ddpdojp",
-            "kof98h",
-            "agallet",
-            "mslug",
-            "vliner",
-            "hotdogst",
-            "ibara",
-            "deathsml",
-            "ddpdfk",
-        ] {
-            assert!(game(find(name).unwrap()), "{name}");
-        }
+    fn words_find_the_game_people_mean() {
+        let pick = |text: &str| choose(&words(text), &nowhere()).map(|g| g.id);
+        assert_eq!(pick("KET").unwrap(), "ket");
+        assert_eq!(pick("ketsui").unwrap(), "ket");
+        assert_eq!(pick("espgaluda 2003").unwrap(), "espgal");
+        assert_eq!(pick("street fighter").unwrap(), "sf2");
+        assert_eq!(pick("1941").unwrap(), "1941");
+        let several = pick("metal slug").unwrap_err().to_string();
+        assert!(several.contains("mslug2") && several.contains("could be any"));
+        assert!(
+            pick("pac man")
+                .unwrap_err()
+                .to_string()
+                .contains("nothing matches")
+        );
     }
 
     #[test]
-    fn pgm_metadata_names_the_companion_chip_and_playable_sets() {
-        for name in ["ddp3", "ket", "espgal", "ddpdojp", "ddp2"] {
-            let m = find(name).unwrap();
+    fn listings_show_playable_games_unless_asked() {
+        let list = |text: &str| {
+            let args = Args {
+                words: words(text),
+                ..Default::default()
+            };
             let mut out = Vec::new();
-            write_machine(&mut out, m).unwrap();
-            let xml = String::from_utf8(out).unwrap();
-            let nodump = matches!(name, "ddp3" | "ket" | "espgal");
-            assert_eq!(best_available(m), nodump);
-            assert_eq!(xml.contains(r#"status="nodump""#), nodump);
-            assert_eq!(xml.contains(r#"tag="prot""#), name != "ddpdojp");
-            assert_eq!(xml.contains(r#"runnable="no""#), name == "ddp2");
-            assert_eq!(game(m), name != "ddp2");
-        }
+            games(&args, &nowhere(), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(!list("").contains("roms-only"));
+        assert!(list("all").contains("roms-only"));
+        assert!(list("ddp2 all").contains("boot-only"));
+        assert!(list("cave 2002-2003").contains("ket "));
+        assert!(!list("cave 1995-1996").contains("ket "));
+        assert!(list("roms-only kof98").contains("kof98 "));
     }
 
     #[test]
-    fn multi_monitor_xml_describes_each_physical_display() {
+    fn program_output_reads_back() {
+        let args = Args {
+            words: words("all"),
+            json: true,
+            ..Default::default()
+        };
         let mut out = Vec::new();
-        write_machine(&mut out, find("ppsatan").unwrap()).unwrap();
-        let s = String::from_utf8(out).unwrap();
-        assert_eq!(s.matches("<display ").count(), 3);
-        assert_eq!(s.matches(r#"width="320" height="224""#).count(), 3);
+        games(&args, &nowhere(), &mut out).unwrap();
+        let (header, games) = rmame_catalog::read(&out[..]).unwrap();
+        assert_eq!(header.games, catalog::games().len());
+        assert_eq!(games.len(), header.games);
+        assert!(
+            games
+                .iter()
+                .all(|g| g.ready == Some(false) && !g.displays.is_empty())
+        );
+
+        let args = Args {
+            words: words("ket"),
+            json: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        show(&args, &nowhere(), &mut out).unwrap();
+        let (_, one) = rmame_catalog::read(&out[..]).unwrap();
+        assert!(one[0].roms.len() > 5);
+        let mut names = std::collections::HashSet::new();
+        assert!(one[0].roms.iter().all(|r| names.insert(&r.name)));
     }
 
     #[test]
-    fn xml_matches_upright_and_rotated_cabinets() {
-        for (set, expected) in [
-            ("pgm", "ICS2115"),
-            ("ket", r#"width="448" height="224" rotate="270""#),
-            ("ketbl", r#"runnable="no""#),
-            ("ibara", r#"width="320" height="240" rotate="270""#),
-            ("deathsml", "Yamaha YMZ770C"),
-            ("1941", r#"width="384" height="224" rotate="270""#),
-            ("sf2", r#"width="384" height="224" rotate="0""#),
-            ("mslug", r#"width="320" height="224" rotate="0""#),
-            ("mslug2", "Yamaha YM2610"),
-            ("gaia", r#"width="320" height="224" rotate="0""#),
-            ("agallet", r#"name="Zilog Z80" clock="8000000""#),
-            ("hotdogst", r#"width="384" height="240" rotate="90""#),
-            ("hotdogst", "YM2203 OPN"),
-            ("nmaster", r#"width="384" height="240" rotate="0""#),
-            ("uopoko", r#"width="320" height="240" rotate="0""#),
-            ("kof98", r#"runnable="no""#),
-            ("mazinger", r#"width="384" height="240" rotate="90""#),
-            ("sailormn", r#"runnable="no""#),
-            ("garou", r#"runnable="no""#),
-        ] {
-            let mut out = Vec::new();
-            write_machine(&mut out, find(set).unwrap()).unwrap();
-            assert!(String::from_utf8(out).unwrap().contains(expected));
-        }
-    }
-    #[test]
-    fn xml_preserves_board_rotation_and_clone_name() {
-        let mut out = Vec::new();
-        write_machine(&mut out, find("DDONPACHJ").unwrap()).unwrap();
-        let s = String::from_utf8(out).unwrap();
-        for value in [
-            r#"cloneof="ddonpach""#,
-            r#"sourcefile="atlus/cave.cpp""#,
-            r#"width="320" height="240" rotate="270""#,
-            "YMZ280B",
-        ] {
-            assert!(s.contains(value));
-        }
-        assert!(find("not_a_set").is_err());
+    fn switches_use_the_names_of_the_settings() {
+        let mut s = Settings::default();
+        let args = parse(
+            words("ket --volume 20 --picture sharp --mute --frames 60"),
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!((s.volume, args.mute, args.frames), (20, true, Some(60)));
+        assert_eq!(args.words, ["ket"]);
+        let fail = |text: &str| {
+            parse(words(text), &mut Settings::default())
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert!(fail("-listxml").contains("rmame games all --json"));
+        assert!(fail("ket -rompath /x").contains("--roms"));
+        assert!(fail("--frames 0").contains("frame count"));
+        assert!(fail("--volume").contains("needs a value"));
+        assert!(fail("--volume loud").contains("0 to 100"));
+        assert!(fail("--what").contains("rmame help"));
     }
 }

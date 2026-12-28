@@ -324,6 +324,29 @@ impl Video {
                 }
                 let src = base + (y.source(iy) * w) as usize;
                 let dst = &mut self.raster[dy as usize * width..][..width];
+                if x.step == 256 {
+                    // One pixel for one: cut the row to the screen and copy it.
+                    let from = (-x.origin).max(0);
+                    let to = w.min(width as i32 - x.origin);
+                    let first = src & mask;
+                    if let Some(row) = self.objects.get(first..first + w as usize) {
+                        let dst = &mut dst[(x.origin + from) as usize..(x.origin + to) as usize];
+                        let paint = |out: &mut u32, pen: u8| {
+                            if pen != 0 {
+                                *out = rank | bank | u32::from(pen);
+                            }
+                        };
+                        if x.reverse {
+                            let row = &row[(w - to) as usize..(w - from) as usize];
+                            let pens = row.iter().rev();
+                            dst.iter_mut().zip(pens).for_each(|(d, &p)| paint(d, p));
+                        } else {
+                            let row = &row[from as usize..to as usize];
+                            dst.iter_mut().zip(row).for_each(|(d, &p)| paint(d, p));
+                        }
+                        continue;
+                    }
+                }
                 for ix in 0..w {
                     let dx = x.destination(ix);
                     if !(0..width as i32).contains(&dx) {
@@ -468,15 +491,26 @@ fn draw_layer(
             let priority = (u32::from(attr >> 14) << 20) | tie;
             let start = (code % count) * 64 + (wy & 7) * 8 + (wx & 7);
             let span = (8 - (wx & 7)).min(width - x);
-            for &pen in &gfx[start..start + span] {
-                if pen != 0 {
-                    let dx = if flip_x { width - 1 - x } else { x };
-                    if priority > row[dx] {
-                        row[dx] = priority | palette | u32::from(pen);
+            let pens = &gfx[start..start + span];
+            // Most of a layer is empty.
+            if pens.iter().any(|&p| p != 0) {
+                let paint = |out: &mut u32, pen: u8| {
+                    if pen != 0 && priority > *out {
+                        *out = priority | palette | u32::from(pen);
                     }
+                };
+                if flip_x {
+                    let dst = &mut row[width - x - span..width - x];
+                    dst.iter_mut()
+                        .rev()
+                        .zip(pens)
+                        .for_each(|(d, &p)| paint(d, p));
+                } else {
+                    let dst = &mut row[x..x + span];
+                    dst.iter_mut().zip(pens).for_each(|(d, &p)| paint(d, p));
                 }
-                x += 1;
             }
+            x += span;
             wx = (wx + span) & 511;
         }
     }

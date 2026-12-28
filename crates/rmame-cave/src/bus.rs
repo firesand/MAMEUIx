@@ -612,6 +612,22 @@ impl Bus68k for Bus {
     fn current_ipl(&self) -> Option<u8> {
         Some(self.ipl())
     }
+
+    fn steady(&self, addr: u32) -> bool {
+        let a = addr & 0xff_ffff;
+        (a as usize) < self.program.len() || a & 0xff_0000 == self.map.work
+    }
+
+    /// The command latch suspends the main CPU while the Z80 accepts the
+    /// word. Sound clocks continue to run.
+    #[inline]
+    fn instruction_done(&mut self, _clocks: u32) -> u32 {
+        if self.board.z80() {
+            self.audio.take_wait_cycles()
+        } else {
+            0
+        }
+    }
     #[inline]
     fn read_u8(&mut self, addr: u32) -> u8 {
         let low = addr & 1 != 0;

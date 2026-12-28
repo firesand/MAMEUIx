@@ -2,7 +2,7 @@
 //! finish before changing the machine so a rejected snapshot is non-destructive.
 use super::{
     CLOCK, Cv1000Machine, FRAME, Sh3,
-    peripherals::{Nand, Panel, Rtc},
+    peripherals::{Hopper, Nand, Panel, Rtc},
     video::Video,
 };
 use rmame_core::CoreError;
@@ -122,6 +122,10 @@ impl Cv1000Machine {
         }
         b.audio.save(&mut out);
         b.video.save(&mut out);
+        if self.meta.short_name == "mmmbanc" {
+            out.extend([b.outputs, b.hopper.turn]);
+            out.extend(b.hopper.medals.to_le_bytes());
+        }
         out
     }
     pub(super) fn restore(&mut self, data: &[u8]) -> Result<(), CoreError> {
@@ -230,7 +234,22 @@ impl Cv1000Machine {
         let mut video = Video::new();
         audio.load(&mut d.0)?;
         video.load(&mut d.0)?;
-        if !d.0.is_empty() {
+        // States of Medal Mahjong from before it had a hopper end here.
+        let (outputs, hopper) = if self.meta.short_name == "mmmbanc" && !d.0.is_empty() {
+            let (outputs, turn, medals) = (d.byte()?, d.byte()?, d.u32()?);
+            let motor = outputs & 1 != 0;
+            (
+                outputs,
+                Hopper {
+                    motor,
+                    turn,
+                    medals,
+                },
+            )
+        } else {
+            Default::default()
+        };
+        if !d.0.is_empty() || hopper.turn >= Hopper::MEDAL {
             return Err(invalid());
         }
         self.cpu = c;
@@ -255,6 +274,8 @@ impl Cv1000Machine {
         b.polls = polls;
         b.nand = nand;
         b.panel = panel;
+        b.hopper = hopper;
+        b.outputs = outputs;
         b.rtc = rtc;
         b.inputs = inputs;
         b.regs = regs;

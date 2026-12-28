@@ -93,6 +93,9 @@ impl NeoGeoMachine {
             out.push(b.ctrl_select);
             out.extend(b.counters);
         }
+        if let Some(chip) = &b.sealed {
+            out.extend(chip.save());
+        }
         self.m68k.save_state(&mut out);
         self.z80.save_state(&mut out);
         b.ym2610.save_state(&mut out);
@@ -211,6 +214,11 @@ impl NeoGeoMachine {
         if b.panel != super::Panel::Stick {
             [b.ctrl_select] = read(&mut data)?;
             b.counters = read(&mut data)?;
+        }
+        if let Some(chip) = &mut b.sealed
+            && !chip.load(read(&mut data)?)
+        {
+            return Err(invalid("malformed cartridge latch"));
         }
         if self.main_debt > 1024
             || self.audio_debt > 1024

@@ -128,9 +128,15 @@ impl GameScanner {
             return Ok(cached);
         }
 
-        // Stream mame -listxml directly into quick_xml::Reader without buffering full XML
+        // MAME streams XML straight into quick_xml::Reader. rmame prints its catalog.
+        let rmame = super::rmame::is_rmame(&self.mame_path);
+        let list: &[&str] = if rmame {
+            &super::rmame::LIST_GAMES
+        } else {
+            &["-listxml"]
+        };
         let mut child = Command::new(&self.mame_path)
-            .arg("-listxml")
+            .args(list)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -139,7 +145,7 @@ impl GameScanner {
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| anyhow::anyhow!("Failed to capture MAME -listxml stdout"))?;
+            .ok_or_else(|| anyhow::anyhow!("Failed to capture the game list"))?;
         let stderr = child.stderr.take();
 
         let stderr_handle = std::thread::spawn(move || {
@@ -151,15 +157,17 @@ impl GameScanner {
         });
 
         let buf_reader = BufReader::with_capacity(256 * 1024, stdout);
-        let parse_result = self.parse_xml_reader(buf_reader);
+        let parse_result = if rmame {
+            self.parse_catalog(buf_reader)
+        } else {
+            self.parse_xml_reader(buf_reader)
+        };
 
-        let status = child
-            .wait()
-            .context("Failed to wait for MAME -listxml process")?;
+        let status = child.wait().context("Failed to wait for the game list")?;
         let stderr_text = stderr_handle.join().unwrap_or_default();
 
         if !status.success() {
-            return Err(anyhow::anyhow!("MAME -listxml failed: {}", stderr_text));
+            return Err(anyhow::anyhow!("Listing games failed: {}", stderr_text));
         }
 
         let games = parse_result?;
@@ -289,6 +297,55 @@ impl GameScanner {
         }
 
         write_result
+    }
+
+    /// Read the catalog printed by `rmame games all --json`.
+    fn parse_catalog(&self, reader: impl BufRead) -> Result<Vec<Game>> {
+        use rmame_catalog::Support;
+        let (_, games) = rmame_catalog::read(reader).map_err(anyhow::Error::msg)?;
+        let chips = |kind: &str, chips: Vec<rmame_catalog::Chip>| {
+            let info = chips.into_iter().map(|c| ChipInfo {
+                chip_type: kind.into(),
+                tag: c.role,
+                name: c.name,
+                clock: Some(c.hz.into()),
+            });
+            info.collect::<Vec<_>>()
+        };
+        let games = games.into_iter().filter_map(|g| {
+            let status = match g.support {
+                Support::Playable | Support::System => "good",
+                Support::Partial => "imperfect",
+                Support::BootOnly | Support::Blocked | Support::RomsOnly => "preliminary",
+            };
+            self.game_from_machine(ParsedMachine {
+                name: Some(g.id),
+                description: Some(g.title),
+                year: Some(g.year),
+                manufacturer: Some(g.maker),
+                rom_of: g.parent.clone(),
+                parent: g.parent,
+                source_file: Some(g.board),
+                driver_status: Some(status.into()),
+                is_bios: g.support == Support::System,
+                cpus: chips("cpu", g.processors),
+                audio_chips: chips("audio", g.sound),
+                displays: g
+                    .displays
+                    .into_iter()
+                    .map(|d| DisplayInfo {
+                        tag: String::new(),
+                        display_type: "raster".into(),
+                        rotate: d.rotation,
+                        width: Some(d.width),
+                        height: Some(d.height),
+                        refresh: Some(d.refresh_hz),
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        });
+        Ok(games.collect())
     }
 
     /// Parse MAME `-listxml` output from a string (convenience wrapper around `parse_xml_reader`)
@@ -905,6 +962,37 @@ mod tests {
         let g5 = scanner2.scan_games().unwrap();
         assert_eq!(g5.len(), 1);
         assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 4);
+    }
+
+    #[test]
+    fn rmame_catalog_becomes_the_same_game_list() {
+        // Two lines printed by `rmame games all --json`.
+        const GAMES: &str = include_str!("../../tests/fixtures/rmame-games.jsonl");
+        let dir = TempDir::new().unwrap();
+        let program = dir.path().join("rmame");
+        let script = format!(
+            "#!/bin/sh\n[ \"$*\" = 'games all --json' ] || exit 9\ncat <<'EOF'\n{GAMES}EOF\n"
+        );
+        write_mock_mame_script(&program, &script);
+        let scanner = GameScanner::new(program.to_str().unwrap()).with_cache_dir(dir.path().into());
+        let games = scanner.scan_games().unwrap();
+        assert_eq!(games.len(), 2);
+        let ket = games.iter().find(|g| g.name == "keta").unwrap();
+        assert!(ket.is_clone && !ket.is_bios);
+        assert_eq!(ket.parent.as_deref(), Some("ket"));
+        assert_eq!(
+            (ket.driver.as_str(), ket.driver_status.as_str()),
+            ("IGS PGM", "good")
+        );
+        assert_eq!((ket.cpus.len(), ket.audio_chips.len()), (3, 1));
+        let d = &ket.displays[0];
+        assert_eq!((d.width, d.height, d.rotate), (Some(448), Some(224), 270));
+        let kof = games.iter().find(|g| g.name == "kof98").unwrap();
+        assert_eq!(kof.driver_status, "preliminary");
+        assert_eq!(scanner.scan_games().unwrap().len(), 2);
+
+        write_mock_mame_script(&program, "#!/bin/sh\necho '<mame></mame>'\n");
+        assert!(scanner.scan_games().is_err());
     }
 
     #[test]

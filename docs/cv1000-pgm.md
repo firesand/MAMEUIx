@@ -8,12 +8,14 @@ All 29 sets in the local MAME 0.289 CV1000 catalog reached a selection or gamepl
 
 ```sh
 cargo build --locked --release -p rmame-linux --bin rmame
-export RMAME_ROMPATH='/path/to/roms;/path/to/bios-devices'
-./target/release/rmame -verifyroms ibara mushisam deathsml ddpdfk
+./target/release/rmame set roms '/path/to/roms;/path/to/bios-devices'
+./target/release/rmame check ibara mushisam deathsml ddpdfk
 ./target/release/rmame ibara
 ```
 
-Allow first-boot initialization to finish. Use 5 to insert a credit, 1 to start, the arrow keys to move and Z, X and C for the first three buttons. On `mmmbanc`, use 5 and then click or touch the start panel and the tiles. The touch controller uses the full 320 × 240 game area, excluding the black borders of the window. The MAME 0.289 comparison for this cabinet exercises coins alone because it lacks corresponding touch fields.
+Allow first-boot initialization to finish. Use 5 to insert a credit, 1 to start, the arrow keys to move and Z, X and C for the first three buttons. On `mmmbanc`, 5 inserts medals. Click or touch the start panel and the tiles, and press 1 to pay out. The touch controller uses the full 320 × 240 game area, excluding the black borders of the window. The MAME 0.289 comparison for this cabinet exercises coins alone because it lacks corresponding touch fields.
+
+The payout runs a modelled medal hopper. The game turns its motor through a latch in the FPGA at `0x18000028` and counts medals through a light barrier on port C. The hopper drops one medal every eight frames, and a medal already in the barrier falls out after the motor stops. The game accepts this timing. The speed of the real hopper was not measured. MAME models neither part, so the game stops there with “Call Attendant”.
 
 The SH7709S interpreter runs the program ROM at 102.4 MHz. The board models NAND reads, interrupts, DMA, timers, a serial clock and I/O. A fast path skips repeated polls of unchanged work RAM up to the next event. Blitter lists upload or draw pixels in shared 8192 × 4096 video memory. The renderer handles scrolling, two-axis flips, clipping, transparency, tint and blending. The blitter updates memory synchronously and estimates a busy interval. FPGA configuration traffic is counted. Exact FPGA behavior, bus contention and hardware slowdown remain unverified.
 
@@ -28,7 +30,7 @@ Hardware references include the [CAVE CV1000 board](https://github.com/mamedev/m
 **Ketsui (`ket`), Espgaluda (`espgal`) and DoDonPachi Dai-Ou-Jou (`ddp3`, `ddpdoj`, Black Label `ddpdojblk`) are playable.** So are their clones and the `ddpdojp` location test, 21 sets in total. The Rust driver runs both CPUs from the local archives and renders the portrait display at 224 × 448. The window shows it at 3:4 like the cabinet monitor.
 
 ```sh
-./target/release/rmame -verifyroms ket espgal ddpdoj ddpdojblk
+./target/release/rmame check ket espgal ddpdoj ddpdojblk
 ./target/release/rmame ket
 ./target/release/rmame espgal
 ```
@@ -37,7 +39,7 @@ Press 5 to insert a coin and 1 to start. Use the arrows and Z to choose a ship. 
 
 ### The companion chip
 
-The 20 retail sets use CAVE's own boards. An IGS027A chip (55857G) on each board holds the key to the encrypted 68000 program and answers six arithmetic commands. **Its 16 KiB internal ROM has never been dumped.** The driver decrypts the program at load time and models the commands in [protection.rs](../crates/rmame-pgm/src/protection.rs). The cipher tables and command behavior are ported from MAME 0.289, which takes the same approach. The [BSD-3-Clause license](../crates/rmame-pgm/LICENSE-MAME) of that code applies. The player still reports the missing dump in `-listxml` and as “best available” in `-verifyroms`. No extra BIOS or CHD is needed.
+The 20 retail sets use CAVE's own boards. An IGS027A chip (55857G) on each board holds the key to the encrypted 68000 program and answers six arithmetic commands. **Its 16 KiB internal ROM has never been dumped.** The driver decrypts the program at load time and models the commands in [protection.rs](../crates/rmame-pgm/src/protection.rs). The cipher tables and command behavior are ported from MAME 0.289, which takes the same approach. The [BSD-3-Clause license](../crates/rmame-pgm/LICENSE-MAME) of that code applies. `rmame show` names it as simulated. No extra BIOS or CHD is needed.
 
 Of the 42 PGM entries, 21 run gameplay, 19 run a separate BIOS only and 2 bootlegs (`ketbl`, `espgalbl`) support ROM verification only. The sets without gameplay use other ARM chips. Those are dumped, but the Rust driver does not run them yet. This includes DoDonPachi II. The BIOS stops at cartridge handoff on 18 entries. The remaining `ddpdojblkbl` stayed in the BIOS during the check.
 
@@ -50,8 +52,8 @@ Run `rmame pgm` for the standalone motherboard. Hold F2 and press F3 to reset in
 The 68000 runs in slices of a quarter scan line. Each access to the sound mailbox or sound RAM first brings the Z80 and the ICS2115 up to the same instant. Without this, a sound command could land on the wrong side of a music tick and shift the score by a whole tick.
 
 ```sh
-./target/release/rmame -liststatus pgm ddp2 ddp3 ddpdojp espgal ket
-./target/release/rmame -verifyroms pgm ddp2 ddp3 ddpdojp espgal ket
+./target/release/rmame show ddp2
+./target/release/rmame check pgm ddp2 ddp3 ddpdojp espgal ket
 ./target/release/rmame pgm --frames 500 --snapshot pgm.png
 ./target/release/rmame ddp2 --frames 12
 ```

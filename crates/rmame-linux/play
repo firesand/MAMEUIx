@@ -15,6 +15,6 @@ if [ -z "${ALSA_CONFIG_PATH:-}" ] && [ -z "${RMAME_AUDIO_DEVICE:-}" ] &&
 fi
 if [ "$#" = 0 ]; then
     printf 'Run "%s SET" to play. Use --help for controls.\n\n' "$0"
-    set -- -listgames
+    set -- games
 fi
 exec "$base/rmame" "$@"

@@ -67,7 +67,7 @@ impl MameFinderDialog {
         }
 
         if candidate.is_dir() {
-            for name in ["mame", "mame64", "advmame", "sdlmame"] {
+            for name in ["mame", "mame64", "advmame", "sdlmame", "rmame"] {
                 let inner = candidate.join(name);
                 if inner.is_file() {
                     return inner.display().to_string();
@@ -76,6 +76,15 @@ impl MameFinderDialog {
         }
 
         path.to_string()
+    }
+
+    /// MAME under its usual names, with or without a version as in mame0280,
+    /// and the Rust emulator that comes with this program.
+    fn is_emulator_name(name: &str) -> bool {
+        let version = name.strip_prefix("mame");
+        version.is_some_and(|v| v.chars().all(|c| c.is_ascii_digit()))
+            || matches!(name, "advmame" | "sdlmame")
+            || crate::mame::rmame::is_rmame(name)
     }
 
     /// Search for MAME executables in standard locations
@@ -130,41 +139,22 @@ impl MameFinderDialog {
             &home_bin,
         ];
 
-        // Common MAME executable names
-        let mame_patterns = ["mame", "mame64", "advmame", "sdlmame"];
-
         for dir in search_paths {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_file()
                         && let Some(filename) = path.file_name().and_then(|n| n.to_str())
+                        && Self::is_emulator_name(filename)
+                        // Verify it's actually MAME by running -version
+                        && let Ok((version, game_count)) =
+                            Self::validate_mame_executable(path.to_str().unwrap())
                     {
-                        // Check if filename matches any pattern
-                        let is_mame = mame_patterns.iter().any(|pattern| {
-                            if *pattern == "mame" {
-                                // Handle versioned MAME like mame0279, mame0280
-                                filename == *pattern
-                                    || (filename.starts_with("mame")
-                                        && filename.len() > 4
-                                        && filename[4..].chars().all(|c| c.is_ascii_digit()))
-                            } else {
-                                filename == *pattern
-                            }
+                        found_executables.push(FoundMame {
+                            path: path.to_string_lossy().to_string(),
+                            version,
+                            game_count,
                         });
-
-                        if is_mame {
-                            // Verify it's actually MAME by running -version
-                            if let Ok((version, game_count)) =
-                                Self::validate_mame_executable(path.to_str().unwrap())
-                            {
-                                found_executables.push(FoundMame {
-                                    path: path.to_string_lossy().to_string(),
-                                    version,
-                                    game_count,
-                                });
-                            }
-                        }
                     }
                 }
             }
@@ -242,7 +232,9 @@ impl MameFinderDialog {
             let version = version_line.trim().to_string();
 
             // Estimate game count based on version
-            let game_count = if version.contains("0.27") || version.contains("0.28") {
+            let game_count = if crate::mame::rmame::is_rmame(path) {
+                crate::mame::rmame::count_games(path).unwrap_or(0)
+            } else if version.contains("0.27") || version.contains("0.28") {
                 48000
             } else if version.contains("0.26") {
                 45000
@@ -535,6 +527,23 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
+
+    #[test]
+    fn emulators_are_known_by_name() {
+        for name in [
+            "mame",
+            "mame64",
+            "mame0289",
+            "sdlmame",
+            "rmame",
+            "rmame-0.2",
+        ] {
+            assert!(MameFinderDialog::is_emulator_name(name), "{name}");
+        }
+        for name in ["mameui", "mame-tools", "rmamer", "game"] {
+            assert!(!MameFinderDialog::is_emulator_name(name), "{name}");
+        }
+    }
 
     fn write_mock_mame_script(dir: &Path, count_file: &Path, version_str: &str) -> PathBuf {
         let script = dir.join("mock_mame.sh");

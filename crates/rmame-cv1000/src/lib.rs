@@ -101,6 +101,7 @@ impl Machine for Cv1000Machine {
             // The mahjong panel has service, hopper, calibrate and payout
             // switches instead of joystick directions and shot buttons.
             self.bus.inputs[0] |= 0xe8;
+            self.bus.inputs[0] &= !(u8::from(self.bus.hopper.turn()) << 3);
             self.bus.inputs[1] = !((p.p1.buttons[3] as u8) << 4 | (p.test as u8) << 6);
             self.bus.inputs[3] = 0xff;
         }
@@ -134,7 +135,7 @@ impl Machine for Cv1000Machine {
         let c = &self.cpu;
         let b = &self.bus;
         format!(
-            "CV1000 f={} pc={:08x} sr={:08x} vbr={:08x} pr={:08x} ints={} irq={} fault={:x?} nand={}/{} fpga={} gpu={} sound={} ports={} touch={}",
+            "CV1000 f={} pc={:08x} sr={:08x} vbr={:08x} pr={:08x} ints={} irq={} fault={:x?} nand={}/{} fpga={} gpu={} sound={} ports={} touch={} medals={} outputs={:x}",
             self.timeline / FRAME,
             c.pc,
             c.sr,
@@ -149,7 +150,9 @@ impl Machine for Cv1000Machine {
             b.gpu_writes,
             b.sound_writes,
             b.polls,
-            b.panel.streaming
+            b.panel.streaming,
+            b.hopper.medals,
+            b.outputs
         )
     }
 }

@@ -1239,18 +1239,6 @@ const SET_SAMSHO5H: [RomEntry; 17] = {
 };
 
 #[rustfmt::skip]
-const SET_SBP: [RomEntry; 11] = [
-    SYSTEM[0], SYSTEM[1], SYSTEM[2], SYSTEM[3],
-    chip("001-003-02a.u2", "maincpu", 0x0000000, 0x080000, 0xd054d264, "d1b4bc626d000e0679def0545940fa75035921ab"),
-    chip("001-003-02b.u2", "fixed", 0x0000000, 0x080000, 0x2fd04b2a, "1acb446704ab56d0a33df7c48855aa8d00fd5a3c"),
-    chip("001-003-01b.u1", "audiocpu", 0x0000000, 0x080000, 0x7b1f86f7, "15b6af7f9fbd0f1f6a1ecd912200ca8d0af2da2a"),
-    chip("001-003-12a.u12", "adpcma", 0x0000000, 0x400000, 0xc96723b9, "52eec88550781d45f84efbf9b905d7e7912e96fa"),
-    chip("001-003-13a.u13", "adpcma", 0x0400000, 0x400000, 0x08c339a5, "badc9510ae243ef2a7877977eb36efa81b1489fe"),
-    chip("001-003-03b.u3", "sprites", 0x0000000, 0x200000, 0x44791317, "9e773eb9aae5ee767213bd17348ff8a312e9cb16"),
-    chip("001-003-04b.u4", "sprites", 0x0000001, 0x200000, 0xa3a1c0df, "3b1e5be673f7cbb04199a805b0e0de93dad8cb8c"),
-];
-
-#[rustfmt::skip]
 const SET_SENGOKU3: [RomEntry; 14] = [
     SYSTEM[0], SYSTEM[1], SYSTEM[2], SYSTEM[3],
     chip("261-ph1.p1", "maincpu", 0x0100000, 0x200000, 0xe0d4bc0a, "8df366097f224771ca6d1aa5c1691cd46776cd12"),
@@ -1469,7 +1457,6 @@ pub static AUDIT_ONLY: &[MachineMetadata] = &[
     cartridge("samsho5a", "Samurai Shodown V / Samurai Spirits Zero (NGM-2700, set 2)", "2003", "Yuki Enterprise / SNK Playmore", Some("samsho5"), &SET_SAMSHO5A),
     cartridge("samsho5b", "Samurai Shodown V / Samurai Spirits Zero (bootleg)", "2003", "bootleg", Some("samsho5"), &SET_SAMSHO5B),
     cartridge("samsho5h", "Samurai Shodown V / Samurai Spirits Zero (NGH-2700)", "2003", "Yuki Enterprise / SNK Playmore", Some("samsho5"), &SET_SAMSHO5H),
-    cartridge("sbp", "Super Bubble Pop", "2004", "Vektorlogic", None, &SET_SBP),
     cartridge("sengoku3", "Sengoku 3 / Sengoku Densho 2001 (set 1)", "2001", "Noise Factory / SNK", None, &SET_SENGOKU3),
     cartridge("sengoku3a", "Sengoku 3 / Sengoku Densho 2001 (set 2)", "2001", "Noise Factory / SNK", Some("sengoku3"), &SET_SENGOKU3A),
     cartridge("ssideki", "Super Sidekicks / Tokuten Ou", "1992", "SNK", None, &SET_SSIDEKI),

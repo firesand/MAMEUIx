@@ -1,7 +1,7 @@
 //! Big-endian SH-3 memory system, peripheral registers and event timing.
 use crate::{
     audio::Audio,
-    peripherals::{Nand, Panel, Rtc},
+    peripherals::{Hopper, Nand, Panel, Rtc},
     video::Video,
 };
 use rmame_core::{ArcadeInput, PlayerInput};
@@ -17,6 +17,11 @@ pub(crate) struct Bus {
     pub nand: Nand,
     pub rtc: Rtc,
     pub panel: Panel,
+    pub hopper: Hopper,
+    /// Lamps and motors, a latch in the FPGA. Medal Mahjong drives its hopper
+    /// with bit 0, the lamp in the payout button with bit 1 and sets bit 2
+    /// from the start of a payout until everything is settled.
+    pub outputs: u8,
     pub audio: Audio,
     pub video: Video,
     pub irq2: bool,
@@ -50,6 +55,8 @@ impl Bus {
             nand: Default::default(),
             rtc: Default::default(),
             panel: Default::default(),
+            hopper: Default::default(),
+            outputs: 0,
             audio: Audio::new(audio),
             video: Video::new(),
             irq2: false,
@@ -85,6 +92,8 @@ impl Bus {
         self.irq2 = false;
         self.nand = Default::default();
         self.panel = Panel::default();
+        self.hopper = Hopper::default();
+        self.outputs = 0;
         self.rtc.serial(0);
         self.rtc.last = 0;
         self.video = Video::new();
@@ -369,6 +378,10 @@ impl Bus {
                 self.gpu_writes += 1;
                 let shift = (4 - (a & 3) as usize).saturating_sub(n) * 8;
                 let mask = (u32::MAX >> (8 * (4 - n))) << shift;
+                if a & 0xfc == 0x28 && mask & 0xff != 0 {
+                    self.outputs = (v << shift) as u8;
+                    self.hopper.motor = self.outputs & 1 != 0;
+                }
                 self.video
                     .write(a & 0xfc, v << shift, mask, self.cycles, &self.ram);
             }

@@ -1,45 +1,45 @@
 //! Native arcade player. The board's refresh rate drives emulation independently
 //! of window redraws and the host's display refresh rate.
 
-use crate::{gamepads::Gamepads, state};
+use crate::picture::{Renderer, fit, shape, window_size};
+use crate::settings::{Picture, Settings};
+use crate::{gamepads::Gamepads, sound::Sound, state};
 use anyhow::{Context, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use rmame_core::{AUDIO_SAMPLE_RATE, ArcadeInput, Machine, PlatformKind};
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use rmame_core::{ArcadeInput, Machine};
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 pub(crate) fn play(
     machine: Box<dyn Machine>,
+    settings: Settings,
     muted: bool,
-    maximize: bool,
     pads: bool,
-    state_dir: Option<PathBuf>,
     window_frames: Option<u32>,
 ) -> Result<()> {
     let events = EventLoop::new().context("Opening display")?;
     let mut player = Player {
         period: Duration::from_secs_f64(1.0 / machine.metadata().refresh_hz),
         next: Instant::now(),
+        ahead: RunAhead::new(settings.run_ahead),
         machine,
+        settings,
         screen: None,
         keys: Keys::default(),
         pads: pads.then(Gamepads::new),
-        state_dir,
         window_frames,
         paused: false,
         notice_until: None,
-        audio: None,
+        sound: None,
         muted,
-        maximize,
         samples: Vec::new(),
+        pace: Pace::default(),
         error: None,
     };
     events.run_app(&mut player)?;
@@ -108,30 +108,131 @@ impl Keys {
     }
 }
 
+/// Shows the game a few frames into the future, as it will be if the controls
+/// stay as they are, and then returns. Most games take two or three frames to
+/// answer a button. This hides that time, but never changes the game itself.
+struct RunAhead {
+    frames: u8,
+    picture: Vec<u8>,
+    /// The picture is of the game as it is now.
+    fresh: bool,
+    /// Rises with each look ahead that takes too long and falls with the
+    /// others, so that a hiccup doesn't count.
+    strain: u32,
+}
+
+impl RunAhead {
+    fn new(frames: u8) -> Self {
+        Self {
+            frames,
+            picture: Vec::new(),
+            fresh: false,
+            strain: 0,
+        }
+    }
+
+    /// Run one frame and take its sound, then look ahead.
+    fn step(
+        &mut self,
+        machine: &mut dyn Machine,
+        input: &ArcadeInput,
+        samples: &mut Vec<i16>,
+        period: Duration,
+    ) -> Result<()> {
+        machine.run_frame(input);
+        samples.clear();
+        machine.take_audio_samples(samples);
+        if self.frames == 0 {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let present = machine.save_state()?;
+        let mut unheard = Vec::new();
+        for _ in 0..self.frames {
+            machine.run_frame(input);
+            unheard.clear();
+            machine.take_audio_samples(&mut unheard);
+        }
+        self.picture.clear();
+        self.picture.extend_from_slice(machine.framebuffer_rgba());
+        machine.load_state(&present)?;
+        self.strain = if start.elapsed() > period * 4 / 5 {
+            self.strain + 1
+        } else {
+            self.strain.saturating_sub(1)
+        };
+        self.fresh = true;
+        Ok(())
+    }
+
+    fn too_slow(&self) -> bool {
+        self.strain > 60
+    }
+
+    fn picture<'a>(&'a self, machine: &'a dyn Machine) -> &'a [u8] {
+        if self.fresh {
+            &self.picture
+        } else {
+            machine.framebuffer_rgba()
+        }
+    }
+}
+
+/// How evenly the game ran.
+#[derive(Default)]
+struct Pace {
+    frames: u32,
+    /// Frames that began more than half a frame after their time.
+    late: u32,
+    running: Duration,
+    last: Option<Instant>,
+}
+
+impl Pace {
+    fn frame(&mut self, now: Instant, due: Instant, period: Duration) {
+        // The first frame after a start or pause has nothing to be late for.
+        if let Some(last) = self.last {
+            self.running += now - last;
+            self.frames += 1;
+            self.late += u32::from(now.saturating_duration_since(due) > period / 2);
+        }
+        self.last = Some(now);
+    }
+}
+
 struct Player {
     machine: Box<dyn Machine>,
+    settings: Settings,
     screen: Option<Screen>,
     keys: Keys,
     pads: Option<Gamepads>,
-    state_dir: Option<PathBuf>,
     window_frames: Option<u32>,
     paused: bool,
     notice_until: Option<Instant>,
     period: Duration,
     next: Instant,
-    audio: Option<Audio>,
+    ahead: RunAhead,
+    sound: Option<Sound>,
     muted: bool,
-    maximize: bool,
     samples: Vec<i16>,
+    pace: Pace,
     error: Option<anyhow::Error>,
 }
 
 impl Player {
+    /// Panels a player touches on the screen itself.
+    fn touch_panels(&self) -> bool {
+        matches!(self.machine.metadata().short_name, "ppsatan" | "mmmbanc")
+    }
+
     fn resync(&mut self) {
         self.keys = Keys::default();
-        if let Some(audio) = &self.audio {
-            audio.queue.lock().unwrap().clear();
+        if let Some(sound) = &self.sound {
+            sound.hush();
         }
+        // The picture ahead belongs to a game that no longer happens.
+        self.ahead.fresh = false;
+        self.pace.last = None;
         self.next = Instant::now();
     }
 
@@ -145,8 +246,14 @@ impl Player {
         }
     }
 
+    /// Show a note in the title for two seconds.
+    fn notice(&mut self, note: &str) {
+        self.title(&format!(" [{note}]"));
+        self.notice_until = Some(Instant::now() + Duration::from_secs(2));
+    }
+
     fn quick_state(&mut self, save: bool) {
-        let base = self.state_dir.as_deref();
+        let base = self.settings.saves.as_deref();
         let result = if save {
             state::save(base, &*self.machine)
         } else {
@@ -156,24 +263,52 @@ impl Player {
             Ok(path) => {
                 let note = if save { "saved" } else { "loaded" };
                 eprintln!("{note} {}", path.display());
-                self.title(&format!(" [{note}]"));
+                self.notice(note);
                 if !save {
                     self.resync();
-                    if let Some(screen) = &self.screen {
-                        screen.window.request_redraw();
-                    }
+                    self.redraw();
                 }
             }
             Err(err) => {
                 eprintln!("Quick state failed ({err:#})");
-                self.title(if save {
-                    " [save failed]"
-                } else {
-                    " [load failed]"
-                });
+                self.notice(if save { "save failed" } else { "load failed" });
             }
         }
-        self.notice_until = Some(Instant::now() + Duration::from_secs(2));
+    }
+
+    fn redraw(&self) {
+        if let Some(screen) = &self.screen {
+            screen.window.request_redraw();
+        }
+    }
+
+    fn set_fullscreen(&mut self, on: bool) {
+        self.settings.fullscreen = on;
+        if let Some(screen) = &self.screen {
+            let mode = on.then_some(Fullscreen::Borderless(None));
+            screen.window.set_fullscreen(mode);
+            screen.window.set_cursor_visible(!on || self.touch_panels());
+        }
+    }
+
+    fn report(&self) {
+        let Pace {
+            frames,
+            late,
+            running,
+            ..
+        } = self.pace;
+        if frames == 0 {
+            return;
+        }
+        let rate = f64::from(frames) / running.as_secs_f64();
+        let wanted = self.machine.metadata().refresh_hz;
+        eprint!("{rate:.2} pictures a second of {wanted:.2}, {late} of {frames} late");
+        if let Some(sound) = &self.sound {
+            let (gaps, delay) = sound.report();
+            eprint!(", {gaps} sound gaps, sound delay {} ms", delay.as_millis());
+        }
+        eprintln!();
     }
 }
 
@@ -204,16 +339,27 @@ impl ApplicationHandler for Player {
         if self.screen.is_some() {
             return;
         }
-        match pollster::block_on(Screen::open(events, &*self.machine, self.maximize)) {
+        let square = self.settings.square_pixels;
+        match pollster::block_on(Screen::open(events, &*self.machine, square)) {
             Ok(screen) => self.screen = Some(screen),
             Err(err) => {
                 self.error = Some(err);
                 return events.exit();
             }
         }
+        if self.settings.fullscreen {
+            self.set_fullscreen(true);
+        }
+        // Graphics drivers prepare on first use, which must not hold up the game.
+        if let Some(screen) = &self.screen
+            && let Err(err) = screen.draw(self.settings.picture, self.machine.framebuffer_rgba())
+        {
+            self.error = Some(err);
+            return events.exit();
+        }
         if !self.muted {
-            match Audio::open() {
-                Ok(audio) => self.audio = Some(audio),
+            match Sound::open(self.settings.volume) {
+                Ok(sound) => self.sound = Some(sound),
                 Err(err) => eprintln!("Sound unavailable, continuing muted ({err:#})"),
             }
         }
@@ -221,17 +367,13 @@ impl ApplicationHandler for Player {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let touch = self.touch_panels();
         let Some(screen) = self.screen.as_mut() else {
             return;
         };
-        let name = self.machine.metadata().short_name;
-        if matches!(name, "ppsatan" | "mmmbanc") {
-            self.keys.panels.event(
-                &event,
-                screen.config.width,
-                screen.config.height,
-                name == "mmmbanc",
-            );
+        if touch {
+            let single = self.machine.metadata().short_name == "mmmbanc";
+            self.keys.panels.event(&event, screen.area(), single);
         }
         match event {
             WindowEvent::CloseRequested => events.exit(),
@@ -253,6 +395,16 @@ impl ApplicationHandler for Player {
                     self.paused = !self.paused;
                     self.resync();
                     self.title("");
+                } else if key == KeyCode::F4 {
+                    let (look, note) = match self.settings.picture {
+                        Picture::Crt => (Picture::Sharp, "sharp pixels"),
+                        Picture::Sharp => (Picture::Crt, "arcade monitor"),
+                    };
+                    self.settings.picture = look;
+                    self.notice(note);
+                    self.redraw();
+                } else if key == KeyCode::F11 {
+                    self.set_fullscreen(!self.settings.fullscreen);
                 } else if matches!(key, KeyCode::F5 | KeyCode::F7) {
                     self.quick_state(key == KeyCode::F5);
                 } else {
@@ -262,7 +414,8 @@ impl ApplicationHandler for Player {
             }
             WindowEvent::Resized(size) => screen.resize(size),
             WindowEvent::RedrawRequested => {
-                if let Err(err) = screen.draw(self.machine.framebuffer_rgba()) {
+                let picture = self.ahead.picture(&*self.machine);
+                if let Err(err) = screen.draw(self.settings.picture, picture) {
                     self.error = Some(err);
                     events.exit();
                 }
@@ -275,12 +428,15 @@ impl ApplicationHandler for Player {
         // run_app consumes the event loop. EGL can still send protocol
         // requests in eglTerminate, so release wgpu before winit disconnects
         // the Wayland display, including when exit originated from Esc.
-        self.audio.take();
+        self.report();
+        self.sound.take();
         self.screen.take();
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
-        let Some(screen) = &self.screen else { return };
+        if self.screen.is_none() {
+            return;
+        }
         let now = Instant::now();
         if self.notice_until.is_some_and(|end| now >= end) {
             self.notice_until = None;
@@ -296,6 +452,7 @@ impl ApplicationHandler for Player {
         // Avoid replaying an entire desktop suspension or a long window drag.
         if now > self.next + 3 * self.period {
             self.next = now;
+            self.pace.late += 1;
         }
         if now >= self.next {
             while self.next <= now {
@@ -303,11 +460,20 @@ impl ApplicationHandler for Player {
                 if let Some(pads) = &mut self.pads {
                     pads.sample(&mut input);
                 }
-                self.machine.run_frame(&input);
-                self.samples.clear();
-                self.machine.take_audio_samples(&mut self.samples);
-                if let Some(audio) = &self.audio {
-                    audio.push(&self.samples);
+                self.pace.frame(Instant::now(), self.next, self.period);
+                let step =
+                    self.ahead
+                        .step(&mut *self.machine, &input, &mut self.samples, self.period);
+                if let Err(err) = step {
+                    self.error = Some(err.context("Running ahead"));
+                    return events.exit();
+                }
+                if self.ahead.too_slow() {
+                    eprintln!("This game is too heavy to run ahead, so it now plays without.");
+                    self.ahead = RunAhead::new(0);
+                }
+                if let Some(sound) = &self.sound {
+                    sound.push(&self.samples);
                 }
                 self.next += self.period;
                 if let Some(remaining) = &mut self.window_frames {
@@ -319,129 +485,9 @@ impl ApplicationHandler for Player {
                     }
                 }
             }
-            screen.window.request_redraw();
+            self.redraw();
         }
         events.set_control_flow(ControlFlow::WaitUntil(self.next));
-    }
-}
-
-struct Audio {
-    _stream: cpal::Stream,
-    queue: Arc<Mutex<VecDeque<i16>>>,
-}
-
-impl Audio {
-    fn open() -> Result<Self> {
-        let host = cpal::default_host();
-        let default =
-            || Self::open_device(host.default_output_device().context("No audio device")?);
-        let named = |name: &str| -> Result<Self> {
-            let device = host
-                .devices()?
-                .find(|d| d.name().is_ok_and(|s| s == name))
-                .with_context(|| format!("Audio device {name:?} unavailable"))?;
-            Self::open_device(device)
-        };
-        if let Some(name) = std::env::var_os("RMAME_AUDIO_DEVICE") {
-            return match name.to_str().context("Invalid audio device name")? {
-                "default" => default(),
-                name => named(name),
-            };
-        }
-        // Access the named ALSA PipeWire PCM directly on an active desktop.
-        // The ALSA default may be a broken Pulse bridge. If the daemon goes
-        // away or the plugin isn't installed, retain the normal default path.
-        let live = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .is_some_and(|dir| dir.join("pipewire-0").exists());
-        if live {
-            named("pipewire").or_else(|_| default())
-        } else {
-            default().or_else(|_| named("pipewire"))
-        }
-    }
-
-    fn open_device(device: cpal::Device) -> Result<Self> {
-        let supported = device
-            .supported_output_configs()?
-            .filter(|c| c.channels() == 2)
-            .filter_map(|c| c.try_with_sample_rate(cpal::SampleRate(AUDIO_SAMPLE_RATE)))
-            .find(|c| {
-                matches!(
-                    c.sample_format(),
-                    cpal::SampleFormat::F32 | cpal::SampleFormat::I16 | cpal::SampleFormat::U16
-                )
-            })
-            .context("No 48 kHz stereo output")?;
-        // Prime the stream with about two frames of silence.
-        let queue = Arc::new(Mutex::new(VecDeque::from(vec![0i16; 3200])));
-        let config = supported.config();
-        let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => Self::stream::<f32>(&device, &config, queue.clone()),
-            cpal::SampleFormat::I16 => Self::stream::<i16>(&device, &config, queue.clone()),
-            cpal::SampleFormat::U16 => Self::stream::<u16>(&device, &config, queue.clone()),
-            _ => unreachable!(),
-        }?;
-        stream.play()?;
-        Ok(Self {
-            _stream: stream,
-            queue,
-        })
-    }
-
-    fn stream<T: cpal::SizedSample + cpal::FromSample<i16>>(
-        device: &cpal::Device,
-        config: &cpal::StreamConfig,
-        queue: Arc<Mutex<VecDeque<i16>>>,
-    ) -> Result<cpal::Stream> {
-        Ok(device.build_output_stream(
-            config,
-            move |out: &mut [T], _| {
-                let Ok(mut samples) = queue.try_lock() else {
-                    out.fill(T::EQUILIBRIUM);
-                    return;
-                };
-                for sample in out {
-                    *sample = T::from_sample(samples.pop_front().unwrap_or(0));
-                }
-            },
-            |err| eprintln!("Audio output error ({err})"),
-            None,
-        )?)
-    }
-
-    fn push(&self, samples: &[i16]) {
-        // Cap latency at 100 ms even if the device stops pulling samples.
-        const LIMIT: usize = AUDIO_SAMPLE_RATE as usize * 2 / 10;
-        let mut queue = self.queue.lock().unwrap();
-        queue.extend(samples);
-        let drop_count = queue.len().saturating_sub(LIMIT);
-        queue.drain(..drop_count);
-    }
-}
-
-// A single oversized triangle covers the viewport. Integer texture reads
-// preserve hard pixel edges without a filtering sampler or CPU-side scaling.
-const SHADER: &str = r#"
-struct Vertex { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
-@vertex fn vs(@builtin(vertex_index) index: u32) -> Vertex {
-    let uv = array(vec2f(0,0), vec2f(2,0), vec2f(0,2))[index];
-    return Vertex(vec4f(uv * vec2f(2,-2) + vec2f(-1,1), 0, 1), uv);
-}
-@group(0) @binding(0) var frame: texture_2d<f32>;
-@fragment fn fs(v: Vertex) -> @location(0) vec4f {
-    return textureLoad(frame, vec2i(v.uv * vec2f(textureDimensions(frame))), 0);
-}
-"#;
-
-/// Picture size on the monitor. PGM squeezes 448 pixels into each line of a
-/// 4:3 tube, which stands on its side for the shooters. Other boards are shown
-/// with square pixels.
-fn display_size(platform: PlatformKind, (width, height): (u32, u32)) -> (u32, u32) {
-    match platform {
-        PlatformKind::Pgm if height > width => (height * 3 / 4, height),
-        PlatformKind::Pgm => (width, width * 3 / 4),
-        _ => (width, height),
     }
 }
 
@@ -449,24 +495,24 @@ struct Screen {
     shape: (u32, u32),
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    frame: wgpu::Texture,
-    pipeline: wgpu::RenderPipeline,
-    binding: wgpu::BindGroup,
+    renderer: Renderer,
     // Fields drop in declaration order. Keep the native window until after
     // the last GPU handle (and the underlying instance) has been released.
     window: Arc<Window>,
 }
 
 impl Screen {
-    async fn open(events: &ActiveEventLoop, machine: &dyn Machine, maximize: bool) -> Result<Self> {
-        let (width, height) = machine.screen_size();
-        let shape = display_size(machine.metadata().platform, (width, height));
+    async fn open(events: &ActiveEventLoop, machine: &dyn Machine, square: bool) -> Result<Self> {
+        let frame = machine.screen_size();
+        let shape = shape(frame, square);
+        let monitor = events
+            .primary_monitor()
+            .or_else(|| events.available_monitors().next())
+            .map_or((0, 0), |m| m.size().into());
+        let (width, height) = window_size(frame, shape, monitor);
         let attrs = Window::default_attributes()
             .with_title(format!("rmame - {}", machine.metadata().description))
-            .with_maximized(maximize)
-            .with_inner_size(PhysicalSize::new(shape.0 * 2, shape.1 * 2));
+            .with_inner_size(PhysicalSize::new(width, height));
         let window = Arc::new(events.create_window(attrs)?);
         let size = window.inner_size();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
@@ -477,138 +523,60 @@ impl Screen {
                 ..Default::default()
             })
             .await?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
-                ..Default::default()
-            })
-            .await?;
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .context("No compatible presentation surface")?;
-        config.present_mode = wgpu::PresentMode::AutoVsync;
-        surface.configure(&device, &config);
-
-        let frame = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("CAVE framebuffer"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: if config.format.is_srgb() {
-                wgpu::TextureFormat::Rgba8UnormSrgb
+        let able = surface.get_capabilities(&adapter);
+        if let Some(format) = able.formats.iter().find(|f| f.is_srgb()) {
+            config.format = *format;
+        }
+        // The newest picture at each refresh, without tearing and without a
+        // queue. Where that isn't possible, keep the queue at its shortest.
+        (config.present_mode, config.desired_maximum_frame_latency) =
+            if able.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                (wgpu::PresentMode::Mailbox, 2)
             } else {
-                wgpu::TextureFormat::Rgba8Unorm
-            },
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: None,
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: None,
-                targets: &[Some(config.format.into())],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
-        let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(
-                    &frame.create_view(&Default::default()),
-                ),
-            }],
-        });
+                (wgpu::PresentMode::Fifo, 1)
+            };
+        let renderer = Renderer::new(&adapter, frame, config.format).await?;
+        surface.configure(renderer.device(), &config);
         Ok(Self {
             shape,
-            window,
             surface,
             config,
-            device,
-            queue,
-            frame,
-            pipeline,
-            binding,
+            renderer,
+            window,
         })
+    }
+
+    /// Where the picture is in the window.
+    fn area(&self) -> [f32; 4] {
+        fit((self.config.width, self.config.height), self.shape)
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
         self.config.width = size.width;
         self.config.height = size.height;
         if size.width != 0 && size.height != 0 {
-            self.surface.configure(&self.device, &self.config);
+            self.surface.configure(self.renderer.device(), &self.config);
         }
     }
 
-    fn draw(&self, pixels: &[u8]) -> Result<()> {
-        let (w, h) = (self.config.width, self.config.height);
-        if w == 0 || h == 0 {
+    fn draw(&self, look: Picture, pixels: &[u8]) -> Result<()> {
+        if self.config.width == 0 || self.config.height == 0 {
             return Ok(());
         }
         let output = match self.surface.get_current_texture() {
             Ok(output) => output,
             Err(wgpu::SurfaceError::Timeout) => return Ok(()),
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                self.surface.configure(&self.device, &self.config);
+                self.surface.configure(self.renderer.device(), &self.config);
                 return Ok(());
             }
             Err(err) => return Err(err.into()),
         };
-        self.queue.write_texture(
-            self.frame.as_image_copy(),
-            pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(self.frame.width() * 4),
-                rows_per_image: None,
-            },
-            self.frame.size(),
-        );
         let view = output.texture.create_view(&Default::default());
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            let [x, y, width, height] = crate::panels::viewport(w, h, self.shape.0, self.shape.1);
-            pass.set_viewport(x, y, width, height, 0., 1.);
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.binding, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        self.queue.submit([encoder.finish()]);
+        self.renderer.draw(look, pixels, &view, self.area())?;
         self.window.pre_present_notify();
         output.present();
         Ok(())
@@ -619,15 +587,122 @@ impl Screen {
 mod tests {
     use super::*;
 
+    /// A game whose picture is the number of its frame, which moves twice as
+    /// fast with the first button held.
+    struct Counter {
+        meta: rmame_core::MachineMetadata,
+        count: u8,
+        picture: [u8; 4],
+        pause: Duration,
+    }
+
+    const PERIOD: Duration = Duration::from_millis(16);
+    const METADATA: rmame_core::MachineMetadata = rmame_core::MachineMetadata {
+        short_name: "counter",
+        description: "Counter",
+        year: "2026",
+        manufacturer: "",
+        platform: rmame_core::PlatformKind::Cave,
+        clone_of: None,
+        rom_of: None,
+        screen_width: 1,
+        screen_height: 1,
+        refresh_hz: 60.,
+        is_bios: false,
+        is_synthetic_demo: true,
+        roms: &[],
+    };
+
+    impl Machine for Counter {
+        fn metadata(&self) -> &rmame_core::MachineMetadata {
+            &self.meta
+        }
+        fn screen_size(&self) -> (u32, u32) {
+            (1, 1)
+        }
+        fn framebuffer_rgba(&self) -> &[u8] {
+            &self.picture
+        }
+        fn reset(&mut self) {}
+        fn run_frame(&mut self, input: &ArcadeInput) {
+            std::thread::sleep(self.pause);
+            self.count += 1 + u8::from(input.p1.buttons[0]);
+            self.picture = [self.count; 4];
+        }
+        fn take_audio_samples(&mut self, out: &mut Vec<i16>) {
+            out.push(i16::from(self.count));
+        }
+        fn debug_summary(&self) -> String {
+            String::new()
+        }
+        fn save_state(&self) -> Result<Vec<u8>, rmame_core::CoreError> {
+            Ok(vec![self.count])
+        }
+        fn load_state(&mut self, state: &[u8]) -> Result<(), rmame_core::CoreError> {
+            self.count = state[0];
+            Ok(())
+        }
+    }
+
     #[test]
-    fn pgm_pictures_fill_a_four_by_three_monitor_in_whole_pixels() {
-        // Three window pixels across and two down for each upright pixel.
-        assert_eq!(display_size(PlatformKind::Pgm, (224, 448)), (336, 448));
-        assert_eq!(display_size(PlatformKind::Pgm, (448, 224)), (448, 336));
-        let size = |w, h| crate::panels::viewport(w, h, 336, 448);
-        assert_eq!(size(672, 896), [0., 0., 672., 896.]);
-        assert_eq!(size(1920, 1080), [555., 0., 810., 1080.]);
-        assert_eq!(display_size(PlatformKind::Cave, (240, 320)), (240, 320));
+    fn running_ahead_shows_the_future_and_leaves_the_game_alone() {
+        let mut game = Counter {
+            meta: METADATA,
+            count: 0,
+            picture: [0; 4],
+            pause: Duration::ZERO,
+        };
+        let mut ahead = RunAhead::new(2);
+        let (mut input, mut sound) = (ArcadeInput::default(), Vec::new());
+        for n in 1..=5 {
+            ahead.step(&mut game, &input, &mut sound, PERIOD).unwrap();
+            assert_eq!((game.count, &sound[..]), (n, &[i16::from(n)][..]));
+            assert_eq!(ahead.picture(&game), [n + 2; 4]);
+        }
+        // A new button shows at once.
+        input.p1.buttons[0] = true;
+        ahead.step(&mut game, &input, &mut sound, PERIOD).unwrap();
+        assert_eq!((game.count, ahead.picture(&game)[0]), (7, 11));
+        let mut off = RunAhead::new(0);
+        off.step(&mut game, &input, &mut sound, PERIOD).unwrap();
+        assert_eq!((game.count, off.picture(&game)[0]), (9, 9));
+    }
+
+    #[test]
+    fn a_game_too_heavy_to_run_ahead_is_noticed() {
+        let mut game = Counter {
+            meta: METADATA,
+            count: 0,
+            picture: [0; 4],
+            pause: Duration::from_millis(1),
+        };
+        let mut run = |period, steps| {
+            let mut ahead = RunAhead::new(2);
+            for _ in 0..steps {
+                game.count = 0;
+                let (input, mut sound) = (ArcadeInput::default(), Vec::new());
+                ahead.step(&mut game, &input, &mut sound, period).unwrap();
+            }
+            ahead.too_slow()
+        };
+        assert!(run(Duration::from_millis(2), 70));
+        assert!(!run(Duration::from_millis(2), 30));
+        assert!(!run(Duration::from_secs(1), 70));
+    }
+
+    #[test]
+    fn late_frames_and_speed_leave_pauses_out() {
+        let (start, period) = (Instant::now(), Duration::from_millis(16));
+        let mut pace = Pace::default();
+        for n in 0..10 {
+            pace.frame(start + n * period, start + n * period, period);
+        }
+        pace.last = None;
+        let later = start + Duration::from_secs(9);
+        pace.frame(later, start, period);
+        pace.frame(later + period, later + period / 4, period);
+        assert_eq!((pace.frames, pace.late), (10, 1));
+        assert_eq!(pace.running, 10 * period);
     }
 
     #[test]

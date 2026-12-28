@@ -227,6 +227,21 @@ impl Graphics<'_> {
     }
 }
 
+/// One bit plane of eight pixels, lowest bit first, spread over eight bytes.
+const SPREAD: [u64; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut x = 0;
+        while x < 8 {
+            table[i] |= ((i as u64 >> x) & 1) << (8 * x);
+            x += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
 // In each row, even bytes hold planes 0/1 and odd bytes planes 2/3.
 // The left half of the tile starts 64 bytes after the right half.
 #[inline]
@@ -239,21 +254,42 @@ fn draw_strip_row(
     mut columns: u16,
     flip: bool,
 ) {
-    let row = &tile[4 * y..];
-    let flip_mask = if flip { 15 } else { 0 };
+    let half = |start: usize| {
+        let planes: [u8; 4] = *tile[start + 4 * y..].first_chunk().unwrap();
+        let [a, b, c, d] = planes.map(|p| SPREAD[usize::from(p)]);
+        a | c << 1 | b << 2 | d << 3
+    };
+    let (left, right) = (half(64), half(0));
+    if left | right == 0 {
+        return;
+    }
+    let row = if flip {
+        [right.swap_bytes(), left.swap_bytes()]
+    } else {
+        [left, right]
+    };
+    let colors: &[Pixel; 16] = colors.first_chunk().unwrap();
+    if columns == 0xffff && x + 16 <= NEOGEO_WIDTH {
+        let (blocks, _) = pixels[x..x + 16].as_chunks_mut::<8>();
+        for (block, pens) in blocks.iter_mut().zip(row) {
+            if pens == 0 {
+                continue;
+            }
+            for (out, pen) in block.iter_mut().zip(pens.to_le_bytes()) {
+                if pen != 0 {
+                    *out = colors[usize::from(pen & 15)];
+                }
+            }
+        }
+        return;
+    }
     while columns != 0 {
-        let src = columns.trailing_zeros() as usize ^ flip_mask;
+        let src = columns.trailing_zeros() as usize;
         columns &= columns - 1;
         if x < NEOGEO_WIDTH {
-            let half = if src < 8 { 64 } else { 0 };
-            let bit = src & 7;
-            let planes = &row[half..half + 4];
-            let pen = ((planes[0] >> bit) & 1)
-                | (((planes[2] >> bit) & 1) << 1)
-                | (((planes[1] >> bit) & 1) << 2)
-                | (((planes[3] >> bit) & 1) << 3);
+            let pen = (row[src / 8] >> (8 * (src & 7))) as usize & 15;
             if pen != 0 {
-                pixels[x] = colors[pen as usize];
+                pixels[x] = colors[pen];
             }
         }
         x = (x + 1) & 511;

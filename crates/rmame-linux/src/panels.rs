@@ -3,38 +3,22 @@
 use winit::dpi::PhysicalPosition;
 use winit::event::{MouseButton, TouchPhase, WindowEvent};
 
-pub(super) fn viewport(w: u32, h: u32, fw: u32, fh: u32) -> [f32; 4] {
-    let scale = (w as f32 / fw as f32).min(h as f32 / fh as f32);
-    let width = (fw as f32 * scale).round().max(1.);
-    let height = (fh as f32 * scale).round().max(1.);
-    [
-        ((w as f32 - width) * 0.5).floor(),
-        ((h as f32 - height) * 0.5).floor(),
-        width,
-        height,
-    ]
-}
-
 type Hit = (usize, [u16; 2]);
 
-fn locate(point: PhysicalPosition<f64>, width: u32, height: u32, single: bool) -> Option<Hit> {
-    if width == 0 || height == 0 {
+/// The panel and place on it under a point of the window, for a picture drawn
+/// to this area.
+fn locate(point: PhysicalPosition<f64>, area: [f32; 4], single: bool) -> Option<Hit> {
+    let [x, y, w, h] = area.map(f64::from);
+    let (width, height) = if single { (320., 240.) } else { (640., 448.) };
+    let x = (point.x - x) * width / w;
+    let y = (point.y - y) * height / h;
+    if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
         return None;
     }
     if single {
-        let [x, y, w, h] = viewport(width, height, 320, 240);
-        let x = (point.x - f64::from(x)) * 320. / f64::from(w);
-        let y = (point.y - f64::from(y)) * 240. / f64::from(h);
-        return ((0.0..320.).contains(&x) && (0.0..240.).contains(&y))
-            .then_some((0, [x as u16, y as u16]));
+        return Some((0, [x as u16, y as u16]));
     }
-    let [x, y, w, h] = viewport(width, height, 640, 448);
-    let x = (point.x - f64::from(x)) * 640. / f64::from(w);
-    let y = (point.y - f64::from(y)) * 448. / f64::from(h);
-    if !(0.0..640.).contains(&x) || !(224.0..448.).contains(&y) {
-        return None;
-    }
-    Some((usize::from(x < 320.), [x as u16 % 320, y as u16 - 224]))
+    (y >= 224.).then(|| (usize::from(x < 320.), [x as u16 % 320, y as u16 - 224]))
 }
 
 #[derive(Default)]
@@ -46,10 +30,10 @@ pub(super) struct Panels {
 }
 
 impl Panels {
-    pub(super) fn event(&mut self, event: &WindowEvent, w: u32, h: u32, single: bool) {
+    pub(super) fn event(&mut self, event: &WindowEvent, area: [f32; 4], single: bool) {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = locate(*position, w, h, single)
+                self.cursor = locate(*position, area, single)
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
@@ -74,7 +58,7 @@ impl Panels {
                     }
                 }
                 if matches!(t.phase, TouchPhase::Started | TouchPhase::Moved)
-                    && let Some((side, p)) = locate(t.location, w, h, single)
+                    && let Some((side, p)) = locate(t.location, area, single)
                 {
                     self.contacts[side] = Some((t.id, p));
                     self.taps[side] = Some(p);
@@ -106,21 +90,19 @@ mod tests {
     use super::*;
     #[test]
     fn hits_follow_screen_geometry_with_letterboxing() {
-        let hit = |x, y| locate(PhysicalPosition::new(x, y), 1280, 1024, false);
+        let area = [0., 32., 1280., 960.];
+        let hit = |x, y| locate(PhysicalPosition::new(x, y), area, false);
         assert_eq!(hit(640., 511.), None);
         assert_eq!(hit(639., 512.), Some((1, [319, 0])));
         assert_eq!(hit(640., 512.), Some((0, [0, 0])));
-        assert_eq!(hit(1279., 959.), Some((0, [319, 223])));
-        assert_eq!(hit(730., 960.), None);
-        assert_eq!(
-            locate(PhysicalPosition::new(10., 320.), 800, 448, false),
-            None
-        );
+        assert_eq!(hit(1279., 991.), Some((0, [319, 223])));
+        assert_eq!(hit(730., 992.), None);
     }
 
     #[test]
     fn medal_touch_maps_the_single_letterboxed_display() {
-        let hit = |x, y| locate(PhysicalPosition::new(x, y), 1280, 720, true);
+        let area = [160., 0., 960., 720.];
+        let hit = |x, y| locate(PhysicalPosition::new(x, y), area, true);
         assert_eq!(hit(159., 200.), None);
         assert_eq!(hit(160., 0.), Some((0, [0, 0])));
         assert_eq!(hit(640., 360.), Some((0, [160, 120])));

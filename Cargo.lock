@@ -2529,6 +2529,7 @@ dependencies = [
  "rayon",
  "regex",
  "rfd",
+ "rmame-catalog",
  "serde",
  "serde_json",
  "tempfile",
@@ -3779,6 +3780,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c6a884d2998352bb4daf0183589aec883f16a6da1f4dde84d8e2e9a5409a1ce"
 
 [[package]]
+name = "rmame-catalog"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rmame-cave"
 version = "0.1.0"
 dependencies = [
@@ -3792,6 +3801,7 @@ dependencies = [
 name = "rmame-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "image",
  "thiserror 2.0.12",
  "zip",
@@ -3825,12 +3835,15 @@ dependencies = [
  "gilrs",
  "log",
  "pollster",
+ "rmame-catalog",
  "rmame-cave",
  "rmame-core",
  "rmame-cps",
  "rmame-cv1000",
  "rmame-neogeo",
  "rmame-pgm",
+ "serde",
+ "serde_json",
  "wgpu",
  "winit",
 ]

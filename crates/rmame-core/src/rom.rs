@@ -5,35 +5,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
-/// Precomputed IEEE 802.3 CRC-32 lookup table (polynomial `0xEDB88320`).
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-/// Compute standard MAME-compatible IEEE 802.3 CRC-32 in pure Rust.
+/// The IEEE CRC-32 that ROM lists and save states use. Every ROM byte goes
+/// through it at start-up and every state twice, so it uses the processor's
+/// own instructions for it.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 /// Compute FIPS 180-4 SHA-1 digest in pure Rust (zero C/OpenSSL dependencies).
@@ -392,6 +368,37 @@ impl RomSetLoader {
             }
         }
         blobs
+    }
+
+    /// Whether every required chip is listed in the archives or folders of
+    /// `meta`. Reads archive indexes only. A damaged file can still fail to load.
+    pub fn has_all(&self, meta: &MachineMetadata) -> bool {
+        let mut wanted: Vec<_> = meta.roms.iter().filter(|r| !r.optional).collect();
+        let sets = [Some(meta.short_name), meta.clone_of, meta.rom_of];
+        for set in sets.into_iter().flatten() {
+            for dir in &self.search_dirs {
+                if wanted.is_empty() {
+                    return true;
+                }
+                if let Ok(file) = File::open(dir.join(format!("{set}.zip")))
+                    && let Ok(mut archive) = ZipArchive::new(std::io::BufReader::new(file))
+                {
+                    let listed: Vec<_> = (0..archive.len())
+                        .filter_map(|i| archive.by_index_raw(i).ok().map(|e| (e.crc32(), e.size())))
+                        .collect();
+                    wanted.retain(|r| {
+                        !listed.iter().any(|&(crc, size)| {
+                            size == r.size as u64 && (r.crc32 == 0 || crc == r.crc32)
+                        })
+                    });
+                }
+                wanted.retain(|r| {
+                    !std::fs::metadata(dir.join(set).join(r.name))
+                        .is_ok_and(|f| f.len() == r.size as u64)
+                });
+            }
+        }
+        wanted.is_empty()
     }
 
     /// Audit a machine's ROM set without instantiating the hardware driver.

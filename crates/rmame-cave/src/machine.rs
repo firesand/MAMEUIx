@@ -88,20 +88,7 @@ impl CaveMachine {
             if let Some(panels) = &self.bus.panels {
                 ticks = ticks.min(panels.until_irq());
             }
-            if self.bus.board.z80() {
-                while self.overshoot < ticks {
-                    self.overshoot += self.cpu.step(&mut self.bus);
-                    // The command latch suspends the main CPU while the
-                    // Z80 accepts the word. Sound clocks continue to run.
-                    self.overshoot += self.bus.audio.take_wait_cycles();
-                }
-            } else if self.overshoot < ticks {
-                self.overshoot += self
-                    .cpu
-                    .run_cycles(&mut self.bus, (ticks - self.overshoot) as i32)
-                    as u32;
-            }
-            self.overshoot -= ticks;
+            self.cpu.run(&mut self.bus, &mut self.overshoot, ticks);
             if let Some(panels) = &mut self.bus.panels {
                 panels.clock(ticks);
             }
@@ -202,6 +189,7 @@ impl Machine for CaveMachine {
             // The reset supervisor pulses RESET again 1 ms into power-up.
             elapsed = hz / 1000;
             self.advance(elapsed);
+            self.cpu.settle(&mut self.bus, &mut self.overshoot);
             self.cpu.reset(&mut self.bus);
         }
         if self.bus.blanking && lead < blank {
@@ -221,6 +209,7 @@ impl Machine for CaveMachine {
             }
             self.advance(lead - blank);
         }
+        self.cpu.settle(&mut self.bus, &mut self.overshoot);
         self.video
             .render(&self.bus.ram, self.bus.panels.as_deref(), &mut self.rgba);
         self.frame = self.frame.wrapping_add(1);

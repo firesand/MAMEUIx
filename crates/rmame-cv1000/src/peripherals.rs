@@ -160,6 +160,34 @@ impl Rtc {
     }
 }
 
+/// Medal hopper of Medal Mahjong. While its motor runs, a disc pushes one medal
+/// after another through a light barrier and out to the player. The game counts
+/// them there and switches the motor off at the last one. A barrier that stays
+/// free for two seconds means a jam to it.
+#[derive(Clone, Default)]
+pub(crate) struct Hopper {
+    pub motor: bool,
+    /// Position of the disc between two medals, in frames.
+    pub turn: u8,
+    pub medals: u32,
+}
+impl Hopper {
+    /// Seven and a half medals a second, each in the barrier for 50 ms.
+    pub const MEDAL: u8 = 8;
+    const BARRIER: u8 = 3;
+    /// Turn for one frame. True while a medal interrupts the light.
+    pub fn turn(&mut self) -> bool {
+        let blocked = |turn| turn >= Self::MEDAL - Self::BARRIER;
+        // A medal that has reached the barrier falls out by itself.
+        if self.motor || blocked(self.turn) {
+            let before = blocked(self.turn);
+            self.turn = (self.turn + 1) % Self::MEDAL;
+            self.medals += u32::from(!before && blocked(self.turn));
+        }
+        blocked(self.turn)
+    }
+}
+
 /// SH7709S SCIF2 attached to the 9600 baud P5 touchscreen on Medal Mahjong.
 /// Protocol and factory-calibrated digitizer range from buffi's measurements
 /// in MAME cv1k_touch.cpp. The cabinet polls the FIFO without serial IRQs.

@@ -63,7 +63,7 @@ impl PlatformKind {
     }
 }
 
-/// Static MAME-compatible machine descriptor used for ROM loading, auditing, and `-listxml`.
+/// Static MAME-compatible machine descriptor used for ROM loading, auditing and the game catalog.
 #[derive(Debug, Clone)]
 pub struct MachineMetadata {
     pub short_name: &'static str,

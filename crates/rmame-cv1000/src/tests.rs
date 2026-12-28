@@ -1,3 +1,4 @@
+use super::peripherals::Hopper;
 use super::*;
 use peripherals::{Nand, Panel, Rtc};
 
@@ -334,4 +335,46 @@ fn sh3_trap_preserves_saved_pc_and_records_the_software_vector() {
     assert_eq!(c.spc, 0xa0000002);
     assert_eq!(c.ssr, 0x40000001);
     assert!(c.sleep);
+}
+
+#[test]
+fn the_hopper_follows_its_motor_and_lets_the_last_medal_fall() {
+    let mut h = Hopper::default();
+    assert!((0..50).all(|_| !h.turn()));
+    h.motor = true;
+    let line: Vec<bool> = (0..80).map(|_| h.turn()).collect();
+    let edges = line.windows(2).filter(|w| !w[0] && w[1]).count();
+    assert_eq!((h.medals, edges), (10, 10));
+    // Stop as soon as the next medal is in the barrier, as the game does.
+    while !h.turn() {}
+    h.motor = false;
+    assert_eq!((0..50).filter(|_| h.turn()).count(), 2);
+    assert_eq!(h.medals, 11);
+}
+
+#[test]
+fn the_output_latch_drives_the_hopper_and_survives_a_snapshot() {
+    let mut m = machine();
+    for (value, motor) in [(2, false), (7, true), (4, false), (5, true)] {
+        m.bus.w32(0x18000028, value);
+        assert_eq!((m.bus.outputs, m.bus.hopper.motor), (value as u8, motor));
+    }
+    m.meta = find_cv1000_machine("mmmbanc").unwrap();
+    for _ in 0..13 {
+        m.bus.hopper.turn();
+    }
+    let saved = m.snapshot();
+    let (turn, medals) = (m.bus.hopper.turn, m.bus.hopper.medals);
+    m.bus.reset();
+    assert!(!m.bus.hopper.motor);
+    m.restore(&saved).unwrap();
+    assert!(m.bus.hopper.motor);
+    assert_eq!((m.bus.hopper.turn, m.bus.hopper.medals), (turn, medals));
+    // States from before the hopper end six bytes earlier and still load.
+    m.restore(&saved[..saved.len() - 6]).unwrap();
+    assert!(!m.bus.hopper.motor);
+    let mut bad = saved.clone();
+    let at = bad.len() - 5;
+    bad[at] = 200;
+    assert!(m.restore(&bad).is_err());
 }

@@ -43,9 +43,17 @@ impl PgmMachine {
     }
 
     fn advance(&mut self) {
+        if self.cartridge {
+            let overrun = &mut self.overrun;
+            self.cpu.run(&mut self.bus, overrun, SLICE * 2);
+            self.bus.end_slice(SLICE);
+            self.bus.rtc.advance(SLICE);
+            return;
+        }
+        // Without one the BIOS runs alone and stops at the title's code.
         while self.overrun < SLICE * 2 && !self.handoff {
             // The other cartridges need companion hardware not modeled here.
-            if !self.cartridge && (0x100000..0x600000).contains(&(self.cpu.pc & 0xffffff)) {
+            if (0x100000..0x600000).contains(&(self.cpu.pc & 0xffffff)) {
                 self.handoff = true;
                 break;
             }
@@ -98,6 +106,7 @@ impl Machine for PgmMachine {
         self.bus.video.render(!self.meta.is_bios, &mut self.pixels);
         self.bus.video.latch_sprites(&self.bus.work);
         self.bus.irq |= 1 << 6;
+        self.cpu.settle(&mut self.bus, &mut self.overrun);
         self.frame = self.frame.wrapping_add(1);
     }
 

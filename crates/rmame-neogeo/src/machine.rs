@@ -1,6 +1,7 @@
 mod controls;
 use controls::Panel;
 mod rtc;
+mod sealed;
 mod state;
 use crate::video::{
     NEOGEO_HEIGHT, NEOGEO_WIDTH, neogeo_color_to_rgba_shadow, render_neogeo_scanline,
@@ -12,10 +13,13 @@ use rmame_m68k::{Bus68k, M68k};
 use rmame_sound::Ym2610;
 use rmame_z80::{BusZ80, Z80};
 use rtc::Upd4990aRtc;
+use sealed::Sealed;
 use std::sync::Arc;
 
 // MVS retriggerable watchdog. The board counts 3,244,030 master clocks.
 const WATCHDOG_CLOCKS: u32 = 3_244_030 / 2;
+// A bound for planning ahead. The slowest one takes under 200 clocks.
+const LONGEST_INSTRUCTION: u32 = 256;
 const M68K_HZ: u64 = 12_000_000;
 const Z80_HZ: u64 = 4_000_000;
 const SCANLINES_PER_FRAME: usize = 264;
@@ -34,6 +38,7 @@ struct NeoGeoBus {
     /// Cartridge `P` ROM: `[0x000000..0x0FFFFF]` = fixed P1, `[0x100000..]` = P2 1MB banks `0, 1, ...`
     p_rom: Arc<[u8]>,
     p2_bank_offset: usize,
+    sealed: Option<Sealed>,
     watchdog: u32,
     prefetch_addr: u32,
     use_bios_vectors: bool,
@@ -88,6 +93,11 @@ struct NeoGeoBus {
 }
 
 impl NeoGeoBus {
+    #[cold]
+    fn beyond_program(&mut self, addr: usize) -> u8 {
+        self.sealed.as_mut().map_or(0xff, |chip| chip.read(addr))
+    }
+
     #[inline]
     fn highest_pending_ipl(&self) -> u8 {
         if (self.irq_pending_mask & 0x04) != 0 {
@@ -273,6 +283,23 @@ impl Bus68k for NeoGeoBus {
         Some(self.highest_pending_ipl())
     }
 
+    fn steady(&self, addr: u32) -> bool {
+        matches!(addr & 0xff_ffff, 0..=0x1f_ffff | 0xc0_0000..=0xdf_ffff)
+    }
+
+    fn may_wait(&self, clocks: u32) -> bool {
+        self.timer_counter == 0 || self.timer_counter > u64::from(clocks + LONGEST_INSTRUCTION)
+    }
+
+    #[inline]
+    fn instruction_done(&mut self, clocks: u32) -> u32 {
+        self.tick_timer(u64::from(clocks));
+        if !self.bios_rom.is_empty() {
+            self.watchdog += clocks;
+        }
+        0
+    }
+
     fn fetch_u16(&mut self, addr: u32) -> u16 {
         let word = self.read_u16(addr);
         self.prefetch_addr = addr.wrapping_add(2) & 0x00ff_fffe;
@@ -289,7 +316,10 @@ impl Bus68k for NeoGeoBus {
                     self.p_rom.get(a).copied().unwrap_or(0xFF)
                 }
             }
-            0x000080..=0x0FFFFF => self.p_rom.get(a).copied().unwrap_or(0xFF),
+            0x000080..=0x0FFFFF => match self.p_rom.get(a) {
+                Some(&byte) => byte,
+                None => self.beyond_program(a),
+            },
             0x100000..=0x1FFFFF => self.work_ram[a & 0xFFFF],
             0x200000..=0x201fff if !self.cart_ram.is_empty() => self.cart_ram[a - 0x200000],
             0x280000..=0x280001 if self.panel == Panel::Vliner => {
@@ -426,6 +456,11 @@ impl Bus68k for NeoGeoBus {
                     neogeo_color_to_rgba_shadow(next, self.shadow);
             }
             0xD00000..=0xDFFFFF if !self.sram_locked => self.backup_sram[a & 0xFFFF] = val,
+            sealed::PORT => {
+                if let Some(chip) = &mut self.sealed {
+                    chip.command();
+                }
+            }
             _ => {}
         }
     }
@@ -610,6 +645,9 @@ impl NeoGeoMachine {
         b.sound_cmd_latch = 0;
         b.sound_reply_latch = 0;
         b.ctrl_select = 0;
+        if let Some(chip) = &mut b.sealed {
+            chip.reset();
+        }
         b.ym2610.reset();
         self.z80.reset();
         self.m68k.reset(b);
@@ -624,18 +662,21 @@ impl NeoGeoMachine {
             // from the 68000. Keep their interleave on the board clock.
             let clocks = remaining.min(192);
             remaining -= clocks;
-            while self.main_debt < clocks {
-                let spent = self.m68k.step(&mut self.bus);
-                self.main_debt += spent;
-                self.bus.tick_timer(u64::from(spent));
-                if !self.bus.bios_rom.is_empty() {
-                    self.bus.watchdog += spent;
+            let soon = self.bus.watchdog + self.m68k.owed() + clocks + LONGEST_INSTRUCTION;
+            if soon < WATCHDOG_CLOCKS {
+                self.m68k.run(&mut self.bus, &mut self.main_debt, clocks);
+            } else {
+                self.m68k.settle(&mut self.bus, &mut self.main_debt);
+                while self.main_debt < clocks {
+                    let spent = self.m68k.step(&mut self.bus);
+                    self.main_debt += spent;
+                    self.bus.instruction_done(spent);
                     if self.bus.watchdog >= WATCHDOG_CLOCKS {
                         self.watchdog_reset();
                     }
                 }
+                self.main_debt -= clocks;
             }
-            self.main_debt -= clocks;
             self.bus.rtc.tick(u64::from(clocks));
             self.advance_audio(clocks);
         }
@@ -672,7 +713,7 @@ impl NeoGeoMachine {
     pub fn new(
         meta: &'static MachineMetadata,
         bios_rom: Vec<u8>,
-        p_rom: Vec<u8>,
+        mut p_rom: Vec<u8>,
         sfix_rom: Vec<u8>,
         cart_s_rom: Vec<u8>,
         lo_rom: Vec<u8>,
@@ -687,6 +728,7 @@ impl NeoGeoMachine {
             ctrl_select: 0,
             counters: [0; 2],
             bios_rom: bios_rom.into(),
+            sealed: Sealed::fit(meta.short_name, &mut p_rom),
             p_rom: p_rom.into(),
             p2_bank_offset: 0x100000,
             watchdog: 0,
@@ -801,6 +843,9 @@ impl Machine for NeoGeoMachine {
         self.bus.z80_nmi_trigger = false;
         self.bus.ctrl_select = 0;
         self.bus.counters = [0; 2];
+        if let Some(chip) = &mut self.bus.sealed {
+            chip.reset();
+        }
         self.bus.ym2610.reset();
         self.z80_div.reset();
         self.audio_div.reset();
@@ -827,6 +872,7 @@ impl Machine for NeoGeoMachine {
                 self.bus.irq_pending_mask |= 1;
                 self.advance(VBLANK_RELOAD_CLOCK - VBLANK_IRQ_CLOCK);
                 if self.bus.timer_control & 0x40 != 0 {
+                    self.m68k.settle(&mut self.bus, &mut self.main_debt);
                     self.bus.reload_timer();
                 }
                 self.advance(CYCLES_PER_LINE - VBLANK_RELOAD_CLOCK);
@@ -852,6 +898,7 @@ impl Machine for NeoGeoMachine {
                 &mut self.framebuffer,
             );
         }
+        self.m68k.settle(&mut self.bus, &mut self.main_debt);
         self.frame_count += 1;
     }
 

@@ -258,6 +258,10 @@ impl Bus68k for CpsHardwareBus {
         self.read_u16(addr)
     }
 
+    fn steady(&self, addr: u32) -> bool {
+        matches!(addr & 0xff_ffff, 0..=0x3f_ffff | 0xff_0000..=0xff_ffff)
+    }
+
     fn read_u8(&mut self, addr: u32) -> u8 {
         let a = (addr & 0x00FF_FFFF) as usize;
         match a {
@@ -667,13 +671,7 @@ impl CpsMachine {
                 (PIXEL_HZ - self.audio_div.remainder()).div_ceil(u64::from(AUDIO_SAMPLE_RATE));
             let step = ticks.min(to_sample);
             let main = self.m68k_div.step(step) as u32;
-            if self.main_debt < main {
-                self.main_debt += self
-                    .m68k
-                    .run_cycles(&mut self.bus, (main - self.main_debt) as i32)
-                    as u32;
-            }
-            self.main_debt -= main;
+            self.m68k.run(&mut self.bus, &mut self.main_debt, main);
 
             let sound = self.z80_div.step(step) as u32;
             if !self.bus.z80_rom.is_empty() {
@@ -852,6 +850,7 @@ impl Machine for CpsMachine {
             self.begin_vblank();
             self.advance_ticks(FRAME_TICKS - visible_end);
         }
+        self.m68k.settle(&mut self.bus, &mut self.main_debt);
         self.frame_count = self.frame_count.wrapping_add(1);
     }
 

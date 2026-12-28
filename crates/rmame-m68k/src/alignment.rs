@@ -113,7 +113,7 @@ impl M68k {
             return self.address_error(bus, 0, err);
         }
         let opcode = self.fetch_pc_u16(bus);
-        let before = self.clone();
+        let before = self.registers();
         let mut checked = Aligned {
             bus,
             next_pc: self.pc,
@@ -121,10 +121,10 @@ impl M68k {
         };
         let mut cycles = self.exec_opcode(&mut checked, opcode, op_pc);
         if let Some(fault) = checked.fault {
-            *self = before;
+            self.set_registers(&before);
             return self.address_error(bus, opcode, fault);
         }
-        if before.flag(FLAG_T) && !self.stopped {
+        if before.sr & FLAG_T != 0 && !self.stopped {
             self.take_exception(bus, 9, None);
             cycles += 34;
         }

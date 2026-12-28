@@ -4,6 +4,13 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 
 ## [Unreleased]
 
+### Added
+
+- rmame, an arcade player written in Rust, with 297 playable sets on CPS-1, Neo Geo, CAVE 68000, CV1000 and PGM boards. See [the player guide](docs/rmame.md).
+- Medal Mahjong Moukari Bancho pays out its medals and Super Bubble Pop runs its original program. MAME 0.289 does neither.
+- rmame shows games as an arcade monitor would. F4 switches to plain pixels and F11 to full screen. The driver holds 32 ms of sound instead of 100 ms, and `run-ahead` can hide a game's own input delay.
+- MAMEUIx recognizes rmame and reads its catalog, one JSON line per game, in place of `-listxml`.
+
 ### Fixed
 
 - Prevented the Classic shell from rendering duplicate legacy toolbars, which made the File, Game, Options, Tools, and Help menus unresponsive; existing Classic preferences now work without deleting user configuration.

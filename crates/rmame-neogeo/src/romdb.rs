@@ -259,6 +259,8 @@ pub fn instantiate_neogeo_machine(
             adpcma.resize(0x200000, 0);
         }
         "diggerma" => adpcma.resize(0x200000, 0),
+        // The text ROM is four times as large as the slot can address.
+        "sbp" => fixed.truncate(0x20000),
         "shocktr2" => adpcma.resize(0x1000000, 0),
         _ => {}
     }

@@ -169,3 +169,61 @@ real!(
     mushisama, mushisamb, mushitam, mushitama, pinkswts, pinkswtsa, pinkswtsb, pinkswtssc,
     pinkswtsx
 );
+
+/// MAME 0.289 stops this game with "Call Attendant" at a payout, because it
+/// has no hopper. Here every medal must come out, and play must go on.
+#[test]
+#[ignore = "requires local CV1000 ROMs"]
+fn medal_mahjong_pays_out_every_medal_and_plays_on() {
+    let path = std::env::var("RMAME_ROMPATH").expect("set RMAME_ROMPATH");
+    let loader = RomSetLoader::from_rompath_str(&path);
+    let mut m = instantiate_cv1000_machine("mmmbanc", &loader).unwrap();
+    let run = |m: &mut dyn Machine, frames: std::ops::Range<u32>| {
+        for f in frames {
+            let mut p = ArcadeInput::default();
+            // The start button is wired to pay out.
+            p.p1.start = matches!(f, 1900..=1906 | 8000..=8006);
+            p.p1.coin = match f {
+                1150..1700 => (f - 1150) % 60 < 6, // 10 medals
+                2400..4200 => (f - 2400) % 30 < 6, // 60 medals
+                _ => false,
+            };
+            p.touch[0] = match f {
+                4300..4315 => Some([286, 212]),                // start
+                4600..7900 if f % 80 < 15 => Some([303, 206]), // discard
+                _ => None,
+            };
+            m.run_frame(&p);
+            m.take_audio_samples(&mut Vec::new());
+        }
+    };
+    let medals = |m: &dyn Machine| -> (u32, String) {
+        let text = m.debug_summary();
+        let (_, rest) = text.split_once("medals=").unwrap();
+        let (count, outputs) = rest.split_once(" outputs=").unwrap();
+        (count.parse().unwrap(), outputs.into())
+    };
+    run(&mut m, 1..1950);
+    let (count, outputs) = medals(&m);
+    assert!((1..10).contains(&count), "{count} medals halfway");
+    assert!(matches!(&*outputs, "5" | "7"), "motor off: {outputs}");
+    let halfway = m.save_state().unwrap();
+    run(&mut m, 1950..2400);
+    // An error would leave the payout unfinished, which is output 4.
+    assert_eq!(medals(&m), (10, "0".into()));
+    let settled = m.save_state().unwrap();
+    m.load_state(&halfway).unwrap();
+    run(&mut m, 1950..2400);
+    assert!(
+        m.save_state().unwrap() == settled,
+        "a restored payout differs"
+    );
+
+    // Each tile drawn costs a medal, so two hands leave some of the sixty.
+    run(&mut m, 2400..8000);
+    assert_eq!(medals(&m), (10, "2".into()));
+    run(&mut m, 8000..8700);
+    let (count, outputs) = medals(&m);
+    assert_eq!(outputs, "0");
+    assert!((20..60).contains(&count), "{count} medals in total");
+}

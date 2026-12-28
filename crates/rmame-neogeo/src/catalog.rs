@@ -2229,6 +2229,16 @@ pub static NEOGEO_MACHINES: &[MachineMetadata] = &[
         rom("208-c3.c3", "sprites", 0x0800000, 0x200000, 0x14cb1703, "a46acec03c1b2351fe36810628f02b7c848d13db", Load16Byte),
         rom("208-c4.c4", "sprites", 0x0800001, 0x200000, 0xc7165f19, "221f03de893dca0e5305fa17aa94f96c67713818", Load16Byte),
     ] }, false, None),
+    board("sbp", "Super Bubble Pop", "2004", "Vektorlogic", const { &[
+        BIOS[0], BIOS[1], BIOS[2], BIOS[3],
+        rom("001-003-02a.u2", "maincpu", 0x0000000, 0x080000, 0xd054d264, "d1b4bc626d000e0679def0545940fa75035921ab", Load16WordSwap),
+        rom("001-003-02b.u2", "fixed", 0x0000000, 0x080000, 0x2fd04b2a, "1acb446704ab56d0a33df7c48855aa8d00fd5a3c", Linear),
+        rom("001-003-01b.u1", "audiocpu", 0x0000000, 0x080000, 0x7b1f86f7, "15b6af7f9fbd0f1f6a1ecd912200ca8d0af2da2a", Linear),
+        rom("001-003-12a.u12", "adpcma", 0x0000000, 0x400000, 0xc96723b9, "52eec88550781d45f84efbf9b905d7e7912e96fa", Linear),
+        rom("001-003-13a.u13", "adpcma", 0x0400000, 0x400000, 0x08c339a5, "badc9510ae243ef2a7877977eb36efa81b1489fe", Linear),
+        rom("001-003-03b.u3", "sprites", 0x0000000, 0x200000, 0x44791317, "9e773eb9aae5ee767213bd17348ff8a312e9cb16", Load16Byte),
+        rom("001-003-04b.u4", "sprites", 0x0000001, 0x200000, 0xa3a1c0df, "3b1e5be673f7cbb04199a805b0e0de93dad8cb8c", Load16Byte),
+    ] }, false, None),
     board("sengoku", "Sengoku / Sengoku Denshou (NGM-017 ~ NGH-017)", "1991", "SNK", const { &[
         BIOS[0], BIOS[1], BIOS[2], BIOS[3],
         rom("017-p1.p1", "maincpu", 0x0000000, 0x080000, 0xf8a63983, "7a10ecb2f0fd8315641374c065d2602107b09e72", Load16WordSwap),
