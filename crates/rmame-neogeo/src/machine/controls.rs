@@ -11,6 +11,8 @@ pub(super) enum Panel {
     Dial,
     Trackball,
     Vliner,
+    /// Without start buttons. The game stops while one is held.
+    Jockey,
 }
 
 impl Panel {
@@ -21,6 +23,7 @@ impl Panel {
             "popbounc" => Self::Dial,
             "irrmaze" => Self::Trackball,
             "vliner" | "vliner53" | "vliner54" | "vliner6e" | "vliner7e" => Self::Vliner,
+            "jockeygp" | "jockeygpa" => Self::Jockey,
             _ => Self::Stick,
         }
     }
@@ -126,16 +129,16 @@ impl NeoGeoBus {
         }
         let [a, b] = self.port_pair();
         let mut status = 0xff;
-        if a.start {
+        if self.panel != Panel::Jockey && a.start {
             status &= !1;
         }
-        if self.panel == Panel::Stick && a.select {
+        if matches!(self.panel, Panel::Stick | Panel::Jockey) && a.select {
             status &= !2;
         }
-        if self.panel != Panel::Trackball && b.start {
+        if !matches!(self.panel, Panel::Trackball | Panel::Jockey) && b.start {
             status &= !4;
         }
-        if matches!(self.panel, Panel::Stick | Panel::Mahjong) && b.select {
+        if matches!(self.panel, Panel::Stick | Panel::Mahjong | Panel::Jockey) && b.select {
             status &= !8;
         }
         status
@@ -165,6 +168,21 @@ mod tests {
         m.bus.write_u16(0x201ffe, 0);
         m.load_state(&state).unwrap();
         assert_eq!(m.bus.read_u16(0x201ffe), 0xcafe);
+    }
+
+    #[test]
+    fn jockey_has_memory_and_no_start_buttons() {
+        let mut m = super::super::tests::demo();
+        let b = &mut m.bus;
+        b.panel = Panel::Jockey;
+        b.input.p1.start = true;
+        b.input.p2.start = true;
+        assert_eq!(b.read_u8(0x380000) & 15, 15);
+        b.input.p1.select = true;
+        b.input.p2.select = true;
+        assert_eq!(b.read_u8(0x380000) & 15, 5);
+        b.panel = Panel::Stick;
+        assert_eq!(b.read_u8(0x380000) & 15, 0);
     }
 
     #[test]

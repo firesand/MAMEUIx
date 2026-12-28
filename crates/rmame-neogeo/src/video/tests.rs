@@ -8,6 +8,7 @@ struct Scene {
     palette: Palette,
     c: Vec<u8>,
     s: Vec<u8>,
+    text_banks: TextBanks,
     lo: Vec<u8>,
     animation: Option<u8>,
     frame: Vec<u8>,
@@ -22,6 +23,7 @@ impl Scene {
             palette: std::array::from_fn(|i| [(i >> 8) as u8, i as u8, 0, 255]),
             c: vec![0; 128],
             s: vec![],
+            text_banks: TextBanks::One,
             lo: vec![],
             animation: None,
             frame: vec![0; NEOGEO_WIDTH * NEOGEO_HEIGHT * 4],
@@ -41,6 +43,7 @@ impl Scene {
             &self.palette,
             &self.c,
             &self.s,
+            self.text_banks,
             &self.lo,
             self.animation.unwrap_or(0),
             self.animation.is_none(),
@@ -173,6 +176,7 @@ fn snapshot_and_live_scanout_agree_on_y_wrap_and_high_tile_bits() {
         &s.palette,
         &s.c,
         &s.s,
+        s.text_banks,
         &s.lo,
         0,
         true,
@@ -204,6 +208,49 @@ fn fix_overlays_sprites_in_column_major_order_with_transparent_pen_zero() {
         [0x321, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7]
     );
     assert_eq!(s.line(239)[319], 0xda);
+}
+
+#[test]
+fn text_tiles_come_from_the_bank_of_their_row_or_cell() {
+    let mut s = Scene::new();
+    // Tile 1 of each of the four banks shows its own pen.
+    s.s.resize(0x80000, 0);
+    for bank in 0..4 {
+        s.s[(bank << 17) + 32..][..32].fill(0x11 * (bank as u8 + 1));
+    }
+    s.vram[0x7000..0x7000 + 40 * 32].fill(1);
+    let bank = |s: &mut Scene, row: usize, col: usize| s.line(8 * row)[8 * col] - 1;
+    assert_eq!(bank(&mut s, 5, 7), 0);
+
+    s.text_banks = TextBanks::ByRow;
+    // Rows count from the first visible one, and a bank is stored inverted.
+    // Row 3 starts bank 1, and row 10 bank 2.
+    s.vram[0x7500..0x7600].fill(0);
+    let mut entry = 0x7500;
+    let mut row = 0;
+    for (start, bank) in [(0, 3), (3, 1), (10, 2)] {
+        while row < start {
+            entry += 2;
+            row += 1;
+        }
+        s.vram[entry] = 0x0200;
+        s.vram[entry + 0x80] = 0xff00 | (bank ^ 3);
+        entry += 2;
+        row += 2;
+    }
+    let found: Vec<_> = (2..16).map(|row| bank(&mut s, row, 9)).collect();
+    assert_eq!(found, [3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2]);
+
+    s.text_banks = TextBanks::ByCell;
+    s.vram[0x7500..0x7600].fill(0xffff);
+    // Row 5, cells 6 to 11: banks 3, 2, 1, 0, 3 and 1.
+    s.vram[0x7500 + 4 + 32] = !0b11_10_01_00_11_01;
+    let found: Vec<_> = (5..13).map(|col| bank(&mut s, 5, col)).collect();
+    assert_eq!(found, [0, 3, 2, 1, 0, 3, 1, 0]);
+    assert_eq!(bank(&mut s, 6, 6), 0);
+    // A board with fewer tiles repeats them.
+    s.s.truncate(0x40000);
+    assert_eq!(bank(&mut s, 5, 6), 1);
 }
 
 #[test]

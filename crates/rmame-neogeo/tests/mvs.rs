@@ -19,11 +19,10 @@ fn play(game: &str) {
     let mut m = instantiate_neogeo_machine(game, &loader).unwrap();
     let mut sound = Vec::new();
     let mut samples = 0;
-    // The two later titles take a watchdog reset during their power-on test.
-    let warmup = if matches!(game, "kof97" | "mslug2") {
-        340
-    } else {
-        0
+    // Some titles take a watchdog reset during their power-on test.
+    let warmup = match game {
+        "kof97" | "mslug2" | "kof98" | "fatfury2" | "kof2000" | "samsho5" => 340,
+        _ => 0,
     };
     for _ in 0..warmup {
         m.run_frame(&ArcadeInput::default());
@@ -40,7 +39,7 @@ fn play(game: &str) {
                 idle.run_frame(&ArcadeInput::default());
             }
             for n in 900..=1050 {
-                m.run_frame(&script(n));
+                m.run_frame(&script(game, n));
             }
             assert!(
                 idle.framebuffer_rgba() != m.framebuffer_rgba(),
@@ -48,7 +47,7 @@ fn play(game: &str) {
             );
             m.load_state(&saved).unwrap();
         }
-        m.run_frame(&script(frame));
+        m.run_frame(&script(game, frame));
         sound.clear();
         m.take_audio_samples(&mut sound);
         samples += sound.len() / 2;
@@ -72,7 +71,7 @@ fn play(game: &str) {
         for frame in 2101..=last {
             let mut input = ArcadeInput::default();
             input.p1.right = active;
-            input.p1.buttons[0] = active && frame % 18 < 6;
+            input.p1.buttons[button(game, frame)] = active && frame % 18 < 6;
             m.run_frame(&input);
             m.take_audio_samples(&mut pcm);
             crcs.push(crc32_ieee(m.framebuffer_rgba()));
@@ -100,12 +99,22 @@ fn play(game: &str) {
     assert!(changes > 0, "{game} ignored action inputs");
 }
 
-fn script(frame: usize) -> ArcadeInput {
+/// A alone gets nowhere once these ask in which order the team fights.
+fn button(game: &str, frame: usize) -> usize {
+    match game {
+        "kof99" | "kf2k3pl" | "kof10th" => frame / 18 % 4,
+        _ => 0,
+    }
+}
+
+fn script(game: &str, frame: usize) -> ArcadeInput {
     let mut input = ArcadeInput::default();
     input.p1.coin = (900..906).contains(&frame);
-    input.p1.start = (965..971).contains(&frame);
+    // One title takes its time before it listens to Start.
+    let start = if game == "kof10th" { 1360 } else { 965 };
+    input.p1.start = (start..start + 6).contains(&frame);
     input.p1.right = (1600..=1750).contains(&frame);
-    input.p1.buttons[0] = frame >= 1030 && frame % 18 < 6;
+    input.p1.buttons[button(game, frame)] = frame >= 1030 && frame % 18 < 6;
     input
 }
 
@@ -117,7 +126,10 @@ macro_rules! mvs_cases {
     )*};
 }
 mvs_cases!(
-    mslug, mslug2, samsho, samsho2, samsho4, samsho4k, nam1975, bstars, kof97
+    mslug, mslug2, samsho, samsho2, samsho4, samsho4k, nam1975, bstars, kof97,
+    // One for each kind of cartridge hardware.
+    mslugx, kof98, fatfury2, kof99, garou, mslug3, kof2000, zupapa, kof2001, mslug4, matrim,
+    samsho5, mslug5, svc, kof2003, kf2k3bl, kf2k3pl, cthd2003, ms5plus, kof10th
 );
 
 #[test]

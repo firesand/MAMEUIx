@@ -131,11 +131,52 @@ pub fn prepare_neogeo_scanline(line: usize, vram: &mut Vram) {
     select_sprites(line, &registers[0x8200..], list);
 }
 
+/// How the text layer reaches tiles beyond the first 4,096. Games keep the
+/// bank numbers in video memory that is never shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TextBanks {
+    One,
+    /// A list of rows from where on another bank applies.
+    ByRow,
+    /// Six two-bit numbers a word, one for each cell.
+    ByCell,
+}
+
+impl TextBanks {
+    /// The bank of a row, or zero if it depends on the cell.
+    fn for_row(self, vram: &Vram, row: usize) -> usize {
+        if self != Self::ByRow {
+            return 0;
+        }
+        let row = row.wrapping_sub(2) & 31;
+        let (mut bank, mut at, mut entry) = (0, 0, 0x7500);
+        while at <= row {
+            let next = vram[entry + 0x80];
+            if vram[entry] == 0x0200 && next & 0xff00 == 0xff00 {
+                bank = usize::from(next & 3);
+                at += 1;
+            }
+            at += 1;
+            entry += 2;
+        }
+        bank ^ 3
+    }
+
+    fn for_cell(self, vram: &Vram, row: usize, col: usize) -> usize {
+        if self != Self::ByCell {
+            return 0;
+        }
+        let word = vram[0x7500 + (row.wrapping_sub(1) & 31) + 32 * (col / 6)];
+        usize::from(!word >> ((5 - col % 6) * 2) & 3)
+    }
+}
+
 struct Graphics<'a> {
     vram: &'a Vram,
     palette: &'a Palette,
     sprites: &'a [u8],
     fixed: &'a [u8],
+    text_banks: TextBanks,
     lo: &'a [u8],
     animation: Option<u8>,
 }
@@ -199,11 +240,13 @@ impl Graphics<'_> {
         if count == 0 {
             return;
         }
+        let row_bank = self.text_banks.for_row(self.vram, line / 8);
         let (cells, _) = pixels.as_chunks_mut::<8>();
         for (col, cell) in cells.iter_mut().enumerate() {
             // The 40x32 FIX tile map is column-major. Rows 2..29 are visible.
             let entry = self.vram[0x7000 + col * 32 + line / 8] as usize;
-            let base = ((entry & 0xfff) % count) * 32 + (line & 7);
+            let bank = row_bank | self.text_banks.for_cell(self.vram, line / 8, col);
+            let base = ((bank << 12 | entry & 0xfff) % count) * 32 + (line & 7);
             let colors = &self.palette[(entry >> 12) * 16..];
             let (pairs, _) = cell.as_chunks_mut::<2>();
             for (pair, offset) in pairs.iter_mut().zip([16, 24, 0, 8]) {
@@ -305,6 +348,7 @@ pub fn render_neogeo_scanline(
     palette_rgba: &Palette,
     c_rom: &[u8],
     s_rom: &[u8],
+    text_banks: TextBanks,
     lo_rom: &[u8],
     auto_anim_counter: u8,
     auto_anim_disabled: bool,
@@ -318,6 +362,7 @@ pub fn render_neogeo_scanline(
         palette: palette_rgba,
         sprites: c_rom,
         fixed: s_rom,
+        text_banks,
         lo: lo_rom,
         animation: (!auto_anim_disabled).then_some(auto_anim_counter),
     };
@@ -331,6 +376,7 @@ pub fn render_neogeo_frame(
     palette_rgba: &Palette,
     c_rom: &[u8],
     s_rom: &[u8],
+    text_banks: TextBanks,
     lo_rom: &[u8],
     auto_anim_counter: u8,
     auto_anim_disabled: bool,
@@ -341,6 +387,7 @@ pub fn render_neogeo_frame(
         palette: palette_rgba,
         sprites: c_rom,
         fixed: s_rom,
+        text_banks,
         lo: lo_rom,
         animation: (!auto_anim_disabled).then_some(auto_anim_counter),
     };

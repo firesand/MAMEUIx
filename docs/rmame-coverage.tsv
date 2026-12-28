@@ -28,7 +28,7 @@ aof3k	Neo Geo	Art of Fighting 3 - The Path of the Warrior (Korean release)	1996	
 avsp	CPS-2	Alien vs. Predator (Europe 940520)	1994		capcom/cps2.cpp	good	Blocked	The 68000 leaves the program during startup. The picture stays black.
 b2b	Neo Geo	Bang Bang Busters (2010 NCI release)	2000		snk/neogeo.cpp	good	Input	
 bakatono	Neo Geo	Bakatonosama Mahjong Manyuuki (MOM-002 ~ MOH-002)	1991		snk/neogeo.cpp	good	Input	A–N select tiles. Z, X, T, V and Space operate Pon, Chi, Kan, Ron and Reach.
-bangbead	Neo Geo	Bang Bead	2000		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+bangbead	Neo Geo	Bang Bead	2000		snk/neogeo.cpp	good	Input	
 bjourney	Neo Geo	Blue's Journey / Raguy (ALM-001 ~ ALH-001)	1990		snk/neogeo.cpp	good	Input	
 bjourneyh	Neo Geo	Blue's Journey / Raguy (ALH-001)	1990	bjourney	snk/neogeo.cpp	good	Input	
 blazstar	Neo Geo	Blazing Star	1998		snk/neogeo.cpp	good	Input	
@@ -46,9 +46,9 @@ cellage	CAVE 68000	Cellage	1996		atlus/cave.cpp	preliminary	Partial	Only the cre
 crswd2bl	Neo Geo	Crossed Swords 2 (bootleg of CD version)	1996		snk/neogeo.cpp	good	Input	
 crsword	Neo Geo	Crossed Swords (ALM-002 ~ ALH-002)	1991		snk/neogeo.cpp	good	Input	
 crusherm	CAVE 68000	Crusher Makochan (Japan)	1999		atlus/cave.cpp	good	Input	
-ct2k3sa	Neo Geo	Crouching Tiger Hidden Dragon 2003 Super Plus (hack of The King of Fighters 2001, alternate)	2003	kof2001	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-ct2k3sp	Neo Geo	Crouching Tiger Hidden Dragon 2003 Super Plus (hack of The King of Fighters 2001)	2003	kof2001	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-cthd2003	Neo Geo	Crouching Tiger Hidden Dragon 2003 (hack of The King of Fighters 2001)	2003	kof2001	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+ct2k3sa	Neo Geo	Crouching Tiger Hidden Dragon 2003 Super Plus (hack of The King of Fighters 2001, alternate)	2003	kof2001	snk/neogeo.cpp	good	Input	
+ct2k3sp	Neo Geo	Crouching Tiger Hidden Dragon 2003 Super Plus (hack of The King of Fighters 2001)	2003	kof2001	snk/neogeo.cpp	good	Input	
+cthd2003	Neo Geo	Crouching Tiger Hidden Dragon 2003 (hack of The King of Fighters 2001)	2003	kof2001	snk/neogeo.cpp	good	Input	
 ctomaday	Neo Geo	Captain Tomaday	1999		snk/neogeo.cpp	good	Input	
 cyberlip	Neo Geo	Cyber-Lip (NGM-010)	1990		snk/neogeo.cpp	good	Input	
 ddonpach	CAVE 68000	DoDonPachi (World, 1997 2/ 5 Master Ver.)	1997		atlus/cave.cpp	good	Input	
@@ -109,7 +109,7 @@ espradejo	CAVE 68000	ESP Ra.De. (Japan, 1998 4/14 Master Ver.)	1998	esprade	atlu
 fatfursp	Neo Geo	Fatal Fury Special / Garou Densetsu Special (NGM-058 ~ NGH-058, set 1)	1993		snk/neogeo.cpp	good	Input	
 fatfurspa	Neo Geo	Fatal Fury Special / Garou Densetsu Special (NGM-058 ~ NGH-058, set 2)	1993	fatfursp	snk/neogeo.cpp	good	Input	
 fatfury1	Neo Geo	Fatal Fury - King of Fighters / Garou Densetsu - Shukumei no Tatakai (NGM-033 ~ NGH-033)	1991		snk/neogeo.cpp	good	Input	
-fatfury2	Neo Geo	Fatal Fury 2 / Garou Densetsu 2 - Arata-naru Tatakai (NGM-047 ~ NGH-047)	1992		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+fatfury2	Neo Geo	Fatal Fury 2 / Garou Densetsu 2 - Arata-naru Tatakai (NGM-047 ~ NGH-047)	1992		snk/neogeo.cpp	good	Input	
 fatfury3	Neo Geo	Fatal Fury 3 - Road to the Final Victory / Garou Densetsu 3 - Haruka-naru Tatakai (NGM-069 ~ NGH-069)	1995		snk/neogeo.cpp	good	Input	
 fbfrenzy	Neo Geo	Football Frenzy (NGM-034 ~ NGH-034)	1992		snk/neogeo.cpp	good	Input	
 feversos	CAVE 68000	Fever SOS (World, 98/09/25 VER)	1998		atlus/cave.cpp	good	Input	
@@ -127,11 +127,11 @@ futaribl	CV1000	Mushihime-Sama Futari Black Label - Another Ver (World, 2009/11/
 futariblj	CV1000	Mushihime-Sama Futari Black Label (Japan, 2007/12/11 BLACK LABEL VER)	2007	futaribl	cave/cv1k.cpp	imperfect	Input	Alternate controls changed the picture. Nonzero audio and exact save replay.
 gaia	CAVE 68000	Gaia Crusaders	1999		atlus/cave.cpp	imperfect	Input	
 galaxyfg	Neo Geo	Galaxy Fight - Universal Warriors	1995		snk/neogeo.cpp	good	Input	
-ganryu	Neo Geo	Ganryu / Musashi Ganryuki	1999		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-garou	Neo Geo	Garou - Mark of the Wolves (NGM-2530)	1999		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-garoubl	Neo Geo	Garou - Mark of the Wolves (bootleg)	1999	garou	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-garouh	Neo Geo	Garou - Mark of the Wolves (NGM-2530 ~ NGH-2530)	1999	garou	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-garouha	Neo Geo	Garou - Mark of the Wolves (NGH-2530)	1999	garou	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+ganryu	Neo Geo	Ganryu / Musashi Ganryuki	1999		snk/neogeo.cpp	good	Input	
+garou	Neo Geo	Garou - Mark of the Wolves (NGM-2530)	1999		snk/neogeo.cpp	good	Input	
+garoubl	Neo Geo	Garou - Mark of the Wolves (bootleg)	1999	garou	snk/neogeo.cpp	good	Input	
+garouh	Neo Geo	Garou - Mark of the Wolves (NGM-2530 ~ NGH-2530)	1999	garou	snk/neogeo.cpp	good	Input	
+garouha	Neo Geo	Garou - Mark of the Wolves (NGH-2530)	1999	garou	snk/neogeo.cpp	good	Input	
 garoup	Neo Geo	Garou - Mark of the Wolves (prototype)	1999	garou	snk/neogeo.cpp	good	Input	
 ghostlop	Neo Geo	Ghostlop (prototype)	1996		snk/neogeo.cpp	good	Input	
 ghouls	CPS-1	Ghouls'n Ghosts (World)	1988		capcom/cps1.cpp	good	Input	Startup tests take about 24 seconds.
@@ -152,8 +152,8 @@ ironclad	Neo Geo	Choutetsu Brikin'ger / Iron Clad (prototype)	1996		snk/neogeo.c
 ironclado	Neo Geo	Choutetsu Brikin'ger / Iron Clad (prototype, bootleg)	1996	ironclad	snk/neogeo.cpp	good	Input	
 irrmaze	Neo Geo	The Irritating Maze / Ultra Denryu Iraira Bou	1997		snk/neogeo.cpp	good	Input	Use the mouse or arrows as the trackball.
 janshin	Neo Geo	Janshin Densetsu - Quest of Jongmaster	1994		snk/neogeo.cpp	good	Input	A–N select tiles. Z, X, T, V and Space operate Pon, Chi, Kan, Ron and Reach.
-jockeygp	Neo Geo	Jockey Grand Prix (set 1)	2001		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-jockeygpa	Neo Geo	Jockey Grand Prix (set 2)	2001	jockeygp	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+jockeygp	Neo Geo	Jockey Grand Prix (set 1)	2001		snk/neogeo.cpp	good	Input	Bet with A. The cabinet has no Start button.
+jockeygpa	Neo Geo	Jockey Grand Prix (set 2)	2001	jockeygp	snk/neogeo.cpp	good	Input	Bet with A. The cabinet has no Start button.
 joyjoy	Neo Geo	Puzzled / Joy Joy Kid (NGM-021 ~ NGH-021)	1990		snk/neogeo.cpp	good	Input	
 jumbogod	CAVE 68000	Jumbo Godzilla	1995		atlus/cave.cpp	good	Input	Fresh settings are initialized by two automatic power cycles. Physical payouts unverified.
 kabukikl	Neo Geo	Far East of Eden - Kabuki Klash / Tengai Makyou - Shin Den	1995		snk/neogeo.cpp	good	Input	
@@ -171,28 +171,28 @@ ketarrs151	PGM	Ketsui: Kizuna Jigoku Tachi (2012/06/27 MR.STOIC 1.51 VER) (hack)
 ketb	PGM	Ketsui: Kizuna Jigoku Tachi (2003/01/01 Master Ver)	2002	ket	igs/pgm.cpp	imperfect	Input	Simulated companion chip. 1800 consecutive frames matched MAME.
 ketbl	PGM	Ketsui: Kizuna Jigoku Tachi (2003/01/01. Master Ver., bootleg cartridge conversion)	2002	ket	igs/pgm.cpp	imperfect	Audit only	No separately runnable BIOS. Chip identities verified.
 ketikd	PGM	Ketsui: Kizuna Jigoku Tachi (IKD 2007 Special - 2007 Cave Matsuri Version)	2007	ket	igs/pgm.cpp	imperfect	Input	Simulated companion chip. 1800 consecutive frames matched MAME.
-kf10thep	Neo Geo	The King of Fighters 10th Anniversary Extra Plus (bootleg of The King of Fighters 2002)	2005	kof2002	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kf2k2mp	Neo Geo	The King of Fighters 2002 Magic Plus (bootleg)	2002	kof2002	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kf2k2mp2	Neo Geo	The King of Fighters 2002 Magic Plus II (bootleg)	2002	kof2002	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kf2k2pla	Neo Geo	The King of Fighters 2002 Plus (bootleg set 2)	2002	kof2002	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kf2k2pls	Neo Geo	The King of Fighters 2002 Plus (bootleg set 1)	2002	kof2002	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kf2k3bl	Neo Geo	The King of Fighters 2003 (bootleg set 1)	2003	kof2003	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kf2k3bla	Neo Geo	The King of Fighters 2003 (bootleg set 2)	2003	kof2003	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kf2k3pl	Neo Geo	The King of Fighters 2004 Plus / Hero (bootleg of The King of Fighters 2003)	2003	kof2003	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kf2k3upl	Neo Geo	The King of Fighters 2004 Ultra Plus (bootleg of The King of Fighters 2003)	2003	kof2003	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kf2k5uni	Neo Geo	The King of Fighters 10th Anniversary 2005 Unique (bootleg of The King of Fighters 2002)	2004	kof2002	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+kf10thep	Neo Geo	The King of Fighters 10th Anniversary Extra Plus (bootleg of The King of Fighters 2002)	2005	kof2002	snk/neogeo.cpp	good	Input	
+kf2k2mp	Neo Geo	The King of Fighters 2002 Magic Plus (bootleg)	2002	kof2002	snk/neogeo.cpp	good	Input	
+kf2k2mp2	Neo Geo	The King of Fighters 2002 Magic Plus II (bootleg)	2002	kof2002	snk/neogeo.cpp	good	Input	
+kf2k2pla	Neo Geo	The King of Fighters 2002 Plus (bootleg set 2)	2002	kof2002	snk/neogeo.cpp	good	Input	
+kf2k2pls	Neo Geo	The King of Fighters 2002 Plus (bootleg set 1)	2002	kof2002	snk/neogeo.cpp	good	Input	
+kf2k3bl	Neo Geo	The King of Fighters 2003 (bootleg set 1)	2003	kof2003	snk/neogeo.cpp	good	Input	
+kf2k3bla	Neo Geo	The King of Fighters 2003 (bootleg set 2)	2003	kof2003	snk/neogeo.cpp	good	Input	
+kf2k3pl	Neo Geo	The King of Fighters 2004 Plus / Hero (bootleg of The King of Fighters 2003)	2003	kof2003	snk/neogeo.cpp	good	Input	
+kf2k3upl	Neo Geo	The King of Fighters 2004 Ultra Plus (bootleg of The King of Fighters 2003)	2003	kof2003	snk/neogeo.cpp	good	Input	
+kf2k5uni	Neo Geo	The King of Fighters 10th Anniversary 2005 Unique (bootleg of The King of Fighters 2002)	2004	kof2002	snk/neogeo.cpp	good	Input	
 kizuna	Neo Geo	Kizuna Encounter - Super Tag Battle / Fu'un Super Tag Battle	1996		snk/neogeo.cpp	good	Input	
 kizuna4p	Neo Geo	Kizuna Encounter - Super Tag Battle 4 Way Battle Version / Fu'un Super Tag Battle Special Version	1996	kizuna	snk/neogeo.cpp	good	Input	Pads three and four operate the additional seats. Simultaneous four-player gameplay is unverified.
-kof10th	Neo Geo	The King of Fighters 10th Anniversary (bootleg of The King of Fighters 2002)	2002	kof2002	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof2000	Neo Geo	The King of Fighters 2000 (NGM-2570 ~ NGH-2570)	2000		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof2000n	Neo Geo	The King of Fighters 2000 (not encrypted)	2000	kof2000	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof2001	Neo Geo	The King of Fighters 2001 (NGM-262?)	2001		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof2001h	Neo Geo	The King of Fighters 2001 (NGH-2621)	2001	kof2001	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof2002	Neo Geo	The King of Fighters 2002 (NGM-2650 ~ NGH-2650)	2002		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof2002b	Neo Geo	The King of Fighters 2002 (bootleg)	2002	kof2002	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof2003	Neo Geo	The King of Fighters 2003 (NGM-2710, Export)	2003		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof2003h	Neo Geo	The King of Fighters 2003 (NGH-2710)	2003	kof2003	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof2k4se	Neo Geo	The King of Fighters Special Edition 2004 (bootleg of The King of Fighters 2002)	2004	kof2002	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+kof10th	Neo Geo	The King of Fighters 10th Anniversary (bootleg of The King of Fighters 2002)	2002	kof2002	snk/neogeo.cpp	good	Input	Start answers only once the title asks for it.
+kof2000	Neo Geo	The King of Fighters 2000 (NGM-2570 ~ NGH-2570)	2000		snk/neogeo.cpp	good	Input	
+kof2000n	Neo Geo	The King of Fighters 2000 (not encrypted)	2000	kof2000	snk/neogeo.cpp	good	Input	
+kof2001	Neo Geo	The King of Fighters 2001 (NGM-262?)	2001		snk/neogeo.cpp	good	Input	
+kof2001h	Neo Geo	The King of Fighters 2001 (NGH-2621)	2001	kof2001	snk/neogeo.cpp	good	Input	
+kof2002	Neo Geo	The King of Fighters 2002 (NGM-2650 ~ NGH-2650)	2002		snk/neogeo.cpp	good	Input	
+kof2002b	Neo Geo	The King of Fighters 2002 (bootleg)	2002	kof2002	snk/neogeo.cpp	good	Input	
+kof2003	Neo Geo	The King of Fighters 2003 (NGM-2710, Export)	2003		snk/neogeo.cpp	good	Input	
+kof2003h	Neo Geo	The King of Fighters 2003 (NGH-2710)	2003	kof2003	snk/neogeo.cpp	good	Input	
+kof2k4se	Neo Geo	The King of Fighters Special Edition 2004 (bootleg of The King of Fighters 2002)	2004	kof2002	snk/neogeo.cpp	good	Input	
 kof94	Neo Geo	The King of Fighters '94 (NGM-055 ~ NGH-055)	1994		snk/neogeo.cpp	good	Input	
 kof95	Neo Geo	The King of Fighters '95 (NGM-084)	1995		snk/neogeo.cpp	good	Input	
 kof95a	Neo Geo	The King of Fighters '95 (NGM-084, alt board)	1995	kof95	snk/neogeo.cpp	good	Input	
@@ -203,27 +203,27 @@ kof96h	Neo Geo	The King of Fighters '96 (NGH-214)	1996	kof96	snk/neogeo.cpp	good
 kof97	Neo Geo	The King of Fighters '97 (NGM-2320)	1997		snk/neogeo.cpp	good	Input	
 kof97h	Neo Geo	The King of Fighters '97 (NGH-2320)	1997	kof97	snk/neogeo.cpp	good	Input	
 kof97k	Neo Geo	The King of Fighters '97 (Korean release)	1997	kof97	snk/neogeo.cpp	good	Input	
-kof97oro	Neo Geo	The King of Fighters '97 Chongchu Jianghu Plus 2003 (bootleg)	1997	kof97	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported. Two sprite chips are marked BAD_DUMP.
+kof97oro	Neo Geo	The King of Fighters '97 Chongchu Jianghu Plus 2003 (bootleg)	1997	kof97	snk/neogeo.cpp	good	Input	MAME flags two sprite chips as bad dumps.
 kof97pls	Neo Geo	The King of Fighters '97 Plus (bootleg)	1997	kof97	snk/neogeo.cpp	good	Input	
-kof98	Neo Geo	The King of Fighters '98 - The Slugfest / King of Fighters '98 - Dream Match Never Ends (NGM-2420)	1998		snk/neogeo.cpp	good	Audit only	Checks chip hashes only. The separate kof98h cartridge passed input tests.
-kof98a	Neo Geo	The King of Fighters '98 - The Slugfest / King of Fighters '98 - Dream Match Never Ends (NGM-2420, alt board)	1998	kof98	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+kof98	Neo Geo	The King of Fighters '98 - The Slugfest / King of Fighters '98 - Dream Match Never Ends (NGM-2420)	1998		snk/neogeo.cpp	good	Input	
+kof98a	Neo Geo	The King of Fighters '98 - The Slugfest / King of Fighters '98 - Dream Match Never Ends (NGM-2420, alt board)	1998	kof98	snk/neogeo.cpp	good	Input	
 kof98h	Neo Geo	The King of Fighters '98 - The Slugfest / King of Fighters '98 - Dream Match Never Ends (NGH-2420)	1998	kof98	snk/neogeo.cpp	good	Input	
-kof98k	Neo Geo	The King of Fighters '98 - The Slugfest / King of Fighters '98 - Dream Match Never Ends (Korean board, set 1)	1998	kof98	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof98ka	Neo Geo	The King of Fighters '98 - The Slugfest / King of Fighters '98 - Dream Match Never Ends (Korean board, set 2)	1998	kof98	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof99	Neo Geo	The King of Fighters '99 - Millennium Battle (NGM-2510)	1999		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof99e	Neo Geo	The King of Fighters '99 - Millennium Battle (earlier)	1999	kof99	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof99h	Neo Geo	The King of Fighters '99 - Millennium Battle (NGH-2510)	1999	kof99	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof99k	Neo Geo	The King of Fighters '99 - Millennium Battle (Korean release)	1999	kof99	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-kof99ka	Neo Geo	The King of Fighters '99 - Millennium Battle (Korean release, non-encrypted program)	1999	kof99	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+kof98k	Neo Geo	The King of Fighters '98 - The Slugfest / King of Fighters '98 - Dream Match Never Ends (Korean board, set 1)	1998	kof98	snk/neogeo.cpp	good	Input	
+kof98ka	Neo Geo	The King of Fighters '98 - The Slugfest / King of Fighters '98 - Dream Match Never Ends (Korean board, set 2)	1998	kof98	snk/neogeo.cpp	good	Input	
+kof99	Neo Geo	The King of Fighters '99 - Millennium Battle (NGM-2510)	1999		snk/neogeo.cpp	good	Input	
+kof99e	Neo Geo	The King of Fighters '99 - Millennium Battle (earlier)	1999	kof99	snk/neogeo.cpp	good	Input	
+kof99h	Neo Geo	The King of Fighters '99 - Millennium Battle (NGH-2510)	1999	kof99	snk/neogeo.cpp	good	Input	
+kof99k	Neo Geo	The King of Fighters '99 - Millennium Battle (Korean release)	1999	kof99	snk/neogeo.cpp	good	Input	
+kof99ka	Neo Geo	The King of Fighters '99 - Millennium Battle (Korean release, non-encrypted program)	1999	kof99	snk/neogeo.cpp	good	Input	
 kof99p	Neo Geo	The King of Fighters '99 - Millennium Battle (prototype)	1999	kof99	snk/neogeo.cpp	good	Input	
-kog	Neo Geo	King of Gladiator (bootleg of The King of Fighters '97)	1997	kof97	snk/neogeo.cpp	preliminary	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+kog	Neo Geo	King of Gladiator (bootleg of The King of Fighters '97)	1997	kof97	snk/neogeo.cpp	preliminary	Input	MAME marks this bootleg as not working. The tested demo and opening fight ran in both players.
 korokoro	CAVE 68000	Koro Koro Quest (Japan)	1999		atlus/cave.cpp	good	Input	
 kotm	Neo Geo	King of the Monsters (set 1)	1991		snk/neogeo.cpp	good	Input	
 kotm2	Neo Geo	King of the Monsters 2 - The Next Thing (NGM-039 ~ NGH-039)	1992		snk/neogeo.cpp	good	Input	
 kotm2a	Neo Geo	King of the Monsters 2 - The Next Thing (older)	1992	kotm2	snk/neogeo.cpp	good	Input	
 kotm2p	Neo Geo	King of the Monsters 2 - The Next Thing (prototype)	1992	kotm2	snk/neogeo.cpp	good	Input	
 kotmh	Neo Geo	King of the Monsters (set 2)	1991	kotm	snk/neogeo.cpp	good	Input	
-lans2004	Neo Geo	Lansquenet 2004 (bootleg of Shock Troopers - 2nd Squad)	1998	shocktr2	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+lans2004	Neo Geo	Lansquenet 2004 (bootleg of Shock Troopers - 2nd Squad)	1998	shocktr2	snk/neogeo.cpp	good	Input	
 lastblad	Neo Geo	The Last Blade / Bakumatsu Roman - Gekka no Kenshi (NGM-2340)	1997		snk/neogeo.cpp	good	Input	
 lastbladh	Neo Geo	The Last Blade / Bakumatsu Roman - Gekka no Kenshi (NGH-2340)	1997	lastblad	snk/neogeo.cpp	good	Input	
 lastbld2	Neo Geo	The Last Blade 2 / Bakumatsu Roman - Dai Ni Maku Gekka no Kenshi (NGM-2430 ~ NGH-2430)	1998		snk/neogeo.cpp	good	Input	
@@ -239,8 +239,8 @@ maglord	Neo Geo	Magician Lord (NGM-005)	1990		snk/neogeo.cpp	good	Input
 maglordh	Neo Geo	Magician Lord (NGH-005)	1990	maglord	snk/neogeo.cpp	good	Input	
 mahretsu	Neo Geo	Mahjong Kyo Retsuden (NGM-004 ~ NGH-004)	1990		snk/neogeo.cpp	good	Input	
 marukodq	Neo Geo	Chibi Maruko-chan: Maruko Deluxe Quiz	1995		snk/neogeo.cpp	good	Input	
-matrim	Neo Geo	Matrimelee / Shin Gouketsuji Ichizoku Toukon (NGM-2660 ~ NGH-2660)	2003		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-matrimbl	Neo Geo	Matrimelee / Shin Gouketsuji Ichizoku Toukon (bootleg)	2003	matrim	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+matrim	Neo Geo	Matrimelee / Shin Gouketsuji Ichizoku Toukon (NGM-2660 ~ NGH-2660)	2003		snk/neogeo.cpp	good	Input	
+matrimbl	Neo Geo	Matrimelee / Shin Gouketsuji Ichizoku Toukon (bootleg)	2003	matrim	snk/neogeo.cpp	good	Input	
 mazinger	CAVE 68000	Mazinger Z (World)	1994		atlus/cave.cpp	good	Audit only	Chip identities verified. This board variant has no gameplay driver.
 mazingerj	CAVE 68000	Mazinger Z (Japan)	1994	mazinger	atlus/cave.cpp	good	Audit only	Chip identities verified. This board variant has no gameplay driver.
 metmqstr	CAVE 68000	Metamoqester (World)	1995		atlus/cave.cpp	good	Input	
@@ -249,21 +249,21 @@ minasan	Neo Geo	Minasan no Okagesamadesu! Dai Sugoroku Taikai (MOM-001 ~ MOH-001
 mmmbanc	CV1000	Medal Mahjong Moukari Bancho (Japan, 2007/06/05 MASTER VER.)	2007		cave/cv1k.cpp	preliminary	Beyond MAME	MAME 0.289 has no touch panel to play with and no medal hopper, so a payout stops at "Call Attendant". Both are modelled here.
 mmpork	CV1000	Muchi Muchi Pork! (Japan, 2007/ 4/17 MASTER VER.)	2007		cave/cv1k.cpp	imperfect	Input	Alternate controls changed the picture. Nonzero audio and exact save replay.
 moshougi	Neo Geo	Shougi no Tatsujin - Master of Shougi	1995		snk/neogeo.cpp	good	Input	
-ms4plus	Neo Geo	Metal Slug 4 Plus (bootleg)	2002	mslug4	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-ms5plus	Neo Geo	Metal Slug 5 Plus (bootleg)	2003	mslug5	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+ms4plus	Neo Geo	Metal Slug 4 Plus (bootleg)	2002	mslug4	snk/neogeo.cpp	good	Input	
+ms5plus	Neo Geo	Metal Slug 5 Plus (bootleg)	2003	mslug5	snk/neogeo.cpp	good	Input	
 mslug	Neo Geo	Metal Slug - Super Vehicle-001	1996		snk/neogeo.cpp	good	Input	
 mslug2	Neo Geo	Metal Slug 2 - Super Vehicle-001/II (NGM-2410 ~ NGH-2410)	1998		snk/neogeo.cpp	good	Input	
 mslug2t	Neo Geo	Metal Slug 2 Turbo (NGM-9410) (hack)	2015	mslug2	snk/neogeo.cpp	good	Input	
-mslug3	Neo Geo	Metal Slug 3 (NGM-2560)	2000		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-mslug3a	Neo Geo	Metal Slug 3 (NGM-2560, earlier)	2000	mslug3	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-mslug3b6	Neo Geo	Metal Slug 6 (bootleg of Metal Slug 3)	2000	mslug3	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-mslug3h	Neo Geo	Metal Slug 3 (NGH-2560)	2000	mslug3	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-mslug4	Neo Geo	Metal Slug 4 (NGM-2630)	2002		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-mslug4h	Neo Geo	Metal Slug 4 (NGH-2630)	2002	mslug4	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-mslug5	Neo Geo	Metal Slug 5 (NGM-2680)	2003		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-mslug5b	Neo Geo	Metal Slug 5 (bootleg)	2003	mslug5	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-mslug5h	Neo Geo	Metal Slug 5 (NGH-2680)	2003	mslug5	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-mslugx	Neo Geo	Metal Slug X - Super Vehicle-001 (NGM-2500 ~ NGH-2500)	1999		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+mslug3	Neo Geo	Metal Slug 3 (NGM-2560)	2000		snk/neogeo.cpp	good	Input	
+mslug3a	Neo Geo	Metal Slug 3 (NGM-2560, earlier)	2000	mslug3	snk/neogeo.cpp	good	Input	
+mslug3b6	Neo Geo	Metal Slug 6 (bootleg of Metal Slug 3)	2000	mslug3	snk/neogeo.cpp	good	Input	
+mslug3h	Neo Geo	Metal Slug 3 (NGH-2560)	2000	mslug3	snk/neogeo.cpp	good	Input	
+mslug4	Neo Geo	Metal Slug 4 (NGM-2630)	2002		snk/neogeo.cpp	good	Input	
+mslug4h	Neo Geo	Metal Slug 4 (NGH-2630)	2002	mslug4	snk/neogeo.cpp	good	Input	
+mslug5	Neo Geo	Metal Slug 5 (NGM-2680)	2003		snk/neogeo.cpp	good	Input	
+mslug5b	Neo Geo	Metal Slug 5 (bootleg)	2003	mslug5	snk/neogeo.cpp	good	Input	
+mslug5h	Neo Geo	Metal Slug 5 (NGH-2680)	2003	mslug5	snk/neogeo.cpp	good	Input	
+mslugx	Neo Geo	Metal Slug X - Super Vehicle-001 (NGM-2500 ~ NGH-2500)	1999		snk/neogeo.cpp	good	Input	
 mushisam	CV1000	Mushihime-Sama (Japan, 2004/10/12.MASTER VER.)	2004		cave/cv1k.cpp	imperfect	Input	Alternate controls changed the picture. Nonzero audio and exact save replay.
 mushisama	CV1000	Mushihime-Sama (Japan, 2004/10/12 MASTER VER.)	2004	mushisam	cave/cv1k.cpp	imperfect	Input	Alternate controls changed the picture. Nonzero audio and exact save replay.
 mushisamb	CV1000	Mushihime-Sama (Japan, 2004/10/12 MASTER VER)	2004	mushisam	cave/cv1k.cpp	imperfect	Input	Alternate controls changed the picture. Nonzero audio and exact save replay.
@@ -281,7 +281,7 @@ neodrift	Neo Geo	Neo Drift Out - New Technology	1996		snk/neogeo.cpp	good	Input
 neogeo	Neo Geo	Neo-Geo MVS System BIOS	1990		snk/neogeo.cpp	good	System	Empty-slot test grid.
 neomrdo	Neo Geo	Neo Mr. Do!	1996		snk/neogeo.cpp	good	Input	
 ninjamas	Neo Geo	Ninja Master's - Haoh-ninpo-cho	1996		snk/neogeo.cpp	good	Input	
-nitd	Neo Geo	Nightmare in the Dark	2000		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+nitd	Neo Geo	Nightmare in the Dark	2000		snk/neogeo.cpp	good	Input	
 nitdbl	Neo Geo	Nightmare in the Dark (bootleg)	2001	nitd	snk/neogeo.cpp	good	Input	
 nmaster	CAVE 68000	Oni - The Ninja Master (Japan)	1995	metmqstr	atlus/cave.cpp	good	Input	
 overtop	Neo Geo	Over Top	1996		snk/neogeo.cpp	good	Input	
@@ -303,11 +303,11 @@ pinkswtssc	CV1000	Pink Sweets: Suicide Club (2017/10/31 SUICIDECLUB VER., bootle
 pinkswtsx	CV1000	Pink Sweets: Ibara Sorekara (Japan, 2006/xx/xx MASTER VER.)	2006	pinkswts	cave/cv1k.cpp	imperfect	Input	Alternate controls changed the picture. Nonzero audio and exact save replay.
 plegends	CAVE 68000	Gogetsuji Legends (US, Ver. 95.06.20)	1995		atlus/cave.cpp	good	Audit only	Chip identities verified. This board variant has no gameplay driver.
 plegendsj	CAVE 68000	Gouketsuji Gaiden - Saikyou Densetsu (Japan, Ver. 95.06.20)	1995	plegends	atlus/cave.cpp	good	Audit only	Chip identities verified. This board variant has no gameplay driver.
-pnyaa	Neo Geo	Pochi and Nyaa (Ver 2.02)	2003		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-pnyaaa	Neo Geo	Pochi and Nyaa (Ver 2.00)	2003	pnyaa	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+pnyaa	Neo Geo	Pochi and Nyaa (Ver 2.02)	2003		snk/neogeo.cpp	good	Input	
+pnyaaa	Neo Geo	Pochi and Nyaa (Ver 2.00)	2003	pnyaa	snk/neogeo.cpp	good	Input	
 popbounc	Neo Geo	Pop 'n Bounce / Gapporin	1997		snk/neogeo.cpp	good	Input	Use horizontal mouse motion or left/right. A and D turn player two’s dial.
 ppsatan	CAVE 68000	Poka Poka Satan (Japan)	1996		atlus/cave.cpp	imperfect	Input	Click either lower monitor after inserting a credit. Player one sits on the right.
-preisle2	Neo Geo	Prehistoric Isle 2	1999		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+preisle2	Neo Geo	Prehistoric Isle 2	1999		snk/neogeo.cpp	good	Input	
 progear	CPS-2	Progear (Europe 010117)	2001		capcom/cps2.cpp	good	No driver	Separate hardware in capcom/cps2.cpp.
 progeara	CPS-2	Progear (Asia 010117)	2001	progear	capcom/cps2.cpp	good	No driver	Separate hardware in capcom/cps2.cpp.
 progearj	CPS-2	Progear no Arashi (Japan 010117)	2001	progear	capcom/cps2.cpp	good	No driver	Separate hardware in capcom/cps2.cpp.
@@ -339,9 +339,9 @@ ridhero	Neo Geo	Riding Hero (NGM-006 ~ NGH-006)	1990		snk/neogeo.cpp	good	Input	
 ridheroh	Neo Geo	Riding Hero (set 2)	1990	ridhero	snk/neogeo.cpp	good	Input	Single cabinet only. The cabinet link is unavailable. MAME flags a suspect dump.
 roboarmy	Neo Geo	Robo Army	1991		snk/neogeo.cpp	good	Input	
 roboarmya	Neo Geo	Robo Army (NGM-032 ~ NGH-032)	1991	roboarmy	snk/neogeo.cpp	good	Input	
-rotd	Neo Geo	Rage of the Dragons (NGM-2640?)	2002		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-rotdh	Neo Geo	Rage of the Dragons (NGH-2640?)	2002	rotd	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-s1945p	Neo Geo	Strikers 1945 Plus	1999		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+rotd	Neo Geo	Rage of the Dragons (NGM-2640?)	2002		snk/neogeo.cpp	good	Input	
+rotdh	Neo Geo	Rage of the Dragons (NGH-2640?)	2002	rotd	snk/neogeo.cpp	good	Input	
+s1945p	Neo Geo	Strikers 1945 Plus	1999		snk/neogeo.cpp	good	Input	
 sailormn	CAVE 68000	Bishoujo Senshi Sailor Moon (Version 95/03/22B, Japan)	1995		atlus/cave.cpp	good	Audit only	Chip identities verified. This board variant has no gameplay driver.
 sailormne	CAVE 68000	Pretty Soldier Sailor Moon (Version 95/03/22B, Europe)	1995	sailormn	atlus/cave.cpp	good	Audit only	Chip identities verified. This board variant has no gameplay driver.
 sailormnh	CAVE 68000	Bishoujo Senshi Sailor Moon (Version 95/03/22B, Hong Kong)	1995	sailormn	atlus/cave.cpp	good	Audit only	Chip identities verified. This board variant has no gameplay driver.
@@ -360,9 +360,9 @@ sailormnot	CAVE 68000	Bishoujo Senshi Sailor Moon (Version 95/03/21, Taiwan)	199
 sailormnou	CAVE 68000	Pretty Soldier Sailor Moon (Version 95/03/21, USA)	1995	sailormn	atlus/cave.cpp	good	Audit only	Chip identities verified. This board variant has no gameplay driver.
 sailormnt	CAVE 68000	Bishoujo Senshi Sailor Moon (Version 95/03/22B, Taiwan)	1995	sailormn	atlus/cave.cpp	good	Audit only	Chip identities verified. This board variant has no gameplay driver.
 sailormnu	CAVE 68000	Pretty Soldier Sailor Moon (Version 95/03/22B, USA)	1995	sailormn	atlus/cave.cpp	good	Audit only	Chip identities verified. This board variant has no gameplay driver.
-samsh5sp	Neo Geo	Samurai Shodown V Special / Samurai Spirits Zero Special (NGM-2720)	2004		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-samsh5sph	Neo Geo	Samurai Shodown V Special / Samurai Spirits Zero Special (NGH-2720, 2nd release, less censored)	2004	samsh5sp	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-samsh5spho	Neo Geo	Samurai Shodown V Special / Samurai Spirits Zero Special (NGH-2720, 1st release, censored)	2004	samsh5sp	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+samsh5sp	Neo Geo	Samurai Shodown V Special / Samurai Spirits Zero Special (NGM-2720)	2004		snk/neogeo.cpp	good	Input	
+samsh5sph	Neo Geo	Samurai Shodown V Special / Samurai Spirits Zero Special (NGH-2720, 2nd release, less censored)	2004	samsh5sp	snk/neogeo.cpp	good	Input	
+samsh5spho	Neo Geo	Samurai Shodown V Special / Samurai Spirits Zero Special (NGH-2720, 1st release, censored)	2004	samsh5sp	snk/neogeo.cpp	good	Input	
 samsho	Neo Geo	Samurai Shodown / Samurai Spirits (NGM-045)	1993		snk/neogeo.cpp	good	Input	
 samsho2	Neo Geo	Samurai Shodown II / Shin Samurai Spirits - Haohmaru Jigokuhen (NGM-063 ~ NGH-063)	1994		snk/neogeo.cpp	good	Input	
 samsho2k	Neo Geo	Saulabi Spirits / Jin Saulabi Tu Hon (Korean release of Samurai Shodown II, set 1)	1994	samsho2	snk/neogeo.cpp	good	Input	
@@ -371,18 +371,18 @@ samsho3	Neo Geo	Samurai Shodown III / Samurai Spirits - Zankurou Musouken (NGM-0
 samsho3h	Neo Geo	Samurai Shodown III / Samurai Spirits - Zankurou Musouken (NGH-087)	1995	samsho3	snk/neogeo.cpp	good	Input	
 samsho4	Neo Geo	Samurai Shodown IV - Amakusa's Revenge / Samurai Spirits - Amakusa Kourin (NGM-222 ~ NGH-222)	1996		snk/neogeo.cpp	good	Input	
 samsho4k	Neo Geo	Paewang Jeonseol / Legend of a Warrior (Korean censored Samurai Shodown IV)	1996	samsho4	snk/neogeo.cpp	good	Input	
-samsho5	Neo Geo	Samurai Shodown V / Samurai Spirits Zero (NGM-2700, set 1)	2003		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-samsho5a	Neo Geo	Samurai Shodown V / Samurai Spirits Zero (NGM-2700, set 2)	2003	samsho5	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-samsho5b	Neo Geo	Samurai Shodown V / Samurai Spirits Zero (bootleg)	2003	samsho5	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-samsho5h	Neo Geo	Samurai Shodown V / Samurai Spirits Zero (NGH-2700)	2003	samsho5	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+samsho5	Neo Geo	Samurai Shodown V / Samurai Spirits Zero (NGM-2700, set 1)	2003		snk/neogeo.cpp	good	Input	
+samsho5a	Neo Geo	Samurai Shodown V / Samurai Spirits Zero (NGM-2700, set 2)	2003	samsho5	snk/neogeo.cpp	good	Input	
+samsho5b	Neo Geo	Samurai Shodown V / Samurai Spirits Zero (bootleg)	2003	samsho5	snk/neogeo.cpp	good	Input	
+samsho5h	Neo Geo	Samurai Shodown V / Samurai Spirits Zero (NGH-2700)	2003	samsho5	snk/neogeo.cpp	good	Input	
 samshoh	Neo Geo	Samurai Shodown / Samurai Spirits (NGH-045)	1993	samsho	snk/neogeo.cpp	good	Input	
 savagere	Neo Geo	Savage Reign / Fu'un Mokushiroku - Kakutou Sousei	1995		snk/neogeo.cpp	good	Input	
 sbp	Neo Geo	Super Bubble Pop	2004		snk/neogeo.cpp	preliminary	Beyond MAME	MAME 0.289 patches out the protection chip, and by its own notes the token lights stick after level 1. The chip is modelled here, so the original program runs and the lights follow the count.
 sdodgeb	Neo Geo	Super Dodge Ball / Kunio no Nekketsu Toukyuu Densetsu	1996		snk/neogeo.cpp	good	Input	
 sengoku	Neo Geo	Sengoku / Sengoku Denshou (NGM-017 ~ NGH-017)	1991		snk/neogeo.cpp	good	Input	
 sengoku2	Neo Geo	Sengoku 2 / Sengoku Denshou 2	1993		snk/neogeo.cpp	good	Input	
-sengoku3	Neo Geo	Sengoku 3 / Sengoku Densho 2001 (set 1)	2001		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-sengoku3a	Neo Geo	Sengoku 3 / Sengoku Densho 2001 (set 2)	2001	sengoku3	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+sengoku3	Neo Geo	Sengoku 3 / Sengoku Densho 2001 (set 1)	2001		snk/neogeo.cpp	good	Input	
+sengoku3a	Neo Geo	Sengoku 3 / Sengoku Densho 2001 (set 2)	2001	sengoku3	snk/neogeo.cpp	good	Input	
 sengokuh	Neo Geo	Sengoku / Sengoku Denshou (NGH-017, US)	1991	sengoku	snk/neogeo.cpp	good	Input	
 sf2	CPS-1	Street Fighter II: The World Warrior (World 910522)	1991		capcom/cps1.cpp	good	Input	
 shocktr2	Neo Geo	Shock Troopers - 2nd Squad	1998		snk/neogeo.cpp	good	Input	
@@ -393,7 +393,7 @@ socbrawlh	Neo Geo	Soccer Brawl (NGH-031)	1991	socbrawl	snk/neogeo.cpp	good	Input
 sonicwi2	Neo Geo	Aero Fighters 2 / Sonic Wings 2	1994		snk/neogeo.cpp	good	Input	
 sonicwi3	Neo Geo	Aero Fighters 3 / Sonic Wings 3	1995		snk/neogeo.cpp	good	Input	
 spinmast	Neo Geo	Spin Master / Miracle Adventure	1993		snk/neogeo.cpp	good	Input	
-ssideki	Neo Geo	Super Sidekicks / Tokuten Ou	1992		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+ssideki	Neo Geo	Super Sidekicks / Tokuten Ou	1992		snk/neogeo.cpp	good	Input	
 ssideki2	Neo Geo	Super Sidekicks 2 - The World Championship / Tokuten Ou 2 - Real Fight Football (NGM-061 ~ NGH-061)	1994		snk/neogeo.cpp	good	Input	
 ssideki3	Neo Geo	Super Sidekicks 3 - The Next Glory / Tokuten Ou 3 - Eikou e no Chousen	1995		snk/neogeo.cpp	good	Input	
 ssideki4	Neo Geo	The Ultimate 11 - The SNK Football Championship / Tokuten Ou - Honoo no Libero	1996		snk/neogeo.cpp	good	Input	
@@ -403,11 +403,11 @@ stakwin2	Neo Geo	Stakes Winner 2	1996		snk/neogeo.cpp	good	Input
 stakwindev	Neo Geo	Stakes Winner / Stakes Winner - GI Kinzen Seiha e no Michi (early development board)	1995	stakwin	snk/neogeo.cpp	preliminary	Blocked	The unfinished development board returns to the BIOS in both players. Choose stakwin for the released game.
 strhoop	Neo Geo	Street Hoop / Street Slam / Dunk Dream (DEM-004 ~ DEH-004)	1994		snk/neogeo.cpp	good	Input	
 superspy	Neo Geo	The Super Spy (NGM-011 ~ NGH-011)	1990		snk/neogeo.cpp	good	Input	
-svc	Neo Geo	SNK vs. Capcom - SVC Chaos (NGM-2690 ~ NGH-2690)	2003		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-svcboot	Neo Geo	SNK vs. Capcom - SVC Chaos (bootleg)	2003	svc	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-svcplus	Neo Geo	SNK vs. Capcom - SVC Chaos Plus (bootleg set 1)	2003	svc	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-svcplusa	Neo Geo	SNK vs. Capcom - SVC Chaos Plus (bootleg set 2)	2003	svc	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
-svcsplus	Neo Geo	SNK vs. Capcom - SVC Chaos Super Plus (bootleg)	2003	svc	snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+svc	Neo Geo	SNK vs. Capcom - SVC Chaos (NGM-2690 ~ NGH-2690)	2003		snk/neogeo.cpp	good	Input	
+svcboot	Neo Geo	SNK vs. Capcom - SVC Chaos (bootleg)	2003	svc	snk/neogeo.cpp	good	Input	
+svcplus	Neo Geo	SNK vs. Capcom - SVC Chaos Plus (bootleg set 1)	2003	svc	snk/neogeo.cpp	good	Input	
+svcplusa	Neo Geo	SNK vs. Capcom - SVC Chaos Plus (bootleg set 2)	2003	svc	snk/neogeo.cpp	good	Input	
+svcsplus	Neo Geo	SNK vs. Capcom - SVC Chaos Super Plus (bootleg)	2003	svc	snk/neogeo.cpp	good	Input	
 tekkenbs	CAVE 68000	Tekken Battle Scratch	1998		atlus/cave.cpp	good	Input	Fresh settings are initialized by two automatic power cycles. Physical payouts unverified.
 tekkencw	CAVE 68000	Tekken Card World	1997		atlus/cave.cpp	good	Input	Fresh settings are initialized by two automatic power cycles. Physical payouts unverified.
 theroes	CAVE 68000	Thunder Heroes (set 1)	2001		atlus/cave.cpp	imperfect	Input	
@@ -440,4 +440,4 @@ whp	Neo Geo	World Heroes Perfect	1995		snk/neogeo.cpp	good	Input
 wjammers	Neo Geo	Windjammers / Flying Power Disc	1994		snk/neogeo.cpp	good	Input	
 zedblade	Neo Geo	Zed Blade / Operation Ragnarok	1994		snk/neogeo.cpp	good	Input	
 zintrckb	Neo Geo	Zintrick / Oshidashi Zentrix (bootleg of CD version)	1996		snk/neogeo.cpp	good	Input	Wait at least four seconds after inserting a credit before starting.
-zupapa	Neo Geo	Zupapa!	2001		snk/neogeo.cpp	good	Audit only	Chip identities verified. The custom cartridge hardware is unsupported.
+zupapa	Neo Geo	Zupapa!	2001		snk/neogeo.cpp	good	Input	

@@ -587,7 +587,7 @@ mod tests {
         assert!(list("ddp2 all").contains("boot-only"));
         assert!(list("cave 2002-2003").contains("ket "));
         assert!(!list("cave 1995-1996").contains("ket "));
-        assert!(list("roms-only kof98").contains("kof98 "));
+        assert!(list("roms-only sailormn").contains("sailormn "));
     }
 
     #[test]

@@ -80,18 +80,24 @@ These sets do not work properly in MAME 0.289 and do here. `rmame games beyond-m
 
 ## Compatibility
 
-`rmame games playable` lists the **297 playable sets**, including four CPS-1 games. `rmame games` adds two sets that run in part and two motherboards. `rmame games all` adds everything else with its grade. The same grades are in the [442-set inventory](rmame-coverage.tsv), which the player reads at build time. Counts include revisions and clones.
+`rmame games playable` lists the **378 playable sets**, including four CPS-1 games. `rmame games` adds two sets that run in part and two motherboards. `rmame games all` adds everything else with its grade. The same grades are in the [442-set inventory](rmame-coverage.tsv), which the player reads at build time. Counts include revisions and clones.
 
 | Board | What was exercised | Limits |
 |---|---|---|
 | CPS-1 | `sf2`, `ffight`, `ghouls`, `1941` | Ghouls ’n Ghosts can spend about 24 seconds in startup tests. |
-| Neo Geo MVS | 197 sets responded to coin, Start and action. Last Hope accepts A to start. `neogeo` alone shows the empty-slot test grid. | 198 regular games out of 282 cartridges. 81 more support chip checks only, including `kof98`. The separate `kof98h` cartridge runs. The remaining three are development boards. |
+| Neo Geo MVS | 278 sets responded to coin, Start and action. Last Hope accepts A to start, and Jockey Grand Prix takes a bet with A. `neogeo` alone shows the empty-slot test grid. | 279 regular games out of 282 cartridges, including the 81 sets with [protected cartridges](#protected-neo-geo-cartridges). The remaining three are development boards. |
 | [CAVE 68000](cave.md) | 45 sets including nine medal sets and three-screen Poka Poka Satan | Cellage reached frame selection. The 26 other variants support chip checks only. |
 | [CAVE CV1000](cv1000-pgm.md) | All 29 sets responded to controls in opening play or selection. All produced audio and passed snapshot replay. | The `mmmbanc` touch and payout tests are specific to Rust. The reference comparison uses coin input alone. Later stages and exact slowdown remain unverified. |
 | [IGS PGM](cv1000-pgm.md#pgm) | 21 sets of Ketsui, Espgaluda and Dai-Ou-Jou reached stage one. Every compared frame matched MAME 0.289. `pgm` runs the motherboard BIOS and service menu. | The [companion chip is simulated](cv1000-pgm.md#the-companion-chip) because its ROM is undumped. Later stages remain unverified. 19 sets, including DoDonPachi II, run the separate BIOS only. Two bootlegs support chip checks only. |
 | CPS-2 | Synthetic tests only | Commercial play remains unverified. Progear has no game driver. |
 
 The inventory covers 282 Neo Geo sets and its BIOS, 72 CAVE 68000 sets, 29 CV1000 sets, 42 PGM releases and its BIOS, four CPS-1 games and eleven titles on other boards. The PGM total includes variants of DoDonPachi II, DoDonPachi III, Ketsui and Espgaluda even when the manufacturer field omits CAVE. The eleven remaining entries are on CPS-2, PGM2, Sega ST-V and PC hardware.
+
+### Protected Neo Geo cartridges
+
+Later Neo Geo cartridges, and the copies made of them, scramble their ROMs. Some also carry a chip that takes part while the game runs. The keys, patterns and chips are ported from MAME 0.289, whose authors are named in the [license note](../crates/rmame-neogeo/LICENSE-MAME). After unscrambling, the program, text, sprites, sound program and samples of all 81 sets have the same checksums as in MAME.
+
+Each set took the same inputs in both players for 3,600 frames, about one minute. Title and menu screens showed the same picture, apart from a few animated details. The sound had the same tones and nearly the same loudness, within 3 dB. Fights look right but take another course, as they do with unprotected games, because the exact timing differs slightly. Some games restart once during their power-on test. After that their introduction can run up to half a second earlier or later than in MAME, because the BIOS waits for the clock chip. Nobody has compared these sets with real cartridges, and later stages are untested.
 
 These checks compare input branches, video output, audio timing and save restoration. A response may occur in a menu. Full playthroughs, MVS linked cabinets, the timing of real payout devices and complete audio fidelity remain unverified. The Rust player never launches native MAME as a fallback. Use the [independent comparison harness](../tools/rmame-compare/README.md) to repeat the MAME 0.289 comparisons.
 

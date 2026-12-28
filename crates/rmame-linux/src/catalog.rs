@@ -14,7 +14,6 @@ pub(crate) fn machines() -> impl Iterator<Item = &'static MachineMetadata> {
     rmame_cps::CPS_MACHINES
         .iter()
         .chain(rmame_neogeo::NEOGEO_MACHINES)
-        .chain(rmame_neogeo::AUDIT_ONLY)
         .chain(rmame_cave::CAVE_MACHINES)
         .chain(rmame_cave::AUDIT_ONLY)
         .chain(rmame_cv1000::CV1000_MACHINES)
@@ -311,11 +310,10 @@ mod tests {
     fn grades_follow_what_the_boards_can_do() {
         for m in machines().filter(|m| !m.is_synthetic_demo) {
             let s = ROWS[m.short_name].support;
-            let audited = rmame_neogeo::AUDIT_ONLY
+            if rmame_cave::AUDIT_ONLY
                 .iter()
-                .chain(rmame_cave::AUDIT_ONLY)
-                .any(|x| x.short_name == m.short_name);
-            if audited {
+                .any(|x| x.short_name == m.short_name)
+            {
                 assert_eq!(s, Support::RomsOnly, "{}", m.short_name);
             }
             use rmame_pgm::PgmSupport as Pgm;

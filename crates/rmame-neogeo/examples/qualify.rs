@@ -47,6 +47,11 @@ fn pad(name: &str, n: usize, credit: usize, start: usize) -> ArcadeInput {
         p.buttons[1] = (credit + 40..credit + 46).contains(&n);
         p.buttons[3] = (start..start + 6).contains(&n);
     }
+    if name.starts_with("jockeygp") {
+        // The cabinet has no Start button. The first bet starts the game.
+        p.start = false;
+        p.buttons[0] |= (start..start + 6).contains(&n);
+    }
     if n > start + 65 {
         panel(name, n, &mut input);
     }
@@ -98,6 +103,10 @@ fn exercise(name: &str, loader: &RomSetLoader, dir: Option<&Path>) -> Result<Str
         "lasthope" => (0, 1315, 2560),
         "ghostlop" => (1240, 300, 3200),
         "zintrckb" => (1240, 260, 2560),
+        // A long lesson comes before the first round.
+        "pnyaa" | "pnyaaa" => (1240, 65, 7500),
+        "s1945p" => (1240, 65, 1900),
+        "kof10th" => (1240, 460, 3900),
         n if n.starts_with("vliner") => (1240, 100, 1650),
         _ => (1240, 65, 2560),
     };
@@ -134,7 +143,7 @@ fn exercise(name: &str, loader: &RomSetLoader, dir: Option<&Path>) -> Result<Str
                 control.p1.coin = false;
             } else {
                 control.p1.start = false;
-                if name == "lasthope" {
+                if name == "lasthope" || name.starts_with("jockeygp") {
                     control.p1.buttons[0] = false;
                 }
                 if name.starts_with("vliner") {
@@ -272,7 +281,7 @@ fn main() -> Result<(), Failure> {
             .filter(|m| {
                 !m.is_synthetic_demo
                     && !m.is_bios
-                    && !matches!(m.short_name, "kof98" | "dragonsh" | "mvstemp")
+                    && !matches!(m.short_name, "dragonsh" | "mvstemp")
             })
             .map(|m| m.short_name.to_owned())
             .collect();

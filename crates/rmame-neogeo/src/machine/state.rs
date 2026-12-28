@@ -6,11 +6,11 @@ use rmame_core::{CoreError, crc32_ieee};
 const MAGIC: &[u8] = b"RNEO0003";
 const LEGACY_MAGIC: &[u8] = b"RNEO0002";
 
-fn invalid(reason: &str) -> CoreError {
+pub(super) fn invalid(reason: &str) -> CoreError {
     CoreError::InvalidState(format!("Neo Geo: {reason}"))
 }
 
-fn read<const N: usize>(data: &mut &[u8]) -> Result<[u8; N], CoreError> {
+pub(super) fn read<const N: usize>(data: &mut &[u8]) -> Result<[u8; N], CoreError> {
     let (bytes, rest) = data
         .split_first_chunk()
         .ok_or_else(|| invalid("truncated state"))?;
@@ -18,7 +18,7 @@ fn read<const N: usize>(data: &mut &[u8]) -> Result<[u8; N], CoreError> {
     Ok(*bytes)
 }
 
-fn block(data: &mut &[u8], dst: &mut [u8]) -> Result<(), CoreError> {
+pub(super) fn block(data: &mut &[u8], dst: &mut [u8]) -> Result<(), CoreError> {
     let (bytes, rest) = data
         .split_at_checked(dst.len())
         .ok_or_else(|| invalid("truncated RAM"))?;
@@ -95,6 +95,9 @@ impl NeoGeoMachine {
         }
         if let Some(chip) = &b.sealed {
             out.extend(chip.save());
+        }
+        if let Some(chip) = &b.chip {
+            chip.save(&mut out);
         }
         self.m68k.save_state(&mut out);
         self.z80.save_state(&mut out);
@@ -220,10 +223,13 @@ impl NeoGeoMachine {
         {
             return Err(invalid("malformed cartridge latch"));
         }
+        if let Some(chip) = &mut b.chip {
+            chip.load(&mut data)?;
+        }
         if self.main_debt > 1024
             || self.audio_debt > 1024
-            || (b.p2_bank_offset > 0 && b.p2_bank_offset >= b.p_rom.len())
-            || b.p2_bank_offset & 0xfffff != 0
+            || (b.p2_bank_offset > 0 && b.p2_bank_offset >= b.bank_rom.len())
+            || (b.chip.is_none() && b.p2_bank_offset & 0xfffff != 0)
             || b.watchdog >= super::WATCHDOG_CLOCKS
             || b.prefetch_addr & !0x00ff_fffe != 0
             || b.vram_addr > 0x87ff

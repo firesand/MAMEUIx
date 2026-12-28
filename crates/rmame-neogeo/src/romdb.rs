@@ -1,9 +1,12 @@
+use crate::cartridge::{self, Roms};
 use crate::machine::NeoGeoMachine;
 use RomLoadMode::{Linear, Load16WordSwap};
 #[path = "catalog.rs"]
 mod catalog;
 pub use catalog::NEOGEO_MACHINES;
-use rmame_core::{CoreError, MachineMetadata, PlatformKind, RomEntry, RomLoadMode, RomSetLoader};
+use rmame_core::{
+    CoreError, LoadedRomSet, MachineMetadata, PlatformKind, RomEntry, RomLoadMode, RomSetLoader,
+};
 
 // Default four MVS system chips. Alternate panels and the dedicated
 // four-player and trackball cabinets use their own BIOS selections.
@@ -198,18 +201,10 @@ pub fn instantiate_neogeo_machine(
     if meta.is_synthetic_demo {
         return Ok(build_synthetic_neogeo_demo(meta));
     }
-    // The NGM-2420 board has its own program hardware. Its chip list
-    // supports -verifyroms only. Running it as a standard MVS cart is invalid.
-    if meta.short_name == "kof98" {
-        return Err(CoreError::UnsupportedMachine(
-            "kof98 (ROM audit only)".into(),
-        ));
-    }
     let mut romset = loader.load_verified(meta)?;
-    // Region boundaries follow the address lines, even with empty sockets.
-    // A handful of early cartridges route a subset of A to the B sample bus.
+    let cart = (!meta.is_bios).then(|| cartridge_roms(meta, &mut romset));
     let mut region = |name| romset.take_region(name).unwrap_or_default();
-    if meta.is_bios {
+    let Some(mut roms) = cart else {
         // Empty slot. All P-bus reads outside the BIOS return open bus.
         return Ok(NeoGeoMachine::new(
             meta,
@@ -224,7 +219,31 @@ pub fn instantiate_neogeo_machine(
             vec![],
             vec![],
         ));
+    };
+    if meta.short_name == "kog" {
+        // A jumper on the board answers here. It selects the English title.
+        roms.program[0xffffe..0x100000].copy_from_slice(&[0xff, 0x01]);
     }
+    Ok(NeoGeoMachine::new(
+        meta,
+        region("mainbios"),
+        roms.program,
+        region("fixedbios"),
+        roms.text,
+        region("zoomy"),
+        roms.sprites,
+        region("audiobios"),
+        roms.sound,
+        roms.samples,
+        roms.samples_b,
+    ))
+}
+
+/// The cartridge's own chips, in the order the machine reads them.
+pub(crate) fn cartridge_roms(meta: &MachineMetadata, romset: &mut LoadedRomSet) -> Roms {
+    // Region boundaries follow the address lines, even with empty sockets.
+    // A handful of early cartridges route a subset of A to the B sample bus.
+    let mut region = |name| romset.take_region(name).unwrap_or_default();
     let mut program = region("maincpu");
     program.resize(program.len().max(0x100000), 0);
     let mut fixed = region("fixed");
@@ -262,21 +281,24 @@ pub fn instantiate_neogeo_machine(
         // The text ROM is four times as large as the slot can address.
         "sbp" => fixed.truncate(0x20000),
         "shocktr2" => adpcma.resize(0x1000000, 0),
+        // The second program socket is empty on one of the two boards.
+        "jockeygp" => program.resize(0x200000, 0xff),
+        // The board can change its text tiles, and has room for twice as many.
+        "kof10th" => fixed.resize(0x40000, 0),
+        // The serializer stands where a third pair of sprite ROMs would be.
+        "ssideki" => sprites.resize(0x600000, 0),
         _ => {}
     }
-    Ok(NeoGeoMachine::new(
-        meta,
-        region("mainbios"),
+    let mut roms = Roms {
         program,
-        region("fixedbios"),
-        fixed,
-        region("zoomy"),
+        text: fixed,
         sprites,
-        region("audiobios"),
-        audio_program,
-        adpcma,
-        adpcmb,
-    ))
+        sound: audio_program,
+        samples: adpcma,
+        samples_b: adpcmb,
+    };
+    cartridge::unscramble(meta.short_name, &mut roms);
+    roms
 }
 
 #[cfg(test)]
@@ -321,6 +343,7 @@ mod tests {
     #[test]
     fn catalog_entries_have_distinct_names_and_verifiable_chips() {
         let mut names = std::collections::HashSet::new();
+        let mut without_text = Vec::new();
         for meta in NEOGEO_MACHINES {
             assert!(names.insert(meta.short_name.to_ascii_lowercase()));
             if meta.is_synthetic_demo {
@@ -343,12 +366,11 @@ mod tests {
                 "zoomy",
                 "maincpu",
                 "audiocpu",
-                "fixed",
                 "sprites",
             ] {
                 if matches!(
                     (meta.short_name, region),
-                    ("dragonsh", "audiocpu") | ("mvstemp", "fixed" | "sprites")
+                    ("dragonsh", "audiocpu") | ("mvstemp", "sprites")
                 ) {
                     continue;
                 }
@@ -358,37 +380,33 @@ mod tests {
                     meta.short_name
                 );
             }
+            if meta.roms.iter().all(|chip| chip.region != "fixed") {
+                without_text.push(meta.short_name);
+            }
         }
-    }
-
-    #[test]
-    fn system_and_audit_only_entries_are_not_cartridges() {
-        let loader = RomSetLoader::new(Vec::new());
-        assert!(find_neogeo_machine("neogeo").unwrap().is_bios);
-        assert!(matches!(
-            instantiate_neogeo_machine("kof98", &loader),
-            Err(CoreError::UnsupportedMachine(_))
-        ));
-        assert!(
-            crate::AUDIT_ONLY
-                .iter()
-                .all(|m| find_neogeo_machine(m.short_name).is_none())
+        // Boards with a CMC chip keep their text tiles in the sprite ROMs,
+        // `kof10th` writes its own, and `mvstemp` has an empty socket.
+        without_text.sort_unstable();
+        let expected = "\
+            bangbead ganryu garou garouh garouha jockeygp jockeygpa kof10th \
+            kof2000 kof2000n kof2001 kof2001h kof2002 kof2003 kof2003h kof99 \
+            kof99e kof99h kof99k kof99ka matrim matrimbl mslug3 mslug3a mslug3h \
+            mslug4 mslug4h mslug5 mslug5h mvstemp nitd pnyaa pnyaaa preisle2 rotd \
+            rotdh s1945p samsh5sp samsh5sph samsh5spho samsho5 samsho5a samsho5h \
+            sengoku3 sengoku3a svc zupapa";
+        assert_eq!(
+            without_text,
+            expected.split_whitespace().collect::<Vec<_>>()
         );
     }
 
     #[test]
     fn arbitrary_zip_is_not_a_cartridge() {
         let loader = RomSetLoader::new(Vec::new());
+        assert!(find_neogeo_machine("neogeo").unwrap().is_bios);
         assert!(matches!(
             instantiate_neogeo_machine("arbitrary", &loader),
             Err(CoreError::UnsupportedMachine(_))
         ));
-        assert!(
-            find_neogeo_machine("kof98")
-                .unwrap()
-                .roms
-                .iter()
-                .any(|r| r.region == "maincpu")
-        );
     }
 }

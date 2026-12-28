@@ -1,10 +1,13 @@
+mod chip;
 mod controls;
+use chip::{Chip, Wrote};
 use controls::Panel;
 mod rtc;
 mod sealed;
 mod state;
+use crate::cartridge::text_banks;
 use crate::video::{
-    NEOGEO_HEIGHT, NEOGEO_WIDTH, neogeo_color_to_rgba_shadow, render_neogeo_scanline,
+    NEOGEO_HEIGHT, NEOGEO_WIDTH, TextBanks, neogeo_color_to_rgba_shadow, render_neogeo_scanline,
 };
 use rmame_core::{
     AUDIO_SAMPLE_RATE, ArcadeInput, ClockDivider, CoreError, Machine, MachineMetadata,
@@ -35,10 +38,15 @@ struct NeoGeoBus {
     ctrl_select: u8,
     counters: [u8; 2],
     bios_rom: Arc<[u8]>,
-    /// Cartridge `P` ROM: `[0x000000..0x0FFFFF]` = fixed P1, `[0x100000..]` = P2 1MB banks `0, 1, ...`
+    /// The fixed program at address zero, up to where a chip takes part in it.
     p_rom: Arc<[u8]>,
+    /// The whole cartridge program: the fixed MiB, then the banks.
+    bank_rom: Arc<[u8]>,
     p2_bank_offset: usize,
     sealed: Option<Sealed>,
+    chip: Option<Chip>,
+    /// Reads from here to $2fffff go to `chip` first.
+    chip_from: usize,
     watchdog: u32,
     prefetch_addr: u32,
     use_bios_vectors: bool,
@@ -72,6 +80,7 @@ struct NeoGeoBus {
     // GFX ROMs
     sfix_rom: Arc<[u8]>,
     cart_s_rom: Arc<[u8]>,
+    text_banks: TextBanks,
     lo_rom: Arc<[u8]>,
     c_rom: Arc<[u8]>,
 
@@ -95,7 +104,62 @@ struct NeoGeoBus {
 impl NeoGeoBus {
     #[cold]
     fn beyond_program(&mut self, addr: usize) -> u8 {
+        if let Some(chip) = &self.chip {
+            return chip.low(addr, &self.bank_rom);
+        }
         self.sealed.as_mut().map_or(0xff, |chip| chip.read(addr))
+    }
+
+    /// The vectors and the cartridge header.
+    fn read_header(&self, a: usize) -> u8 {
+        if a < 0x80 && self.use_bios_vectors && a < self.bios_rom.len() {
+            return self.bios_rom[a];
+        }
+        if let (0x100..=0x103, Some(chip)) = (a, &self.chip)
+            && let Some(words) = chip.cover()
+        {
+            return words[a - 0x100];
+        }
+        self.p_rom.get(a).copied().unwrap_or(0xff)
+    }
+
+    fn read_bank(&self, a: usize) -> u8 {
+        let at = self.p2_bank_offset + (a & 0xfffff);
+        match (self.bank_rom.get(at), self.bank_rom.len()) {
+            (Some(&byte), _) => byte,
+            (_, 0) => 0xff,
+            (_, len) => self.bank_rom[at % len],
+        }
+    }
+
+    #[cold]
+    fn read_chip(&mut self, a: usize) -> u16 {
+        let chip = self.chip.as_mut();
+        chip.and_then(|c| c.read(a & 0xffffe, &self.bank_rom, &self.work_ram))
+            .unwrap_or_else(|| u16::from_be_bytes([a & !1, a | 1].map(|a| self.read_bank(a))))
+    }
+
+    /// The bank latch most cartridges have.
+    fn write_bank(&mut self, bank: usize) {
+        if self.bank_rom.len() > 0x100000 {
+            let next = (1 + bank) * 0x100000;
+            self.p2_bank_offset = if next < self.bank_rom.len() {
+                next
+            } else {
+                0x100000
+            };
+        }
+    }
+
+    /// False if the write is not for the chip.
+    fn write_chip(&mut self, a: usize, word: u16, mask: u16) -> bool {
+        let chip = self.chip.as_mut();
+        match chip.map_or(Wrote::Nothing, |c| c.write(a & 0xffffe, word, mask)) {
+            Wrote::Nothing => return false,
+            Wrote::Taken => {}
+            Wrote::Bank(at) => self.p2_bank_offset = at % self.bank_rom.len(),
+        }
+        true
     }
 
     #[inline]
@@ -309,14 +373,8 @@ impl Bus68k for NeoGeoBus {
     fn read_u8(&mut self, addr: u32) -> u8 {
         let a = (addr & 0x00FF_FFFF) as usize;
         match a {
-            0x000000..=0x00007F => {
-                if self.use_bios_vectors && a < self.bios_rom.len() {
-                    self.bios_rom[a]
-                } else {
-                    self.p_rom.get(a).copied().unwrap_or(0xFF)
-                }
-            }
-            0x000080..=0x0FFFFF => match self.p_rom.get(a) {
+            0x000000..=0x0001FF => self.read_header(a),
+            0x000200..=0x0FFFFF => match self.p_rom.get(a) {
                 Some(&byte) => byte,
                 None => self.beyond_program(a),
             },
@@ -336,14 +394,8 @@ impl Bus68k for NeoGeoBus {
                     3
                 }
             }
-            0x200000..=0x2FFFFF => {
-                let off = self.p2_bank_offset + (a - 0x200000);
-                if !self.p_rom.is_empty() {
-                    self.p_rom[off % self.p_rom.len()]
-                } else {
-                    0xFF
-                }
-            }
+            0x200000..=0x2FFFFF if a >= self.chip_from => self.read_chip(a).to_be_bytes()[a & 1],
+            0x200000..=0x2FFFFF => self.read_bank(a),
             0x300000..=0x31ffff => match a & 0x81 {
                 0 => self.port(0),
                 1 => !(self.input.dip_switches[0] | self.panel.switches()),
@@ -370,6 +422,9 @@ impl Bus68k for NeoGeoBus {
             // remains visible. Peek only in program/RAM, never reenter I/O.
             0x360000..=0x37ffff | 0x3a0000..=0x3fffff | 0xe00000..=0xffffff => {
                 match self.prefetch_addr {
+                    p if (self.chip_from..0x300000).contains(&(p as usize)) => {
+                        self.read_bank(p as usize | a & 1)
+                    }
                     0..=0x2ffffe | 0xc00000..=0xdffffe => {
                         self.read_u8(self.prefetch_addr | (addr & 1))
                     }
@@ -400,9 +455,24 @@ impl Bus68k for NeoGeoBus {
 
     fn read_u16(&mut self, addr: u32) -> u16 {
         let a = (addr & 0x00FF_FFFE) as usize;
+        // Most reads are instructions, constants and work RAM.
+        let word = match a {
+            0x200..=0xffffe => self.p_rom.get(a..a + 2),
+            0x100000..=0x1ffffe => self.work_ram.get(a & 0xfffe..(a & 0xfffe) + 2),
+            0x200000..=0x2ffffe if a < self.chip_from && self.cart_ram.is_empty() => {
+                let at = self.p2_bank_offset + (a & 0xffffe);
+                self.bank_rom.get(at..at + 2)
+            }
+            0xc00000..=0xcffffe => self.bios_rom.get(a & 0xffffe..(a & 0xffffe) + 2),
+            _ => None,
+        };
+        if let Some(&[high, low]) = word {
+            return u16::from_be_bytes([high, low]);
+        }
         match a {
             0x3c0000..=0x3dfffe => self.read_lspc(a),
             0x400000..=0x7FFFFE => self.palette_raw[self.pal_bank][(a & 0x1FFE) >> 1],
+            0x200000..=0x2ffffe if a >= self.chip_from => self.read_chip(a),
             _ => {
                 let hi = self.read_u8(a as u32) as u16;
                 let lo = self.read_u8((a + 1) as u32) as u16;
@@ -418,16 +488,14 @@ impl Bus68k for NeoGeoBus {
                 self.work_ram[a & 0xFFFF] = val;
             }
             0x200000..=0x201fff if !self.cart_ram.is_empty() => self.cart_ram[a - 0x200000] = val,
-            0x2FFFF0..=0x2FFFFF => {
-                if self.p_rom.len() > 0x100000 {
-                    let next = (1 + usize::from(val & 7)) * 0x100000;
-                    self.p2_bank_offset = if next < self.p_rom.len() {
-                        next
-                    } else {
-                        0x100000
-                    };
-                }
-            }
+            0x200000..=0x2fffff
+                if self.chip.is_some()
+                    && self.write_chip(
+                        a,
+                        u16::from_be_bytes([val; 2]),
+                        0xff00 >> (8 * (a & 1)),
+                    ) => {}
+            0x2FFFF0..=0x2FFFFF => self.write_bank((val & 7).into()),
             0x300000..=0x31ffff if a & 1 != 0 => self.watchdog = 0,
             0x320000..=0x33ffff if a & 1 == 0 => {
                 self.sound_cmd_latch = val;
@@ -474,8 +542,9 @@ impl Bus68k for NeoGeoBus {
                 self.work_ram[off] = hi;
                 self.work_ram[off + 1] = lo;
             }
+            0x200000..=0x2ffffe if self.chip.is_some() && self.write_chip(a, val, 0xffff) => {}
             0x2FFFF0..=0x2FFFFE => {
-                self.write_u8((a + 1) as u32, (val & 0xFF) as u8);
+                self.write_bank((val & 7).into());
             }
             0x320000 => {
                 // High byte at 0x320000 is sound command
@@ -648,6 +717,9 @@ impl NeoGeoMachine {
         if let Some(chip) = &mut b.sealed {
             chip.reset();
         }
+        if let Some(chip) = &mut b.chip {
+            chip.reset();
+        }
         b.ym2610.reset();
         self.z80.reset();
         self.m68k.reset(b);
@@ -723,13 +795,26 @@ impl NeoGeoMachine {
         adpcm_a_rom: Vec<u8>,
         adpcm_b_rom: Vec<u8>,
     ) -> Self {
+        let chip = Chip::fit(meta.short_name, &cart_s_rom);
+        let sealed = Sealed::fit(meta.short_name, &mut p_rom);
+        let bank_rom: Arc<[u8]> = p_rom.into();
+        let plain = chip.as_ref().map_or(0x100000, Chip::plain_program);
         let bus = NeoGeoBus {
             panel: Panel::for_game(meta.short_name),
             ctrl_select: 0,
             counters: [0; 2],
             bios_rom: bios_rom.into(),
-            sealed: Sealed::fit(meta.short_name, &mut p_rom),
-            p_rom: p_rom.into(),
+            sealed,
+            chip_from: chip
+                .as_ref()
+                .map_or(0x300000, |c| 0x200000 + c.reads_from()),
+            chip,
+            p_rom: if plain < 0x100000 {
+                bank_rom[..plain].into()
+            } else {
+                bank_rom.clone()
+            },
+            bank_rom,
             p2_bank_offset: 0x100000,
             watchdog: 0,
             prefetch_addr: 0,
@@ -740,7 +825,10 @@ impl NeoGeoMachine {
             shadow: false,
             work_ram: vec![0; 0x10000],
             backup_sram: vec![0; 0x10000],
-            cart_ram: if Panel::for_game(meta.short_name) == Panel::Vliner {
+            cart_ram: if matches!(
+                Panel::for_game(meta.short_name),
+                Panel::Vliner | Panel::Jockey
+            ) {
                 vec![0; 0x2000]
             } else {
                 Vec::new()
@@ -761,6 +849,7 @@ impl NeoGeoMachine {
             irq_pending_mask: 0,
             sfix_rom: sfix_rom.into(),
             cart_s_rom: cart_s_rom.into(),
+            text_banks: text_banks(meta.short_name),
             lo_rom: lo_rom.into(),
             c_rom: c_rom.into(),
             input: ArcadeInput::default(),
@@ -805,7 +894,7 @@ impl Machine for NeoGeoMachine {
         self.bus.prefetch_addr = 0;
         self.bus.use_bios_vectors = !self.bus.bios_rom.is_empty();
         self.bus.use_bios_sfix = !self.bus.sfix_rom.is_empty();
-        self.bus.p2_bank_offset = if self.bus.p_rom.len() > 0x100000 {
+        self.bus.p2_bank_offset = if self.bus.bank_rom.len() > 0x100000 {
             0x100000
         } else {
             0
@@ -846,6 +935,7 @@ impl Machine for NeoGeoMachine {
         if let Some(chip) = &mut self.bus.sealed {
             chip.reset();
         }
+        self.bus.chip = Chip::fit(self.meta.short_name, &self.bus.cart_s_rom);
         self.bus.ym2610.reset();
         self.z80_div.reset();
         self.audio_div.reset();
@@ -881,10 +971,11 @@ impl Machine for NeoGeoMachine {
             }
 
             let b = &self.bus;
-            let fixed = if b.use_bios_sfix || b.cart_s_rom.is_empty() {
-                &b.sfix_rom
+            let (fixed, banks) = if b.use_bios_sfix || b.cart_s_rom.is_empty() {
+                (&b.sfix_rom[..], TextBanks::One)
             } else {
-                &b.cart_s_rom
+                let written = b.chip.as_ref().and_then(Chip::text);
+                (written.unwrap_or(&b.cart_s_rom), b.text_banks)
             };
             render_neogeo_scanline(
                 line,
@@ -892,6 +983,7 @@ impl Machine for NeoGeoMachine {
                 &b.palette_rgba[b.pal_bank],
                 &b.c_rom,
                 fixed,
+                banks,
                 &b.lo_rom,
                 b.auto_anim_counter,
                 b.auto_anim_disabled,
