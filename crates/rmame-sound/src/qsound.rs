@@ -239,6 +239,8 @@ mod tests {
         for slot in [0x60, 0x68, 0x70, 0x78] {
             ym.write(0, slot);
             ym.write(1, 0x00); // TL = 0
+            ym.write(0, slot + 0x20);
+            ym.write(1, 0x1F); // AR = 31
         }
         ym.write(0, 0x08);
         ym.write(1, 0x78); // Key-on ch 0 all 4 ops

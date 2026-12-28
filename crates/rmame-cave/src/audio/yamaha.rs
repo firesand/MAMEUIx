@@ -126,10 +126,15 @@ impl Yamaha {
                 let mut mix = 0;
                 for _ in 0..*rate {
                     let (combined, ssg) = core.generate_sample();
-                    let fm = i32::from(combined) - i32::from(ssg);
-                    mix += fm * gain + i32::from(ssg) * 2;
+                    // The OPNB drops the lowest bit of the FM sum. The OPN keeps
+                    // it, and its converter clips at 16 bits.
+                    let fm = (i32::from(combined) - i32::from(ssg)) * 2;
+                    let fm = fm.clamp(-0x8000, 0x7fff);
+                    // The OPNB core mixes its three SSG channels at 2/3 x 6/7.
+                    // This board takes each of them at 1/5, or 7/20 of that mix.
+                    mix += fm * gain * 2 + i32::from(ssg) * 7;
                 }
-                mix / (10 * i32::from(*rate))
+                mix / (20 * i32::from(*rate))
             }
         }
     }
@@ -202,6 +207,33 @@ mod tests {
             assert!(!chip.tick(busy));
             assert_eq!(chip.read(port), 0);
         }
+    }
+
+    #[test]
+    fn opn_parts_reach_the_speaker_at_the_board_levels() {
+        let rms = |writes: &[(u8, u8)]| {
+            let mut chip = Yamaha::new(true);
+            for &(reg, value) in writes {
+                write(&mut chip, reg, value);
+            }
+            // The mean of the SSG settles within the first half second.
+            let heard = (0..48_000).map(|_| chip.sample(8)).skip(24_000);
+            (heard.map(|v| f64::from(v).powi(2)).sum::<f64>() / 24_000.0).sqrt()
+        };
+        // One square wave of 500 Hz. The chip's loudest step is 16382.
+        let ssg = rms(&[(0, 250), (7, 0x3e), (8, 15)]) / (16382.0 / 2.0);
+        assert!((ssg - 0.2).abs() < 0.004, "{ssg}");
+        // One operator at full level is a sine wave over 14 bits.
+        let fm = rms(&[
+            (0x3c, 1),
+            (0x4c, 0),
+            (0x5c, 31),
+            (0xa4, 0x23),
+            (0xa0, 0x40),
+            (0xb0, 7),
+            (0x28, 0x80),
+        ]) / (8191.0 / 2f64.sqrt());
+        assert!((fm - 0.8).abs() < 0.008, "{fm}");
     }
 
     #[test]

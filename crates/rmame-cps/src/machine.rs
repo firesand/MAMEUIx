@@ -704,8 +704,10 @@ impl CpsMachine {
                 } else {
                     let (left, right) = self.bus.ym2151.generate_sample();
                     let pcm = self.bus.oki6295.generate_sample();
-                    // The YM outputs and OKI share one speaker on the CPS-1.
-                    let mono = ((i32::from(left) + i32::from(right)) / 2 + i32::from(pcm))
+                    // The YM outputs and OKI share one speaker on the CPS-1, at 0.35
+                    // for each side of the YM to 0.30 for the OKI. A full OKI voice
+                    // is a quarter of full scale here, so the YM is scaled to that.
+                    let mono = ((i32::from(left) + i32::from(right)) * 7 / 24 + i32::from(pcm))
                         .clamp(i16::MIN as i32, i16::MAX as i32)
                         as i16;
                     self.audio_buf.extend([mono, mono]);
@@ -912,6 +914,38 @@ mod tests {
         }
         assert_eq!(m.audio_buf.len() / 2, 100_608);
         assert!(m.audio_buf.as_chunks::<2>().0.iter().all(|p| p[0] == p[1]));
+    }
+
+    #[test]
+    fn music_and_voices_reach_the_speaker_at_the_board_balance() {
+        // One phrase that climbs to the top of the 12 bits and stays there.
+        let mut samples = vec![0x77; 0x4_0000];
+        samples[8..14].copy_from_slice(&[0, 4, 0, 3, 0xff, 0xff]);
+        let play = |music: bool| {
+            let mut m = demo();
+            // Only the sound chips are of interest, so the Z80 sees NOPs.
+            m.bus.z80_rom = vec![0; 0x1_0000].into();
+            m.bus.oki6295 = Oki6295::new(samples.clone(), 1_000_000, true, AUDIO_SAMPLE_RATE);
+            if music {
+                // One operator at full level on both sides.
+                for (reg, value) in [(0x20, 0xc7), (0x28, 0x4a), (0x40, 1), (0x80, 31), (8, 8)] {
+                    m.bus.ym2151.write(0, reg);
+                    m.bus.ym2151.write(1, value);
+                }
+            } else {
+                m.bus.oki6295.write_command(0x81);
+                m.bus.oki6295.write_command(0x10);
+            }
+            for _ in 0..12 {
+                m.run_frame(&ArcadeInput::default());
+            }
+            let late = &m.audio_buf[m.audio_buf.len() / 2..];
+            f64::from(*late.iter().max().unwrap())
+        };
+        // Of each chip's own full scale, times the two sides and gains of the board.
+        let (music, voice) = (8188.0 / 32768.0 * 2.0 * 0.35, 2047.0 / 2048.0 * 0.30);
+        let balance = play(true) / play(false);
+        assert!((balance / (music / voice) - 1.0).abs() < 0.01, "{balance}");
     }
 
     #[test]
