@@ -6028,6 +6028,8 @@ fn t2_f18_04_legacy_game_properties_and_advanced_settings_no_partialeq_drift() {
         &[("pacman", &[("pacman.6e", b"ROM")])],
     );
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     env.write_config_toml(&FixtureFactory::toml_table_to_string(&cfg))
         .expect("write config");
 
@@ -6058,51 +6060,48 @@ fn t2_f18_04_legacy_game_properties_and_advanced_settings_no_partialeq_drift() {
         prop_diff > 300,
         "Properties dialog must render visibly, prop_diff={prop_diff}"
     );
-    // Close Properties dialog cleanly without saving [game_properties.pacman]:
-    // Try Escape first; if still open, click RomInfoDialog Close (360, 622) in M3,
-    // or in M4 (B13 rewires toolbar Properties to GamePropertiesDialog, where OK is
-    // leftmost and Cancel is to its right) click Cancel (~402, 652).
+    // Cancel must close it without saving [game_properties.pacman].
     driver
-        .send_keys(wid, &["Escape"])
-        .expect("try Escape on Properties");
-    thread::sleep(Duration::from_millis(150));
-    let after_esc = driver
+        .click_at(wid, 426, 668)
+        .expect("click Cancel in Properties");
+    thread::sleep(Duration::from_millis(300));
+    let prop_closed = driver
         .capture_window_rgba(wid)
-        .expect("capture after Escape");
-    if image_rect_diff_count(&before_prop, &after_esc, 350, 150, 500, 420, 15) > 200 {
-        driver
-            .click_at(wid, 360, 622)
-            .expect("click Close in RomInfoDialog");
-        thread::sleep(Duration::from_millis(200));
-        let after_close = driver
-            .capture_window_rgba(wid)
-            .expect("capture after Close");
-        if image_rect_diff_count(&before_prop, &after_close, 350, 150, 500, 420, 15) > 200 {
-            driver
-                .click_at(wid, 402, 652)
-                .expect("click Cancel (right of OK) in M4 GamePropertiesDialog");
-            thread::sleep(Duration::from_millis(200));
-        }
-    }
+        .expect("capture after Properties Cancel");
+    let left = image_rect_diff_count(&before_prop, &prop_closed, 350, 150, 500, 420, 15);
+    assert!(left < 200, "Cancel must close Properties, left={left}");
 
     // Open Options -> Advanced MAME Settings -> Advanced MAME Settings and click Cancel
     driver.click_at(wid, 130, 20).expect("Options");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(wid, 170, 78)
+        .click_at(wid, 190, 102)
         .expect("open Advanced MAME Settings submenu");
     thread::sleep(Duration::from_millis(250));
     driver
         .click_at(wid, 430, 102)
         .expect("click Advanced MAME Settings");
-    thread::sleep(Duration::from_millis(350));
+    thread::sleep(Duration::from_millis(400));
     let shot_adv = driver
         .capture_window_rgba(wid)
         .expect("capture Advanced MAME Settings");
+    let adv_diff = image_rect_diff_count(&prop_closed, &shot_adv, 350, 150, 500, 420, 15);
+    assert!(
+        adv_diff > 300,
+        "Advanced MAME Settings must open, adv_diff={adv_diff}"
+    );
     driver
-        .click_at(wid, 1075, 795)
+        .click_at(wid, 1002, 795)
         .expect("click Advanced Cancel");
-    thread::sleep(Duration::from_millis(200));
+    thread::sleep(Duration::from_millis(300));
+    let adv_closed = driver
+        .capture_window_rgba(wid)
+        .expect("capture after Advanced Cancel");
+    let left = image_rect_diff_count(&prop_closed, &adv_closed, 350, 150, 500, 420, 15);
+    assert!(
+        left < 200,
+        "Cancel must close Advanced MAME Settings, left={left}"
+    );
     let res = wait_close_gracefully(&driver, wid, managed);
 
     assert!(image_is_non_uniform(&shot_adv));
