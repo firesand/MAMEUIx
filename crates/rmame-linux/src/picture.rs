@@ -367,6 +367,10 @@ mod tests {
 
     /// Rendering needs some graphics driver, if only a software one.
     fn draw(look: Picture, pixels: &[u8], size: (u32, u32), to: (u32, u32)) -> Option<Vec<u8>> {
+        // Starting Vulkan while another thread shuts it down crashes in its
+        // loader, so tests draw one at a time. The player starts it only once.
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         match render(look, false, pixels, size, to) {
             Err(e) if e.to_string() == "No graphics driver" => {
                 eprintln!("skipped: {e}");
