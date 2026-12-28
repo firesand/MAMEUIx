@@ -171,3 +171,67 @@ fn nested_nmi_preserves_iff2_and_allows_the_next_timer_irq() {
     assert_eq!(cpu.step(&mut bus), 13);
     assert_eq!(cpu.pc, 0x38);
 }
+
+#[test]
+fn port_access_names_the_clock_of_every_port_instruction() {
+    struct Clocked(TestBus, u32);
+    impl BusZ80 for Clocked {
+        fn read_mem(&mut self, addr: u16) -> u8 {
+            self.0.read_mem(addr)
+        }
+        fn write_mem(&mut self, addr: u16, val: u8) {
+            self.0.write_mem(addr, val);
+        }
+        fn read_io(&mut self, port: u16) -> u8 {
+            self.1 += 1;
+            self.0.read_io(port)
+        }
+        fn write_io(&mut self, port: u16, val: u8) {
+            self.1 += 1;
+            self.0.write_io(port, val);
+        }
+    }
+    // Whatever touches a port must be announced, and nothing else may be.
+    let prefixes = [None, Some(0xed), Some(0xcb), Some(0xdd), Some(0xfd)];
+    for prefix in prefixes {
+        for op in 0..=255 {
+            if prefix.is_none() && matches!(op, 0xcb | 0xdd | 0xed | 0xfd) {
+                continue;
+            }
+            let mut bus = Clocked(TestBus::new(), 0);
+            let at = usize::from(prefix.is_some());
+            bus.0.ram[0] = prefix.unwrap_or(op);
+            bus.0.ram[at] = op;
+            let mut cpu = Z80::new();
+            cpu.reset();
+            let clock = cpu.port_access(&mut bus);
+            let clocks = cpu.execute(&mut bus);
+            assert_eq!(clock.is_some(), bus.1 == 1, "{prefix:02x?} {op:02x}");
+            if let Some(clock) = clock {
+                // The port cycle takes four clocks and starts at least that
+                // long before the end.
+                assert!(clock + 4 <= clocks, "{prefix:02x?} {op:02x}");
+            }
+        }
+    }
+    let mut bus = TestBus::new();
+    let mut cpu = Z80::new();
+    cpu.reset();
+    for (op, clock) in [
+        (&[0xd3, 0][..], 7),
+        (&[0xdb, 0], 7),
+        (&[0xed, 0x78], 8),
+        (&[0xed, 0x79], 8),
+        (&[0xed, 0xb2], 9),
+        (&[0xed, 0xb3], 12),
+    ] {
+        bus.ram[..op.len()].copy_from_slice(op);
+        assert_eq!(cpu.port_access(&mut bus), Some(clock), "{op:02x?}");
+    }
+    // An interrupt or HALT comes first.
+    cpu.nmi_pending = true;
+    assert_eq!(cpu.port_access(&mut bus), None);
+    cpu.nmi_pending = false;
+    cpu.halted = true;
+    assert_eq!(cpu.port_access(&mut bus), None);
+}

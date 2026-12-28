@@ -552,3 +552,135 @@ fn loops_that_do_anything_run_in_full() {
         assert_eq!(slow, fast);
     }
 }
+
+/// A board that answers interrupts with VPA.
+struct VpaBus(FlatBus);
+
+impl Bus68k for VpaBus {
+    const AUTOVECTORS_WAIT_FOR_E: bool = true;
+
+    fn current_ipl(&self) -> Option<u8> {
+        self.0.current_ipl()
+    }
+    fn acknowledge_interrupt(&mut self, level: u8) {
+        self.0.acknowledge_interrupt(level);
+    }
+    fn read_u8(&mut self, addr: u32) -> u8 {
+        self.0.read_u8(addr)
+    }
+    fn read_u16(&mut self, addr: u32) -> u16 {
+        self.0.read_u16(addr)
+    }
+    fn write_u8(&mut self, addr: u32, val: u8) {
+        self.0.write_u8(addr, val);
+    }
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        self.0.write_u16(addr, val);
+    }
+}
+
+#[test]
+fn autovectors_wait_for_the_e_clock_where_the_board_uses_it() {
+    // Clocks for each position in the ten clocks of E, from MAME 0.289.
+    let expected = [55, 54, 53, 52, 51, 50, 49, 58, 57, 56];
+    for (phase, clocks) in expected.into_iter().enumerate() {
+        let start = || {
+            let (mut cpu, mut bus) = boot_program(&[0x4e71]);
+            bus.write_words(0x70, &[0, 0x800]);
+            cpu.sr = 0x2000;
+            cpu.total_cycles = 1230 + phase as u64;
+            bus.line = Some(4);
+            (cpu, bus)
+        };
+        let (mut cpu, bus) = start();
+        let mut bus = VpaBus(bus);
+        assert_eq!(cpu.step(&mut bus), clocks, "phase {phase}");
+        assert_eq!((cpu.pc, &bus.0.ack[..]), (0x800, &[4][..]));
+        // Other boards keep the plain figure.
+        let (mut cpu, mut bus) = start();
+        assert_eq!(cpu.step(&mut bus), 44);
+    }
+}
+
+#[test]
+fn an_interrupt_after_the_decision_waits_for_one_more_instruction() {
+    // MULU D1,D0 with two bits set: 42 clocks, 38 of them after the fetch.
+    for (left, entered) in [(39, true), (38, true), (37, false), (0, false)] {
+        let (mut cpu, mut bus) = boot_program(&[0xc0c1, 0x7001, 0x7002]);
+        bus.write_words(0x70, &[0, 0x800]);
+        cpu.sr = 0x2000;
+        cpu.d[1] = 3;
+        assert_eq!(cpu.step(&mut bus), 42);
+        bus.line = Some(4);
+        cpu.interrupt_requested(left);
+        // A state saved in between must remember that the request was late.
+        let mut saved = Vec::new();
+        cpu.save_state(&mut saved);
+        let mut restored = M68k::new();
+        restored.load_state(&mut &saved[..]).unwrap();
+        for mut cpu in [cpu, restored] {
+            bus.line = Some(4);
+            cpu.step(&mut bus);
+            assert_eq!(cpu.pc, if entered { 0x800 } else { 0x404 }, "{left}");
+            if !entered {
+                // It waits for that instruction only.
+                cpu.step(&mut bus);
+                assert_eq!((cpu.pc, cpu.d[0]), (0x800, 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stopped_processor_takes_every_interrupt_at_once() {
+    let (mut cpu, mut bus) = boot_program(&[0x4e72, 0x2000]);
+    bus.write_words(0x70, &[0, 0x800]);
+    cpu.step(&mut bus);
+    bus.line = Some(4);
+    cpu.interrupt_requested(0);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x800);
+}
+
+#[test]
+fn interrupts_are_decided_where_the_microcode_of_mame_decides() {
+    // Instruction, its clocks here, and the clocks left after its last bus
+    // cycle begins, taken from the microcode listing of MAME 0.289.
+    for (op, clocks, after) in [
+        (0x4e71, 4, 4),   // NOP
+        (0x4840, 4, 4),   // SWAP D0
+        (0x3210, 8, 4),   // MOVE.W (A0),D1
+        (0x4e75, 16, 4),  // RTS
+        (0x6702, 10, 4),  // BEQ taken
+        (0x6602, 8, 8),   // BNE not taken
+        (0x41f0, 12, 6),  // LEA 0(A0,D0),A0
+        (0x4e40, 34, 6),  // TRAP #0
+        (0x4280, 6, 2),   // CLR.L D0
+        (0x40c0, 6, 2),   // MOVE SR,D0
+        (0x50c0, 6, 2),   // ST D0
+        (0x51c0, 4, 4),   // SF D0
+        (0x5282, 8, 4),   // ADDQ.L #1,D2
+        (0xb280, 6, 2),   // CMP.L D0,D1
+        (0xd080, 8, 4),   // ADD.L D0,D0
+        (0xd090, 14, 2),  // ADD.L (A0),D0
+        (0xc141, 6, 2),   // EXG D0,D1
+        (0x0800, 10, 2),  // BTST #0,D0
+        (0x0100, 6, 2),   // BTST D0,D0
+        (0x0280, 16, 4),  // ANDI.L #0,D0
+        (0x0c80, 14, 2),  // CMPI.L #0,D0
+        (0xe188, 24, 20), // LSL.L #8,D0
+        (0xc0c1, 38, 34), // MULU D1,D0
+        (0xc0d0, 42, 34), // MULU (A0),D0
+    ] {
+        let (mut cpu, mut bus) = boot_program(&[op, 0, 0]);
+        cpu.a[0] = 0x2000;
+        // BEQ is taken and the products are zero.
+        cpu.sr |= FLAG_Z;
+        assert_eq!(cpu.step(&mut bus), clocks, "{op:04x}");
+        assert_eq!(
+            crate::decision::after_decision(op, clocks),
+            after,
+            "{op:04x}"
+        );
+    }
+}

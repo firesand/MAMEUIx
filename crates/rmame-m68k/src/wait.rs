@@ -52,6 +52,8 @@ struct Watched<'a, B> {
 }
 
 impl<B: Bus68k> Bus68k for Watched<'_, B> {
+    const AUTOVECTORS_WAIT_FOR_E: bool = B::AUTOVECTORS_WAIT_FOR_E;
+
     fn read_u8(&mut self, addr: u32) -> u8 {
         self.quiet &= self.bus.steady(addr);
         self.bus.read_u8(addr)

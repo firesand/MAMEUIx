@@ -1,4 +1,5 @@
 mod alignment;
+mod decision;
 mod ea;
 mod ops;
 #[cfg(test)]
@@ -7,6 +8,10 @@ mod wait;
 
 /// 24-bit external address bus interface for the Motorola MC68000.
 pub trait Bus68k {
+    /// Whether an interrupt acknowledge waits for the E clock, as it does on
+    /// a board that answers with VPA so that the processor makes the vector.
+    const AUTOVECTORS_WAIT_FOR_E: bool = false;
+
     fn read_u8(&mut self, addr: u32) -> u8;
     fn read_u16(&mut self, addr: u32) -> u16;
     fn read_u32(&mut self, addr: u32) -> u32 {
@@ -153,6 +158,10 @@ pub struct M68k {
     pub pending_ipl: u8,
     prev_ipl: u8,
     nmi_latched: bool,
+    /// An interrupt came too late for the instruction now ending.
+    late: bool,
+    /// The last instruction and its clocks.
+    last: (u16, u32),
     pub total_cycles: u64,
     wait: wait::Wait,
 }
@@ -177,6 +186,8 @@ impl M68k {
             pending_ipl: 0,
             prev_ipl: 0,
             nmi_latched: false,
+            late: false,
+            last: (0, 0),
             total_cycles: 0,
             wait: Default::default(),
         }
@@ -193,6 +204,7 @@ impl M68k {
         self.pc = bus.read_u32(4);
         self.stopped = false;
         self.halted = false;
+        self.late = false;
         self.pending_ipl = 0;
         self.prev_ipl = 0;
         self.nmi_latched = false;
@@ -347,22 +359,53 @@ impl M68k {
         self.pc = bus.read_u32((vector * 4) & 0x00FF_FFFF);
     }
 
+    /// Clocks an interrupt that starts now takes to reach its handler.
+    ///
+    /// The acknowledge cycle begins ten clocks in. With VPA it lasts until
+    /// the E clock, a tenth of the processor's, has gone round, and needs
+    /// three clocks of notice to catch the next turn. MAME 0.289 counts the
+    /// same.
+    fn interrupt_clocks<B: Bus68k>(&self, _bus: &B) -> u32 {
+        if !B::AUTOVECTORS_WAIT_FOR_E {
+            return 44;
+        }
+        let phase = (self.total_cycles % 10) as u32;
+        let wait = if phase < 7 { 10 - phase } else { 20 - phase };
+        44 + wait + 1
+    }
+
+    /// Tell the processor that an interrupt line has just risen, `left`
+    /// clocks before the current instruction ends. If that instruction has
+    /// already settled what follows it, the interrupt waits for one more.
+    /// Boards which do not call this get it at the next instruction.
+    pub fn interrupt_requested(&mut self, left: u32) {
+        let (op, clocks) = self.last;
+        self.late = !self.stopped && left < decision::after_decision(op, clocks);
+    }
+
     fn check_interrupts(&mut self, bus: &mut impl Bus68k) -> Option<u32> {
+        if std::mem::take(&mut self.late) {
+            return None;
+        }
         let mask = ((self.sr >> 8) & 7) as u8;
         if self.nmi_latched {
             self.nmi_latched = false;
             self.stopped = false;
+            let clocks = self.interrupt_clocks(bus);
             bus.acknowledge_interrupt(7);
             self.take_exception(bus, 24 + 7, Some(7));
-            return Some(44);
+            self.last = (decision::TRAP, clocks);
+            return Some(clocks);
         }
         let live_ipl = bus.current_ipl().unwrap_or(self.pending_ipl);
         if live_ipl > 0 && live_ipl > mask {
             let lvl = live_ipl;
             self.stopped = false;
+            let clocks = self.interrupt_clocks(bus);
             bus.acknowledge_interrupt(lvl);
             self.take_exception(bus, 24 + (lvl as u32), Some(lvl));
-            return Some(44);
+            self.last = (decision::TRAP, clocks);
+            return Some(clocks);
         }
         None
     }
@@ -411,7 +454,9 @@ impl M68k {
         out.extend_from_slice(&self.ssp.to_le_bytes());
         out.extend_from_slice(&self.pc.to_le_bytes());
         out.extend_from_slice(&self.sr.to_le_bytes());
-        out.push(u8::from(self.stopped) | (u8::from(self.halted) << 1));
+        out.push(
+            u8::from(self.stopped) | (u8::from(self.halted) << 1) | (u8::from(self.late) << 2),
+        );
         out.push(self.pending_ipl);
         out.push(self.prev_ipl);
         out.push(u8::from(self.nmi_latched));
@@ -439,12 +484,14 @@ impl M68k {
         self.pc = take_u32();
         self.sr = u16::from_le_bytes([cursor[0], cursor[1]]);
         *cursor = &cursor[2..];
-        if cursor[0] > 3 || cursor[1] > 7 || cursor[2] > 7 || cursor[3] > 1 {
+        if cursor[0] > 7 || cursor[1] > 7 || cursor[2] > 7 || cursor[3] > 1 {
             return Err("invalid M68k interrupt state");
         }
         self.wait = Default::default();
         self.stopped = cursor[0] & 1 != 0;
         self.halted = cursor[0] & 2 != 0;
+        self.late = cursor[0] & 4 != 0;
+        self.last = (0, 0);
         self.pending_ipl = cursor[1];
         self.prev_ipl = cursor[2];
         self.nmi_latched = cursor[3] != 0;

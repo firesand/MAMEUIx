@@ -47,9 +47,14 @@ CAVE's boards have two joysticks and two coin lines. Most sets wire three button
 
 ### Motherboard and timing
 
-Run `rmame pgm` for the standalone motherboard. Hold F2 and press F3 to reset into service. Use the directions and first button to explore the hardware menu. The driver models the calendar, switches, 68000, Z80 sound upload, ICS2115, tile layers and sprites. The mixer advances the DAC and timers to each 48 kHz output boundary. It preserves the oscillator scan phase when the sound CPU restarts, and holds the DAC and speaker values until their respective clock edges. PGM save format v4 stores those two values, the four interpolation samples, the companion chip and the position of the sound CPU relative to the 68000. It loads v1 to v3 states of `pgm` and `ddpdojp`.
+Run `rmame pgm` for the standalone motherboard. Hold F2 and press F3 to reset into service. Use the directions and first button to explore the hardware menu. The driver models the calendar, switches, 68000, Z80 sound upload, ICS2115, tile layers and sprites. The mixer advances the DAC and timers to each 48 kHz output boundary. It preserves the oscillator scan phase when the sound CPU restarts, and holds the DAC and speaker values until their respective clock edges. PGM save format v5 stores those two values, the four interpolation samples, the companion chip, the position of the sound CPU relative to the 68000 and a port access it has begun. It loads v4 states, and v1 to v3 states of `pgm` and `ddpdojp`.
 
 The 68000 runs in slices of a quarter scan line. Each access to the sound mailbox or sound RAM first brings the Z80 and the ICS2115 up to the same instant. Without this, a sound command could land on the wrong side of a music tick and shift the score by a whole tick.
+
+Two details of the processors matter as much, because these games often finish the sprite list for a picture just as the picture ends:
+
+- **Interrupts of the 68000.** The acknowledge cycle waits for the slow E clock, so an interrupt takes 49 to 58 clocks to reach its handler, not a fixed 44. The processor also settles what comes next as the last bus cycle of an instruction begins. A request after that point waits for one more instruction. The [table of those points](../crates/rmame-m68k/src/decision.rs) was compared once with the microcode listing of MAME 0.289 and agreed for all 41,170 opcodes in that check. A test keeps 24 of them. Like MAME, it treats a request during a long calculation as too late, which may differ from a real 68000. Only PGM uses this so far. The other boards keep the fixed figure.
+- **Ports of the Z80.** An instruction reaches its port 7 to 12 clocks after it starts, and the ICS2115 is brought up to that clock first. Its timers used to start early by that much, which moved later interrupts to other instructions.
 
 ```sh
 ./target/release/rmame show ddp2
@@ -66,11 +71,21 @@ The opt-in [reference test](../crates/rmame-pgm/src/reference/mod.rs) starts a s
 - **PGM** isolates IGS023 graphics and ICS2115 sound. MAME controls the game. The Rust devices receive display RAM, registers and timestamped chip I/O through a temporary stream. They use their own graphics and sample ROMs. Across 42 sets the comparison matched every pixel of 7,168 sampled frames. These results do not establish Rust cartridge execution, CPU behavior or identical sound.
 - **BRANCH** counts differing image checksums before and after a switch change. Controls match through frame 1,600 and diverge for 800 frames. Black Label uses a 3,300-frame common start for the version selector. The output samples every 30th image, with per-channel error calculated before hashing. Audio uses complete 20 ms stereo energy windows and mean level relative to full scale.
 
-The extended test compares all 7,200 frames per branch, about 122 seconds, including Game Over and the return to attract mode. For `ket`, `espgal`, `ddp3` and `ddpdojp`, **every frame of both branches matched, 57,600 in total**. The lowest envelope correlation was 0.99999. The 17 other companion-chip sets were compared over 1,800 consecutive frames, or 4,100 for Black Label. Every image matched there too.
+The extended test compares all 7,200 frames per branch, about 122 seconds, including Game Over and the return to attract mode. For `ket`, `espgal`, `ddp3` and `ddpdojp`, **every frame of both branches matched, 57,600 in total**. The lowest envelope correlation was 0.999998. The 17 other companion-chip sets were compared over 1,800 consecutive frames, or 4,100 for Black Label. Every image matched there too.
 
-One difference is deliberate. MAME mixes the ICS2115 in batches, so it raises a voice-finished interrupt only at the next register access or 50 Hz stream update, up to 20 ms late. The Rust chip raises it on the exact sample. The BOARD test delays the interrupt like MAME to compare the rest of the board. The player does not. Without that delay every image of `ket` and `espgal` still matched in the same runs, and the lowest envelope correlation was 0.96.
+One difference is deliberate. MAME mixes the ICS2115 in batches, so it raises a voice-finished interrupt only at the next register access or 50 Hz stream update, up to 20 ms late. The Rust chip raises it on the exact sample. The BOARD test delays the interrupt like MAME to compare the rest of the board. It also lets the sound CPU see a timer up to one clock early, as MAME does through rounding. The player does neither.
 
-Agreement with MAME does not prove agreement with the original hardware. Both use a simulated companion chip. Slowdown on a real board, stages beyond the first and two-player games remain unverified.
+This lateness is the whole cause of the lower figures for Ketsui while firing. Holding a shot starts and ends voices all the time, and each end tells the sound program that a voice is free:
+
+| Held shot in `ket`, frames 1,300 to 1,800 | A | C |
+|---|---:|---:|
+| Player against normal MAME | 0.9633 | 0.9694 |
+| Both with late interrupts | 0.9999998 | 1.0000000 |
+| Player against MAME made to mix on every scan line | 0.999995 | 0.99998 |
+
+With the same register writes the two ICS2115 give the same envelope to seven digits, so its envelopes and volume ramps are not involved. The last row is a [test of its own](../crates/rmame-pgm/src/reference/actions.rs). It shows that the two agree once MAME is prompt. It does not show what a real board does.
+
+Agreement with MAME does not prove agreement with the original hardware. Both use a simulated companion chip. Slowdown on a real board and two-player games remain unverified, as do stages beyond those [listed below](#whole-stages-and-bosses).
 
 ### Ketsui and Espgaluda Stage 1
 
@@ -87,6 +102,35 @@ Both idle runs earned no points. All four input port words matched on every fram
 
 The test compares the 48 kHz mono speaker with each signed 16-bit Rust output channel without compensating for latency or gain. The probe uses [MAME clock ticks](https://docs.mamedev.org/luascript/ref-core.html) to preserve the side of the DAC boundary on which the sound CPU issued each event. For held A the signal-to-error ratio is 75.31 dB on Ketsui and 75.71 dB on Espgaluda. A higher ratio means smaller sample errors. The reported 1 ms effect error compares each change in RMS level against the idle run. The waveform still differs slightly from MAME. No physical cabinet or speaker was measured.
 
+### Whole stages and bosses
+
+`ket` and `espgal` were played from power-on through **two complete stages with their bosses**, 26,000 frames or 7 minutes 19 seconds each. The run ends on the results of stage 2 in Ketsui and early in stage 3 in Espgaluda. The script moves, holds and taps the shot and uses every other button. Without help it loses its last ship around frame 5,000 in both games, so both players hold the same byte of work RAM, the ship's invincibility timer, at the same point of every frame. No other memory is touched.
+
+| | `ket` | `espgal` |
+|---|---:|---:|
+| Boss of stage 1, about frames | 7,200 to 11,200 | 6,700 to 9,800 |
+| Stage 2 starts about frame | 12,000 | 10,800 |
+| Identical images | 26,000 / 26,000 | 26,000 / 26,000 |
+| Frames with any difference in 128 KiB of work RAM | 18, at most 2 words | 36, at most 10 words |
+| **Sound with MAME's late interrupts on both sides** | | |
+| Envelope correlation | 0.99973 | 0.9999991 |
+| Largest level difference in any 100 ms | 1.1 dB | 0.04 dB |
+| **Sound with the player's interrupts, MAME mixing every scan line** | | |
+| Envelope correlation | 0.9995 | 0.9987 |
+| Largest level difference in any 100 ms | 0.9 dB | 2.5 dB |
+| **Sound chip alone, given the same register writes** | | |
+| Largest level difference in any 100 ms | 0.0006 dB | 0.0009 dB |
+| Matching register reads | 123,509 / 123,509 | 115,615 / 115,615 |
+
+The images and RAM were the same in both runs. A run against MAME as it comes, with only MAME's interrupts late, was made for the shots above but not for whole stages.
+
+- **The picture first differed at frame 6,781 of Ketsui**, before the 68000 timing above was corrected. The game had finished the sprite list a few clocks before the picture ended, and rmame showed it one frame before MAME. That was the only wrong image in 13,000. Espgaluda had none in 12,000, but the work RAM of 1,004 frames differed. The companion chip was not the cause. Its commands follow MAME's source.
+- **With late interrupts on both sides, the sound of Ketsui first differs at frame 15,828**, in stage 2. MAME's sound CPU serves a finished voice 435 clocks after one of MAME's 50 Hz mixes, and the test's copy of that lateness serves it 68,284 clocks, or 8 ms, later. The voices are shared out differently from there. The player does not use that copy. Until then both sound CPUs make the same accesses in the same order, nearly all on the same clock. In 17 short stretches they are 1 to 4,352 clocks apart and fall back into step. Those were not traced further.
+- **With the player's interrupts the sound first differs at frame 2,127 of Ketsui and 5,888 of Espgaluda.** MAME still notices a finished voice up to one scan line late, and rmame is 67 and 333 clocks ahead at those points. That is less than a line of 542 clocks, but enough to swap the order of a voice and a music tick. The largest later gap, 2.5 dB for 100 ms, falls in Espgaluda's first boss fight. The later gaps were not traced one by one.
+- The words of RAM that still differ are mostly single values being written at the moment of the comparison. None grew into a lasting difference.
+
+The [ordinary ROM tests](../crates/rmame-pgm/src/tests.rs) replay both runs without MAME, save and restore during the first boss, and check ten images each, including frame 6,781.
+
 ## Reproduction
 
 With the original local archives and `RMAME_ROMPATH` set, run the following commands. The first two use the Rust cores alone. The [comparison example](../tools/rmame-compare/README.md) and PGM reference tests also require a separate MAME 0.289 binary. The PGM reference probe expects a little-endian host.
@@ -98,6 +142,13 @@ cargo run --release --locked -p rmame-linux --example compare -- --windows --fra
 
 # One-credit Stage 1 in MAME, checking Rust controls, graphics and sound
 cargo test --release --locked -p rmame-pgm --lib --features mame-reference reference::actions:: -- --ignored --nocapture
+
+# Whole stages with bosses, about one minute. RMAME_PGM_FRAMES=26000 plays both
+# stages in about two. RMAME_PGM_PROMPT=1 compares prompt voice interrupts.
+cargo test --release --locked -p rmame-pgm --lib --features mame-reference whole_stages -- --ignored --nocapture
+
+# Ketsui's shots with prompt voice interrupts in both players
+cargo test --release --locked -p rmame-pgm --lib --features mame-reference ket_shots -- --ignored --nocapture
 
 # The 20 sets with a companion chip, every frame
 cargo test --release --locked -p rmame-pgm --lib --features mame-reference reference::actions::clones -- --ignored --nocapture

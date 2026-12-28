@@ -4,7 +4,7 @@
 use crate::PgmMachine;
 use rmame_core::{CoreError, crc32_ieee};
 
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 fn invalid(message: &str) -> CoreError {
     CoreError::InvalidState(message.to_string())
 }
@@ -119,6 +119,7 @@ impl PgmMachine {
             out.push(voice.on as u8);
         }
         out.extend(b.ahead.to_le_bytes());
+        out.extend(z.port.to_le_bytes());
         if let Some((_, asic)) = &b.asic {
             out.extend(asic.argument.to_le_bytes());
             out.extend(asic.key.to_le_bytes());
@@ -266,6 +267,12 @@ impl PgmMachine {
         b.ahead = if version >= 4 { bytes.word()? } else { 0 };
         if b.ahead >= 160 {
             return Err(invalid("invalid PGM sound lead"));
+        }
+        // Before v5 an instruction accessed its port as it began.
+        let z = &mut b.sound;
+        z.port = if version >= 5 { bytes.word()? } else { 0 };
+        if z.port > 12 || (z.port != 0 && z.overrun > z.port) {
+            return Err(invalid("invalid PGM sound port access"));
         }
         if let Some((_, asic)) = &mut b.asic {
             if version < 4 {

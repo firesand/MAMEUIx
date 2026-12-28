@@ -68,7 +68,8 @@ use rmame_core::{ArcadeInput, LoadedRomSet, Machine, crc32_ieee};
 use rmame_m68k::Bus68k;
 use rmame_z80::BusZ80;
 
-fn diagnostic() -> PgmMachine {
+/// A bare board with the given words of program and the usual vectors.
+fn board(program: &[(usize, &[u16])]) -> PgmMachine {
     let mut code = vec![0; 0x400];
     let mut put = |i: usize, w: &[u16]| {
         for (n, word) in w.iter().enumerate() {
@@ -78,13 +79,20 @@ fn diagnostic() -> PgmMachine {
     put(0, &[0x0082, 0, 0, 0x100]);
     put((24 + 4) * 4, &[0, 0x180]);
     put((24 + 6) * 4, &[0, 0x190]);
-    // Sleep between interrupts. Count each accepted interrupt in its own word.
-    put(0x100, &[0x4e72, 0x2000, 0x60fa]);
+    // Count each accepted interrupt in its own word.
     put(0x180, &[0x5279, 0x0080, 0x1000, 0x4e73]);
     put(0x190, &[0x5279, 0x0080, 0x1002, 0x4e73]);
+    for (at, words) in program {
+        put(*at, words);
+    }
     let mut roms = LoadedRomSet::default();
     roms.regions.insert("maincpu".into(), code);
     PgmMachine::new(find_pgm_machine("pgm").unwrap(), roms)
+}
+
+fn diagnostic() -> PgmMachine {
+    // Sleep between interrupts.
+    board(&[(0x100, &[0x4e72, 0x2000, 0x60fa])])
 }
 
 #[test]
@@ -100,6 +108,40 @@ fn irq_acknowledgement_clears_only_the_accepted_level() {
     m.bus.acknowledge_interrupt(6);
     assert_eq!(m.bus.current_ipl(), Some(4));
     assert_eq!(m.cpu.total_cycles, 3 * 337920 + m.overrun as u64);
+}
+
+#[test]
+fn interrupts_follow_the_timing_of_the_68000() {
+    // A busy processor: one DIVU after another, each calculating to its end.
+    let mut m = board(&[
+        (0x200, &[0x46fc, 0x2000, 0x7201]),
+        (0x206, &[0x80c1; 32]),
+        (0x246, &[0x60be]),
+        (0x100, &[0x4ef8, 0x0200]),
+    ]);
+    let mut late = 0;
+    for _ in 0..20 {
+        m.run_frame(&ArcadeInput::default());
+        // The request of line 224 came while this instruction calculated, so
+        // the next one runs before the handler.
+        let interrupted = m.cpu.pc;
+        let level = m.bus.current_ipl();
+        assert_eq!(level, Some(6));
+        let mut next = m.clone();
+        next.cpu.step(&mut next.bus);
+        if next.cpu.pc == 0x190 {
+            continue;
+        }
+        late += 1;
+        assert_ne!(next.cpu.pc, interrupted);
+        let phase = next.cpu.total_cycles % 10;
+        let clocks = next.cpu.step(&mut next.bus);
+        assert_eq!(next.cpu.pc, 0x190);
+        // The acknowledge cycle waits for the E clock.
+        let wait = if phase < 7 { 10 - phase } else { 20 - phase };
+        assert_eq!(u64::from(clocks), 45 + wait);
+    }
+    assert!(late > 15, "{late}");
 }
 
 #[test]
@@ -205,22 +247,38 @@ fn atomic_state_replay_includes_pixels_serial_bits_and_queued_sound() {
 }
 
 #[test]
-fn version_3_states_load_without_the_sound_lead() {
+fn older_states_load_without_the_later_sound_words() {
     let mut m = diagnostic();
     m.run_frame(&ArcadeInput::default());
     m.bus.ahead = 0;
     let current = m.save_state().unwrap();
-    // Version 4 added one word ahead of the picture and the queued audio.
+    // Versions 4 and 5 each added one word ahead of the picture and the
+    // queued audio: the sound side's lead, then its pending port access.
     let tail = m.pixels.len() + m.bus.sound.pcm.len() * 2 + 4;
-    let lead = current.len() - tail - 4;
-    let mut old = current[..current.len() - 4].to_vec();
-    old.drain(lead..lead + 4);
-    old[3] = 3;
-    old.extend(crc32_ieee(&old).to_le_bytes());
-    let mut next = diagnostic();
-    next.bus.ahead = 9;
-    next.load_state(&old).unwrap();
-    assert_eq!(next.save_state().unwrap(), current);
+    let end = current.len() - tail;
+    for version in [3, 4] {
+        let mut old = current[..current.len() - 4].to_vec();
+        old.drain(end - 4 * (5 - version)..end);
+        old[3] = version as u8;
+        old.extend(crc32_ieee(&old).to_le_bytes());
+        let mut next = diagnostic();
+        next.bus.ahead = 9;
+        next.bus.sound.port = 8;
+        next.load_state(&old).unwrap();
+        assert_eq!(next.save_state().unwrap(), current, "version {version}");
+    }
+}
+
+#[test]
+fn a_sound_access_happens_on_its_own_clock() {
+    // The fetch counted first is the last one of the instruction, so an access
+    // counted at clock 20 happens at 16, which is eight pixels into the slice.
+    for (counted, pixels) in [(4, 0), (8, 2), (20, 8)] {
+        let mut b = diagnostic().bus;
+        b.cycle = counted;
+        b.write_u16(0xc10000, 0x1234);
+        assert_eq!((b.ahead, b.cycle), (pixels, counted + 4));
+    }
 }
 
 #[test]
@@ -467,6 +525,71 @@ pub(crate) fn one_credit(frame: u32) -> ArcadeInput {
     input
 }
 
+/// First frame of play in the one-credit script, and of the longer run below.
+pub(crate) const PLAY_FROM: u32 = 1300;
+
+/// Fight through whole stages: sweep, hold and tap the shot, and use every
+/// other button of the panel in turn. The ship is kept alive by [Shield].
+pub(crate) fn stages(name: &str, frame: u32) -> ArcadeInput {
+    let mut input = one_credit(frame);
+    let Some(t) = frame.checked_sub(PLAY_FROM) else {
+        return input;
+    };
+    let p = &mut input.p1;
+    let fire = t % 240 < 200 || t % 8 < 4;
+    let rapid = t / 240 % 4 == 3;
+    p.buttons[0] = fire && !rapid;
+    let sweep = t % 192;
+    p.right = sweep < 48;
+    p.left = (96..144).contains(&sweep);
+    p.up = (600..640).contains(&(t % 1200));
+    p.down = (900..960).contains(&(t % 1200));
+    let special = t % 1500;
+    // The bomb of Ketsui. Espgaluda transforms and changes back.
+    p.buttons[1] = (700..706).contains(&special);
+    if name == "espgal" {
+        p.buttons[1] |= (1000..1006).contains(&special);
+        p.buttons[2] = (1200..1260).contains(&special);
+        p.buttons[3] = fire && rapid;
+    } else {
+        p.buttons[2] = fire && rapid;
+    }
+    input
+}
+
+/// The invincibility timer of the first ship. Both players get the same byte
+/// at the same point: right after a frame, from [PLAY_FROM] on.
+pub(crate) struct Shield {
+    pub address: u32,
+    pub value: u8,
+    /// Leave the byte alone when it is already at least this large.
+    pub below: u16,
+}
+
+impl Shield {
+    pub fn for_set(name: &str) -> Option<Self> {
+        let (address, value, below) = match name {
+            "ket" => (0x80fedc, 3, 256),
+            "espgal" => (0x80eecf, 2, 2),
+            _ => return None,
+        };
+        Some(Self {
+            address,
+            value,
+            below,
+        })
+    }
+
+    pub fn hold(&self, m: &mut PgmMachine) {
+        // Write the RAM itself. A bus access would take up CPU time.
+        let word = &mut m.bus.work[(self.address as usize & 0x1ffff) >> 1];
+        let shift = if self.address & 1 == 0 { 8 } else { 0 };
+        if *word >> shift & 0xff < self.below {
+            *word = *word & !(0xff << shift) | u16::from(self.value) << shift;
+        }
+    }
+}
+
 /// Play into Stage 1, save, and restore the save into a new machine for each
 /// control. The image checksums are from MAME 0.289 with the same switches:
 /// credit, selection and stage, then an early and a late frame per control.
@@ -559,4 +682,81 @@ fn espgaluda_plays_stage_one_and_restores_saves() {
             (Some(4), 30, [0x929b7afe, 0xc928e9a1]),
         ],
     );
+}
+
+/// Images of the run in [stages], equal in MAME 0.289 with the same switches
+/// and the same invincibility byte. The comparison in `reference` checks the
+/// checksums against MAME itself, as far as RMAME_PGM_FRAMES lets it run.
+pub(crate) fn checkpoints(name: &str) -> &'static [(u32, u32)] {
+    match name {
+        "ket" => &[
+            (3000, 0x0a14ea3d),
+            // The game finishes the list of sprites for this picture a few
+            // clocks before the blanking interval, which hides or shows it.
+            (6781, 0x59bf9067),
+            (8000, 0x7051c66a),  // the boss of Stage 1
+            (10500, 0x70c4c103), // the same
+            (11700, 0x033a20a9), // the results
+            (13000, 0x42653c71), // Stage 2
+            (15000, 0xb737fed8), // its mid-boss
+            (22000, 0xfa9e498f), // its boss
+            (25000, 0x09481ecb), // the same
+            (26000, 0xe2c03630), // the results
+        ],
+        "espgal" => &[
+            (3000, 0x31f70ef9),
+            (7500, 0x8bbab4fa),  // the boss of Stage 1
+            (9500, 0xfdfad6b2),  // the same
+            (10600, 0x016eb37e), // the results
+            (12000, 0xf1369db3), // Stage 2
+            (15000, 0x66caf5aa),
+            (21000, 0x87a7404a), // its boss
+            (23500, 0x59848371), // the same
+            (24500, 0x2d5bb4f5), // the results
+            (26000, 0xa6dc992e), // Stage 3
+        ],
+        _ => &[],
+    }
+}
+
+/// Play two whole stages with their bosses. Save during the first boss and
+/// go on in a new machine.
+fn whole_stages(name: &str) {
+    let loader = local_loader();
+    let shield = Shield::for_set(name).unwrap();
+    let mut game = instantiate_pgm_machine(name, &loader).unwrap();
+    let mut pcm = Vec::new();
+    let mut wrong = Vec::new();
+    for n in 1..=26000 {
+        if n > PLAY_FROM {
+            shield.hold(&mut game);
+        }
+        game.run_frame(&stages(name, n - 1));
+        pcm.clear();
+        game.take_audio_samples(&mut pcm);
+        if let Some(&(_, crc)) = checkpoints(name).iter().find(|c| c.0 == n) {
+            let image = crc32_ieee(game.framebuffer_rgba());
+            if image != crc {
+                wrong.push(format!("({n}, 0x{image:08x})"));
+            }
+        }
+        if n == 8100 {
+            let saved = game.save_state().unwrap();
+            game = instantiate_pgm_machine(name, &loader).unwrap();
+            game.load_state(&saved).unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{name}: {}", wrong.join(", "));
+}
+
+#[test]
+#[ignore = "requires the original Ketsui in RMAME_ROMPATH"]
+fn ketsui_plays_two_whole_stages() {
+    whole_stages("ket");
+}
+
+#[test]
+#[ignore = "requires the original Espgaluda in RMAME_ROMPATH"]
+fn espgaluda_plays_two_whole_stages() {
+    whole_stages("espgal");
 }

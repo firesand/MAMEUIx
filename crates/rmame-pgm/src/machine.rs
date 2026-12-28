@@ -42,6 +42,12 @@ impl PgmMachine {
         self.handoff
     }
 
+    fn interrupt(&mut self, level: u8) {
+        self.cpu.settle(&mut self.bus, &mut self.overrun);
+        self.bus.irq |= 1 << level;
+        self.cpu.interrupt_requested(self.overrun);
+    }
+
     fn advance(&mut self) {
         if self.cartridge {
             let overrun = &mut self.overrun;
@@ -96,7 +102,7 @@ impl Machine for PgmMachine {
         for line in (224..264).chain(0..224) {
             self.bus.line = line;
             if line == 0 {
-                self.bus.irq |= 1 << 4;
+                self.interrupt(4);
             }
             for _ in 0..4 {
                 self.advance();
@@ -105,8 +111,7 @@ impl Machine for PgmMachine {
         self.bus.line = 224;
         self.bus.video.render(!self.meta.is_bios, &mut self.pixels);
         self.bus.video.latch_sprites(&self.bus.work);
-        self.bus.irq |= 1 << 6;
-        self.cpu.settle(&mut self.bus, &mut self.overrun);
+        self.interrupt(6);
         self.frame = self.frame.wrapping_add(1);
     }
 

@@ -277,6 +277,36 @@ impl Z80 {
             return t;
         }
 
+        self.execute(bus)
+    }
+
+    /// Clocks into the next step at which it reads or writes a port, if it
+    /// does. A board whose devices keep exact time can bring them up to that
+    /// clock and then call [`execute`](Self::execute). Peeks at the program.
+    pub fn port_access(&self, bus: &mut impl BusZ80) -> Option<u32> {
+        if self.nmi_pending || self.will_accept_irq() || self.halted {
+            return None;
+        }
+        match bus.read_mem(self.pc) {
+            0xD3 | 0xDB => Some(7),
+            // An index prefix does nothing here but take four clocks.
+            0xDD | 0xFD => {
+                let op = bus.read_mem(self.pc.wrapping_add(1));
+                matches!(op, 0xD3 | 0xDB).then_some(11)
+            }
+            0xED => match bus.read_mem(self.pc.wrapping_add(1)) {
+                op @ 0x40..=0x7F if op & 7 < 2 => Some(8),
+                // Block input, then block output, which reads memory first.
+                0xA2 | 0xAA | 0xB2 | 0xBA => Some(9),
+                0xA3 | 0xAB | 0xB3 | 0xBB => Some(12),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Execute one instruction whatever interrupts are waiting.
+    pub fn execute(&mut self, bus: &mut impl BusZ80) -> u32 {
         self.ei_delay = false;
 
         if self.halted {
