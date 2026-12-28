@@ -35,21 +35,21 @@ const REDESIGN_DETAIL_PLAY_OFFSET_RIGHT: i32 = 65;
 const REDESIGN_DETAIL_PLAY_Y: i32 = 370;
 const REDESIGN_VERIFY_START_OFFSET_RIGHT: i32 = 65;
 const REDESIGN_VERIFY_START_Y: i32 = 104;
-const LEGACY_MENU_GAME: (i32, i32) = (62, 11);
-const LEGACY_MENU_GAME_ROM_INFO: (i32, i32) = (80, 64);
-const LEGACY_MENU_OPTIONS: (i32, i32) = (107, 11);
-const LEGACY_MENU_OPTIONS_PREFERENCES: (i32, i32) = (140, 56);
-const LEGACY_MENU_OPTIONS_ADV_MAME: (i32, i32) = (140, 78);
-const LEGACY_MENU_OPTIONS_ADV_MAME_OPEN: (i32, i32) = (310, 78);
-const LEGACY_MENU_OPTIONS_FIND_MAME: (i32, i32) = (140, 108);
-const LEGACY_MENU_TOOLS: (i32, i32) = (156, 11);
-const LEGACY_MENU_TOOLS_VERIFY_SELECTED: (i32, i32) = (180, 57);
-const LEGACY_PREFS_SEARCH_NEW_GAMES_CB: (i32, i32) = (592, 290);
-const LEGACY_PREFS_CANCEL_BTN: (i32, i32) = (1067, 665);
-const LEGACY_PREFS_OK_BTN: (i32, i32) = (1148, 665);
-const LEGACY_MAME_FINDER_CLOSE_X: (i32, i32) = (892, 103);
-const LEGACY_ADV_SETTINGS_CANCEL_BTN: (i32, i32) = (1076, 714);
-const LEGACY_ROM_INFO_CLOSE_X: (i32, i32) = (752, 103);
+const LEGACY_MENU_GAME: (i32, i32) = (73, 20);
+const LEGACY_MENU_GAME_ROM_INFO: (i32, i32) = (112, 91);
+const LEGACY_MENU_OPTIONS: (i32, i32) = (130, 20);
+const LEGACY_MENU_OPTIONS_PREFERENCES: (i32, i32) = (152, 75);
+const LEGACY_MENU_OPTIONS_ADV_MAME: (i32, i32) = (190, 102);
+const LEGACY_MENU_OPTIONS_ADV_MAME_OPEN: (i32, i32) = (430, 102);
+const LEGACY_MENU_OPTIONS_FIND_MAME: (i32, i32) = (200, 147);
+const LEGACY_MENU_TOOLS: (i32, i32) = (186, 20);
+const LEGACY_MENU_TOOLS_VERIFY_SELECTED: (i32, i32) = (260, 75);
+const LEGACY_PREFS_SEARCH_NEW_GAMES_CB: (i32, i32) = (594, 306);
+const LEGACY_PREFS_CANCEL_BTN: (i32, i32) = (1101, 666);
+const LEGACY_PREFS_OK_BTN: (i32, i32) = (1171, 666);
+const LEGACY_MAME_FINDER_CLOSE_X: (i32, i32) = (923, 133);
+const LEGACY_ADV_SETTINGS_CANCEL_BTN: (i32, i32) = (1076, 716);
+const LEGACY_ROM_INFO_CLOSE_X: (i32, i32) = (782, 133);
 
 fn require_xvfb_and_x11() -> Option<(XvfbGuard, X11Driver)> {
     let xvfb = XvfbGuard::try_start().expect("XvfbGuard::try_start")?;
@@ -240,7 +240,7 @@ fn launch_legacy_classic_first_row(driver: &X11Driver, wid: u64, wait_after: Dur
         .expect("select first row in LegacyClassic");
     thread::sleep(Duration::from_millis(120));
     driver
-        .click_at(wid, 65, 45)
+        .click_at(wid, 68, 61)
         .expect("click LegacyClassic toolbar Play button");
     thread::sleep(wait_after);
 }

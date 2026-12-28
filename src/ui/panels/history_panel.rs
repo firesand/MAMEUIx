@@ -419,7 +419,7 @@ impl HistoryPanel {
             // Add tab selector if a game is selected
             if self.current_game.is_some() && !self.is_loading {
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_space(4.0); // Add left padding
                     if ui
                         .selectable_label(
@@ -775,7 +775,7 @@ fn extract_name_attr<R: std::io::BufRead>(
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == b"name" {
             let value = attr
-                .decode_and_unescape_value(reader.decoder())
+                .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
                 .map(|v| v.into_owned())
                 .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
             let trimmed = value.trim().to_lowercase();
@@ -908,8 +908,10 @@ This part must be truncated.</text>
         assert_eq!(archive.get("puckman"), Some(text));
         assert!(archive.get("missing_rom").is_none());
 
-        let mut config = AppConfig::default();
-        config.history_path = Some(xml_path);
+        let config = AppConfig {
+            history_path: Some(xml_path),
+            ..Default::default()
+        };
         let mut panel = HistoryPanel::new();
 
         // Poll until async indexing finishes
@@ -978,10 +980,12 @@ $end
         .unwrap();
         std::fs::write(&command_path, "$info=galaga\n$cmd\nFire: Button 1\n$end\n").unwrap();
 
-        let mut config = AppConfig::default();
-        config.history_path = Some(xml_path);
-        config.mameinfo_dat_path = Some(mameinfo_path);
-        config.command_dat_path = Some(command_path);
+        let config = AppConfig {
+            history_path: Some(xml_path),
+            mameinfo_dat_path: Some(mameinfo_path),
+            command_dat_path: Some(command_path),
+            ..Default::default()
+        };
 
         let mut panel = HistoryPanel::new();
         panel.set_selected_game(Some("Galaga".into()), Some("galaga.zip".into()), &config);
@@ -1017,8 +1021,10 @@ $end
         )
         .unwrap();
 
-        let mut config = AppConfig::default();
-        config.mameinfo_dat_path = Some(mameinfo_path);
+        let config = AppConfig {
+            mameinfo_dat_path: Some(mameinfo_path),
+            ..Default::default()
+        };
 
         let mut panel = HistoryPanel::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

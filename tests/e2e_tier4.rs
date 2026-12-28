@@ -44,16 +44,16 @@ const VERIFY_SHOW_ONLY_ISSUES: (i32, i32) = (90, 290);
 
 const SETTINGS_SHADERS_ROW: (i32, i32) = (110, 185);
 
-const LEGACY_GAME_MENU: (i32, i32) = (62, 11);
-const LEGACY_GAME_ROM_INFO: (i32, i32) = (80, 64);
-const LEGACY_OPTIONS_MENU: (i32, i32) = (107, 11);
-const LEGACY_OPTIONS_PREFS: (i32, i32) = (140, 56);
-const LEGACY_TOOLS_MENU: (i32, i32) = (156, 11);
-const LEGACY_TOOLS_VERIFY_SELECTED: (i32, i32) = (180, 57);
-const LEGACY_TOOLS_PLUGIN_INFO: (i32, i32) = (180, 90);
-const LEGACY_ROM_INFO_CLOSE_X: (i32, i32) = (480, 180);
-const PREFS_SEARCH_NEW_CHECKBOX: (i32, i32) = (592, 290);
-const PREFS_CANCEL_BTN: (i32, i32) = (1067, 665);
+const LEGACY_GAME_MENU: (i32, i32) = (73, 20);
+const LEGACY_GAME_ROM_INFO: (i32, i32) = (112, 91);
+const LEGACY_OPTIONS_MENU: (i32, i32) = (130, 20);
+const LEGACY_OPTIONS_PREFS: (i32, i32) = (152, 75);
+const LEGACY_TOOLS_MENU: (i32, i32) = (186, 20);
+const LEGACY_TOOLS_VERIFY_SELECTED: (i32, i32) = (260, 75);
+const LEGACY_TOOLS_PLUGIN_INFO: (i32, i32) = (254, 119);
+const LEGACY_ROM_INFO_CLOSE_X: (i32, i32) = (490, 140);
+const PREFS_SEARCH_NEW_CHECKBOX: (i32, i32) = (594, 306);
+const PREFS_CANCEL_BTN: (i32, i32) = (1101, 666);
 
 fn require_xvfb_and_x11() -> Option<(XvfbGuard, X11Driver)> {
     let xvfb = XvfbGuard::try_start().expect("XvfbGuard::try_start")?;
@@ -198,7 +198,7 @@ fn launch_legacy_classic_first_row(driver: &X11Driver, wid: u64, wait_after: Dur
         .expect("select first row in LegacyClassic");
     thread::sleep(Duration::from_millis(120));
     driver
-        .click_at(wid, 65, 45)
+        .click_at(wid, 68, 61)
         .expect("click LegacyClassic toolbar Play button");
     thread::sleep(wait_after);
 }

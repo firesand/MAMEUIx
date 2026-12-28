@@ -35,7 +35,7 @@ pub fn count_games(path: &str) -> Result<usize, String> {
 
 /// The sets whose files are all there. Without `rompath` these are the folders
 /// in rmame's own settings, as for a launch.
-pub fn ready_sets(path: &str, rompath: &str) -> Result<HashSet<String>, String> {
+pub fn ready_sets(path: &str, rompath: &OsStr) -> Result<HashSet<String>, String> {
     let mut cmd = Command::new(path);
     cmd.args(LIST_GAMES);
     if !rompath.is_empty() {
@@ -47,17 +47,17 @@ pub fn ready_sets(path: &str, rompath: &str) -> Result<HashSet<String>, String> 
 }
 
 /// Check one set, or all of them. Each output line is a [`rmame_catalog::Check`].
-pub fn check_command(path: &str, rompath: Option<&OsStr>, set: Option<&str>) -> Command {
+pub fn check_command(path: &str, rompath: &OsStr, set: Option<&str>) -> Command {
     let mut cmd = Command::new(path);
     cmd.arg("check").args(set).arg("--json");
-    if let Some(folders) = rompath {
-        cmd.arg("--roms").arg(folders);
+    if !rompath.is_empty() {
+        cmd.arg("--roms").arg(rompath);
     }
     cmd
 }
 
 /// Pass on the choices rmame has too. The rest keep its own settings.
-pub fn launch_command(path: &str, set: &str, rompath: &str, config: &AppConfig) -> Command {
+pub fn launch_command(path: &str, set: &str, rompath: &OsStr, config: &AppConfig) -> Command {
     let mut cmd = Command::new(path);
     cmd.arg(set);
     if !rompath.is_empty() {
@@ -104,10 +104,12 @@ mod tests {
 
     #[test]
     fn launching_uses_plain_settings_and_no_mame_options() {
-        let mut config = AppConfig::default();
-        config.state_path = Some("/saves".into());
+        let mut config = AppConfig {
+            state_path: Some("/saves".into()),
+            ..Default::default()
+        };
         config.preferences.use_mame_defaults = true;
-        let plain = launch_command("rmame", "ket", "/a;/b", &config);
+        let plain = launch_command("rmame", "ket", OsStr::new("/a;/b"), &config);
         assert_eq!(
             args(&plain),
             ["ket", "--roms", "/a;/b", "--saves", "/saves"]
@@ -117,7 +119,7 @@ mod tests {
         props.display.run_in_window = false;
         props.sound.volume_attenuation = -6;
         config.game_properties.insert("ket".into(), props);
-        let tuned = args(&launch_command("rmame", "ket", "", &config));
+        let tuned = args(&launch_command("rmame", "ket", OsStr::new(""), &config));
         assert_eq!(tuned[3..], ["--fullscreen", "yes", "--volume", "71"]);
         let level = 20.0 * (0.71f32 * 0.71).log10();
         assert!((level + 6.0).abs() < 0.1, "{level}");
@@ -129,7 +131,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let player = dir.path().join("rmame");
         let path = player.to_str().unwrap();
-        let write = |body: &str| crate::mame::write_test_script(&player, body);
+        let write = |body: &str| {
+            crate::testing::write_executable_script(&player, &format!("#!/bin/sh\n{body}"))
+        };
 
         let game = |id: &str, ready: bool| {
             format!(
@@ -146,9 +150,10 @@ mod tests {
             "[ \"$*\" = 'games all --json --roms /a;/b' ] && echo nothing && exit\ncat <<'E'\n{list}\n{games}\nE"
         ));
         assert_eq!(count_games(path), Ok(2));
-        assert_eq!(ready_sets(path, "").unwrap(), ["ket".to_string()].into());
+        let ready = |folders: &str| ready_sets(path, OsStr::new(folders));
+        assert_eq!(ready("").unwrap(), ["ket".to_string()].into());
         // The folders reach the player.
-        assert!(ready_sets(path, "/a;/b").is_err());
+        assert!(ready("/a;/b").is_err());
 
         for body in [
             "echo 'rmame: unknown command games' >&2\nexit 1".to_string(),
@@ -163,10 +168,10 @@ mod tests {
 
     #[test]
     fn checking_names_the_set_and_the_folders() {
-        let one = check_command("rmame", Some(OsStr::new("/a;/b")), Some("ket"));
+        let one = check_command("rmame", OsStr::new("/a;/b"), Some("ket"));
         assert_eq!(args(&one), ["check", "ket", "--json", "--roms", "/a;/b"]);
         assert_eq!(
-            args(&check_command("rmame", None, None)),
+            args(&check_command("rmame", OsStr::new(""), None)),
             ["check", "--json"]
         );
     }

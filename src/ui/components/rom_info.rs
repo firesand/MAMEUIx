@@ -23,9 +23,17 @@ impl RomInfoDialog {
             .resizable(true)
             .open(open)
             .show(ctx, |ui| {
+                // Reserve what the Close row really takes with the theme's
+                // spacing: with less, the window grows a little every frame.
+                let spacing = ui.spacing();
+                let button =
+                    ui.text_style_height(&egui::TextStyle::Button) + 2.0 * spacing.button_padding.y;
+                let separator = 6.0;
+                let footer =
+                    button.max(spacing.interact_size.y) + separator + 2.0 * spacing.item_spacing.y;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .max_height((ui.available_height() - 40.0).max(160.0))
+                    .max_height((ui.available_height() - footer).max(160.0))
                     .show(ui, |ui| {
                         ui.heading("About this ROM");
 
@@ -295,6 +303,35 @@ impl RomInfoDialog {
 mod tests {
     use super::*;
     use crate::models::RomStatus;
+    use crate::ui::components::steam_ui::SteamUi;
+
+    #[test]
+    fn rom_info_keeps_its_size_and_shows_the_close_button() {
+        let ctx = egui::Context::default();
+        SteamUi::apply(&ctx);
+        let game = Game {
+            name: "pacman".to_string(),
+            description: "Pac-Man".to_string(),
+            ..Default::default()
+        };
+        let mut heights = Vec::new();
+        for _ in 0..40 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut open = true;
+            let _ = ctx.run(input, |ctx| RomInfoDialog::show(ctx, &game, &mut open));
+            let window = ctx.memory(|m| m.area_rect(egui::Id::new("Pac-Man")));
+            heights.push(window.map_or(0.0, |rect| rect.height()));
+        }
+        let (settled, last) = (heights[5], heights[39]);
+        assert!(settled > 300.0 && settled < 700.0, "{heights:?}");
+        assert!((settled - last).abs() < 1.0, "{heights:?}");
+    }
 
     #[test]
     fn rom_info_formats_real_hardware_disks_software_and_verification() {

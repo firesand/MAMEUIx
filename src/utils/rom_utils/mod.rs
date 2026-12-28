@@ -200,7 +200,8 @@ impl RomLoader {
         let file = File::open(zip_path).ok()?;
         let archive = ZipArchive::new(BufReader::new(file)).ok()?;
         let mut subdirs = HashSet::new();
-        for name in archive.file_names() {
+        // A name that can't be read is no clone folder.
+        for name in archive.file_names().flatten() {
             let normalized = name.trim_start_matches("./").replace('\\', "/");
             if let Some((first, rest)) = normalized.split_once('/')
                 && !first.is_empty()

@@ -853,6 +853,11 @@ fn load_game_artwork(
             if let Some(texture) = loader.load_artwork(ctx, rom_name, artwork_type, config) {
                 return Some(texture);
             }
+            // Wait for the answer before settling for the next choice, so
+            // that a lesser image does not flash up first.
+            if loader.is_loading(rom_name, artwork_type) {
+                return None;
+            }
         }
     }
     None
@@ -980,8 +985,10 @@ mod tests {
         let mame_bin = temp.path().join("mame");
         std::fs::write(&mame_bin, b"").unwrap();
 
-        let mut config = AppConfig::default();
-        config.hash_path = Some(hash_dir.clone());
+        let mut config = AppConfig {
+            hash_path: Some(hash_dir.clone()),
+            ..Default::default()
+        };
         assert_eq!(resolve_hash_path(&config), Some(hash_dir.clone()));
 
         config.hash_path = None;
@@ -1058,10 +1065,12 @@ mod tests {
             w.finish().unwrap();
         }
 
-        let mut cfg = AppConfig::default();
-        cfg.marquee_path = None;
-        cfg.title_path = Some(titles_zip);
-        cfg.snap_path = Some(snap_zip);
+        let cfg = AppConfig {
+            marquee_path: None,
+            title_path: Some(titles_zip),
+            snap_path: Some(snap_zip),
+            ..Default::default()
+        };
 
         let app = MameApp::build_app(cfg, Some(crate::models::UiShellMode::RedesignPreview));
         let mut state = RedesignState::default();

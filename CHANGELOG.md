@@ -11,13 +11,66 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 - Medal Mahjong Moukari Bancho pays out its medals and Super Bubble Pop runs its original program. MAME 0.289 does neither.
 - rmame shows games as an arcade monitor would. F4 switches to plain pixels and F11 to full screen. The driver holds 32 ms of sound instead of 100 ms, and `run-ahead` can hide a game's own input delay.
 - MAMEUIx recognizes rmame and reads its catalog, one JSON line per game, in place of `-listxml`.
+- Artwork and icons are read straight from the packs of the MAME EXTRAs: `snap.zip`, `titles.zip`, `cabinets.zip`, `flyers.zip`, `marquees.zip`, `pcb.zip`, and `icons.zip`. A location may be the pack itself, the folder that holds it, or the folder it would be extracted to. A folder of per-game files still works as before.
+- Categories are also read from a folder-format file such as the `category.ini` of the MAME EXTRAs, in addition to `catver.ini`.
+- An interface size setting makes all text, lists and pictures larger, from Normal (100%) to Maximum (200%). It is in the redesign's Appearance settings, and a size chosen with Ctrl + or Ctrl − in any shell is now remembered.
+- The redesign's search box matches the title, set name, manufacturer and year. Every word must be found, so "cave 1997" lists what Cave released in 1997. The legacy shells keep their explicit search modes.
+
+### Changed
+
+- Artwork is read and decoded on a background thread, so a slow drive no longer freezes the window; the panel shows that an image is loading. Large images are scaled down, and the memory held by loaded artwork is bounded.
+- Artwork that was missing is looked for again when its location is changed.
+- The redesign library table no longer redraws continuously for machines without an icon, and falls back to a snapshot only once the icon is known to be missing.
+- Updated the locked dependency graph for advisories published since v0.1.8: `zip` 9.7 (the newest series that supports Rust 1.88), `zstd`, `url`, `rustix`, `serde_json`, and `zbus`, and replaced five yanked releases.
+- Full-text search runs in memory and no longer needs Tantivy, which had to be taken from an unreleased revision.
+- Replaced the unmaintained `chrono` dependency with `time`; last-played timestamps are now stored in UTC.
+- Recorded three maintenance-only advisory exceptions for the `zvariant` crates merged into `zbus` 6; see `docs/DEPENDENCY_REVIEW.md`.
+- A theme picked in Preferences shows at once in the main window and is kept with OK, so the Apply buttons are gone.
+
+### Fixed
+
+- A launch that MAME rejects is no longer silent: MAMEUIx shows MAME's exit code and its own explanation, such as an unknown option or missing files. These failures are shown even when toast notifications are turned off.
+- A run that does not exit successfully is no longer counted as a play.
+- Play time is measured until MAME exits instead of until the window next redraws, and the window is woken when a game ends.
+- A configuration file that this version cannot read in full no longer costs the rest of the settings. Settings missing from an older file take their defaults, an unreadable value resets only itself, and a damaged file keeps everything stored before the damage. Previously only paths and MAME executables survived.
+- Before a file that could not be used exactly as written can be replaced, a copy is kept beside it as `config.toml.backup-<date>-<time>`, and a notice names the copy and the settings affected. This includes files written by another version with settings this one does not know.
+- The configuration is written to a temporary file and renamed into place, so an interrupted save can no longer leave a partial file. A symbolic link and the file's permissions are preserved.
+- A configuration file that cannot be read is moved aside instead of being silently replaced by default settings.
+- Three Advanced MAME Settings options now pass the names MAME accepts: `-exit_after_playback`, `-artwork_crop`, and `-filter` replace `-exit_after`, `-crop`, and `-bilinear`, which MAME rejected as unknown. The artwork crop and filter rows moved to the Artwork and Video Options pages.
+- A ROM check that breaks off now says so and leaves the games it never reached unmarked. It used to report completion and mark them as not found.
+- The tests pass in source archives without Git metadata, as distributions build them.
+
+## [0.1.8] - 2026-09-05
+
+### Added
+
+- Added **Hide systems that don't require ROMs**, enabled by default and saved between sessions. Required media in BIOS/device dependencies is considered; ROM-free parents do not hide variants that require media.
+- Added dependency advisory checks and isolated installer regression checks to CI.
+
+### Changed
+
+- Unified Classic and Dock main windows with Settings/Preferences through the **Modern Spacious** theme, including typography, colors, toolbar controls, filters, tables, and game cards.
+- Improved narrow-panel scrolling, card text layout, and theme switching while preserving the Classic menu render guard from v0.1.7.
+- Updated the locked dependency graph and declared Rust 1.88 as the minimum. Tantivy uses an immutable upstream revision for its transitive `lru` fix; two maintenance-only advisory exceptions are documented in `docs/DEPENDENCY_REVIEW.md`.
+
+### Fixed
+
+- Required explicit successful MAME verification results; missing, corrupt, and failed sets no longer appear as passed, and CHD requirements follow mandatory disk metadata.
+- Aligned launch and verification paths with effective per-game settings and preserved custom launch arguments.
+- Kept full-text, fuzzy, and regex search working within filtered candidates, including the default ROM requirement filter.
+- Corrected context-menu game targets, loading retries, executable selection after removal, and search-mode changes.
+- Moved icon decoding off the UI frame with bounded work and stale-result rejection.
+- Corrected installer checkout names and Rust detection, avoided partial Arch upgrades, and made local Arch build recipes follow the source version.
+
+### Packaging
+
+- Synchronized the repository's Arch packaging with the tested AUR `0.1.6-1` recipe and documented standard AUR installation; Debian and RPM recipes remain pending clean-distribution validation.
+
+## [0.1.7] - 2026-07-17
 
 ### Fixed
 
 - Prevented the Classic shell from rendering duplicate legacy toolbars, which made the File, Game, Options, Tools, and Help menus unresponsive; existing Classic preferences now work without deleting user configuration.
-- A damaged settings file no longer costs play statistics, favorites or folders. MAMEUIx keeps every setting it can still read, puts a copy of the file beside it before anything is saved, and names what was reset.
-- A ROM check that breaks off now says so and leaves the games it never reached unmarked. It used to report completion and mark them as not found.
-- The tests pass in source archives without Git metadata, as distributions build them.
 
 ## [0.1.6] - 2026-07-11
 
@@ -111,7 +164,9 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 
 - Initial MAME executable integration, game list, filtering, ROM detection, CHD support, artwork, and egui interface.
 
-[Unreleased]: https://github.com/firesand/MAMEUIx/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/firesand/MAMEUIx/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/firesand/MAMEUIx/compare/v0.1.7...v0.1.8
+[0.1.7]: https://github.com/firesand/MAMEUIx/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/firesand/MAMEUIx/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/firesand/MAMEUIx/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/firesand/MAMEUIx/compare/v0.1.3...v0.1.4

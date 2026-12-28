@@ -1,6 +1,6 @@
 use eframe::egui;
 use mameuix::config::load_config_from_path;
-use mameuix::mame::{GameScanner, GameSessionEnded, launch_game_watched};
+use mameuix::mame::{GameScanner, launch_game_monitored};
 use mameuix::models::{
     AppConfig, ChipInfo, DisplayInfo, FilterCategory, FilterSettings, Game, GameIndex,
     GameProperties, MameExecutable, RomStatus, RotationMode, SearchMode, SoundMode,
@@ -8,12 +8,11 @@ use mameuix::models::{
 };
 use mameuix::ui::components::rom_verify::{ExportFormat, RomVerifyDialog};
 use mameuix::ui::panels::GameIndexManager;
-use mameuix::ui::panels::artwork_loader::{
-    ArtworkLoader, ArtworkType, MAX_ARTWORK_ZIP_ENTRY_BYTES,
-};
+use mameuix::ui::panels::artwork_loader::{ArtworkLoader, ArtworkType};
 use mameuix::ui::panels::history_panel::{HistoryPanel, index_dat_file, index_history_xml};
-use mameuix::ui::panels::icon_manager::{IconManager, MAX_ICON_ZIP_ENTRY_BYTES};
+use mameuix::ui::panels::icon_manager::IconManager;
 use mameuix::utils::hardware_filter::HardwareFilter;
+use mameuix::utils::zip_pack::MAX_ENTRY_BYTES;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
@@ -162,7 +161,7 @@ fn t5_artwork_loader_rejects_oversized_zip_entry() {
         w.start_file("pacman.png", opts).unwrap();
         let zeros = vec![0u8; 1024 * 1024];
         let mut written = 0u64;
-        let target = MAX_ARTWORK_ZIP_ENTRY_BYTES + 1024;
+        let target = MAX_ENTRY_BYTES + 1024;
         while written < target {
             let chunk = ((target - written) as usize).min(zeros.len());
             w.write_all(&zeros[..chunk]).unwrap();
@@ -522,15 +521,17 @@ fn t5_mame_launcher_game_preferred_mame_and_stderr_capture() {
     cfg.selected_mame_index = 0;
     cfg.game_preferred_mame.insert("pacman".to_string(), 1);
 
-    let (tx, rx) = mpsc::channel::<GameSessionEnded>();
-    launch_game_watched("pacman", Some("cart1"), &cfg, tx).expect("spawn preferred mame");
+    let (tx, rx) = mpsc::channel();
+    let report = move |exit| tx.send(exit).unwrap();
+    launch_game_monitored("pacman", Some("cart1"), &cfg, report).expect("spawn preferred mame");
     let ended = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("receive session end");
 
     assert_eq!(ended.rom_name, "pacman");
-    assert_eq!(ended.exit_code, Some(3));
-    assert!(ended.stderr_output.contains("missing chd file xyz.chd"));
+    let reason = ended.failure_reason().expect("a failed run");
+    assert!(reason.starts_with("MAME exited with code 3"), "{reason}");
+    assert!(reason.contains("missing chd file xyz.chd"), "{reason}");
     let logged = std::fs::read_to_string(&args_log).unwrap();
     assert!(logged.lines().any(|l| l == "pacman"));
     assert!(logged.lines().any(|l| l == "cart1"));
@@ -583,7 +584,7 @@ fn t5_artwork_loader_rejects_oversized_per_game_zip_entry() {
     let snap_dir = dir.path().join("snap");
     std::fs::create_dir_all(&snap_dir).unwrap();
 
-    // Create a valid 4x4 BMP payload padded past MAX_ARTWORK_ZIP_ENTRY_BYTES inside <snap_path>/pacman.zip.
+    // Create a valid 4x4 BMP payload padded past MAX_ENTRY_BYTES inside <snap_path>/pacman.zip.
     let bmp_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
     let mut bmp_cursor = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(bmp_img)
@@ -602,7 +603,7 @@ fn t5_artwork_loader_rejects_oversized_per_game_zip_entry() {
         w.write_all(&bmp_header_and_pixels).unwrap();
         let zeros = vec![0u8; 1024 * 1024];
         let mut written = bmp_header_and_pixels.len() as u64;
-        let target = MAX_ARTWORK_ZIP_ENTRY_BYTES + 1024;
+        let target = MAX_ENTRY_BYTES + 1024;
         while written < target {
             let chunk = ((target - written) as usize).min(zeros.len());
             w.write_all(&zeros[..chunk]).unwrap();
@@ -639,7 +640,7 @@ fn t5_icon_manager_rejects_oversized_icons_zip_entry() {
     let icons_dir = dir.path().join("icons");
     std::fs::create_dir_all(&icons_dir).unwrap();
 
-    // Create a valid 16x16 ICO payload padded past MAX_ICON_ZIP_ENTRY_BYTES inside icons.zip.
+    // Create a valid 16x16 ICO payload padded past MAX_ENTRY_BYTES inside icons.zip.
     let ico_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 220, 80, 255]));
     let mut ico_cursor = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(ico_img)
@@ -658,7 +659,7 @@ fn t5_icon_manager_rejects_oversized_icons_zip_entry() {
         w.write_all(&ico_bytes).unwrap();
         let zeros = vec![0u8; 1024 * 1024];
         let mut written = ico_bytes.len() as u64;
-        let target = MAX_ICON_ZIP_ENTRY_BYTES + 1024;
+        let target = MAX_ENTRY_BYTES + 1024;
         while written < target {
             let chunk = ((target - written) as usize).min(zeros.len());
             w.write_all(&zeros[..chunk]).unwrap();

@@ -677,7 +677,7 @@ impl AdvancedMameSettingsDialog {
             Self::render_option_item(
                 ui,
                 "-exit_after_playback",
-                "exit after recording/playback completes",
+                "close the program at the end of playback",
                 |ui| {
                     if ui
                         .checkbox(&mut properties.miscellaneous.exit_after, "Enabled")
@@ -692,27 +692,9 @@ impl AdvancedMameSettingsDialog {
         ui.add_space(16.0);
 
         Self::render_option_group(ui, Some("Artwork Options"), |ui| {
-            Self::render_option_item(ui, "-filter", "use bilinear filtering for artwork", |ui| {
-                if ui
-                    .checkbox(&mut properties.display.use_bilinear_filtering, "Enabled")
-                    .changed()
-                {
-                    *is_dirty = true;
-                }
-            });
-
             Self::render_option_item(ui, "-burnin", "show burn-in effects", |ui| {
                 if ui
                     .checkbox(&mut properties.miscellaneous.burnin, "Enabled")
-                    .changed()
-                {
-                    *is_dirty = true;
-                }
-            });
-
-            Self::render_option_item(ui, "-artwork_crop", "crop artwork to game screen", |ui| {
-                if ui
-                    .checkbox(&mut properties.miscellaneous.crop, "Enabled")
                     .changed()
                 {
                     *is_dirty = true;
@@ -1432,7 +1414,7 @@ impl AdvancedMameSettingsDialog {
             Self::render_option_item(
                 ui,
                 "-offscreen_reload",
-                "convert lightgun button 2 into offscreen reload",
+                "convert lightgun button 2 into offscreen reload (MAME 0.289 rejects this option)",
                 |ui| {
                     if ui
                         .checkbox(&mut properties.miscellaneous.offscreen_reload, "Enabled")

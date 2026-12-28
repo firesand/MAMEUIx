@@ -16,8 +16,9 @@ members = [
 
 [package]
 name = "mameuix"
-version = "0.1.6"
+version = "0.1.8"
 edition = "2024"
+rust-version = "1.88"
 autoexamples = false
 
 [profile.release]
@@ -42,10 +43,10 @@ anyhow = "1.0.98"
 image = { version = "0.25.6", features = ["png", "jpeg", "ico"] }
 rfd = "0.15.4"
 rayon = "1.10"
-zip = "4.3"
-chrono = { version = "0.4.41", features = ["serde"] }
-quick-xml = "0.38"
-webbrowser = "0.8"
+zip = "9.0.5"
+time = { version = "0.3", features = ["formatting"] }
+quick-xml = "0.41"
+webbrowser = "1.2.2"
 fuzzy-matcher = "0.3.7"
 regex = "1.11"
 thiserror = "2.0"
@@ -67,5 +68,3 @@ tempfile = "3.20"
 # [[bin]]
 # name = "test_bgfx_glsl"
 # path = "src/test_bgfx_glsl.rs"
-
-

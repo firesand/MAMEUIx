@@ -556,6 +556,12 @@ impl XvfbGuard {
                 .stderr(Stdio::piped())
                 .spawn()?;
 
+            // Another test process may pick the same number at the same moment;
+            // the lock file names the server that really owns the display.
+            let server = child.id().to_string();
+            let owns_display =
+                || fs::read_to_string(&lock_path).is_ok_and(|pid| pid.trim() == server);
+
             let start = Instant::now();
             let mut ready = false;
             while start.elapsed() < Duration::from_secs(5) {
@@ -570,7 +576,7 @@ impl XvfbGuard {
                     ready = false;
                     break;
                 }
-                if lock_path.exists()
+                if owns_display()
                     && socket_path.exists()
                     && UnixStream::connect(&socket_path).is_ok()
                 {
@@ -588,10 +594,13 @@ impl XvfbGuard {
                 }));
             }
 
+            let owned = owns_display();
             let _ = child.kill();
             let _ = child.wait();
-            let _ = fs::remove_file(&lock_path);
-            let _ = fs::remove_file(&socket_path);
+            if owned {
+                let _ = fs::remove_file(&lock_path);
+                let _ = fs::remove_file(&socket_path);
+            }
         }
 
         Err(last_err)
@@ -680,6 +689,7 @@ impl X11Driver {
         let script = r#"
 import sys, time
 from Xlib import display, X, Xatom
+from Xlib.ext import xtest
 
 d = display.Display()
 root = d.screen().root
@@ -724,6 +734,13 @@ def find_win(win):
 while time.monotonic() < deadline:
     wid = find_win(root)
     if wid is not None:
+        # The pointer starts mid-screen, where it would highlight a game row in
+        # some screenshots and not in others. Park it on the window's top edge.
+        win = d.create_resource_object('window', wid)
+        geom = win.get_geometry()
+        at = win.translate_coords(root, 0, 0)
+        xtest.fake_input(d, X.MotionNotify, x=geom.width // 2 - at.x, y=2 - at.y)
+        d.sync()
         print(wid)
         sys.exit(0)
     time.sleep(0.05)
@@ -1299,7 +1316,26 @@ impl MockMameBuilder {
         self
     }
 
+    /// Machines that list no media get a ROM, as MAME has for the games they
+    /// stand for: MAMEUIx hides systems that need none by default.
     pub fn with_listxml(mut self, xml: &str) -> Self {
+        let mut listed = String::with_capacity(xml.len());
+        for (i, machine) in xml.split("<machine ").enumerate() {
+            if i > 0 {
+                listed.push_str("<machine ");
+            }
+            match machine.split_once('>') {
+                Some((attributes, body))
+                    if i > 0 && !body.contains("<rom ") && !body.contains("<disk ") =>
+                {
+                    listed.push_str(attributes);
+                    listed.push_str("><rom name=\"program.bin\" size=\"1\"/>");
+                    listed.push_str(body);
+                }
+                _ => listed.push_str(machine),
+            }
+        }
+        let xml = listed.as_str();
         self.listxml = xml.to_string();
         self
     }
@@ -1613,7 +1649,10 @@ impl FixtureFactory {
     pub fn read_zip_entries(path: &Path) -> io::Result<HashSet<String>> {
         let file = fs::File::open(path)?;
         let archive = ZipArchive::new(file).map_err(io::Error::other)?;
-        Ok(archive.file_names().map(ToOwned::to_owned).collect())
+        let names = archive.file_names();
+        names
+            .map(|name| name.map(|name| name.into_owned()).map_err(io::Error::other))
+            .collect()
     }
 
     pub fn write_dummy_rom_zip(

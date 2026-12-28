@@ -35,7 +35,8 @@ impl NotificationManager {
         self.push(ToastKind::Error, title, message, 5.0);
     }
 
-    /// An error whose message takes longer to read.
+    /// An error whose explanation the user needs time to read, such as MAME's
+    /// own message for a failed launch.
     pub fn error_detailed(&mut self, title: impl Into<String>, message: impl Into<String>) {
         self.push(ToastKind::Error, title, message, 12.0);
     }

@@ -21,12 +21,24 @@ enum PreferencesTab {
 
 #[derive(Clone)]
 struct PreferencesDraft {
-    original_theme: Theme,
     draft_prefs: Preferences,
     draft_theme: Theme,
+    /// The theme in use when the dialog opened.
+    original_theme: Theme,
 }
 
 impl PreferencesDialog {
+    fn draft_id() -> egui::Id {
+        egui::Id::new("preferences_dialog_draft")
+    }
+
+    /// The other theme picked in the open dialog, and not yet accepted with `OK`.
+    pub fn previewed_theme(ctx: &egui::Context) -> Option<Theme> {
+        ctx.data(|d| d.get_temp::<PreferencesDraft>(Self::draft_id()))
+            .filter(|draft| draft.draft_theme != draft.original_theme)
+            .map(|draft| draft.draft_theme)
+    }
+
     /// Display the preferences dialog with tabs (compatibility wrapper).
     pub fn show(
         ctx: &egui::Context,
@@ -39,7 +51,8 @@ impl PreferencesDialog {
     }
 
     /// Transactional preferences dialog: edits a draft and commits ONLY on `OK`.
-    /// `Cancel` and window `X` discard all changes and restore the original theme.
+    /// `Cancel` and window `X` discard all changes. While the dialog is open, the
+    /// main window shows the theme picked in it: see [`Self::previewed_theme`].
     pub fn show_transactional(
         ctx: &egui::Context,
         prefs: &mut Preferences,
@@ -51,7 +64,7 @@ impl PreferencesDialog {
         SteamUi::apply(ctx);
 
         let tab_id = egui::Id::new("preferences_dialog_state");
-        let draft_id = egui::Id::new("preferences_dialog_draft");
+        let draft_id = Self::draft_id();
 
         let mut selected_tab = ctx.data_mut(|d| {
             d.get_temp::<PreferencesTab>(tab_id)
@@ -61,12 +74,11 @@ impl PreferencesDialog {
         let mut draft = ctx.data_mut(|d| {
             d.get_temp::<PreferencesDraft>(draft_id)
                 .unwrap_or_else(|| PreferencesDraft {
-                    original_theme: theme.clone(),
                     draft_prefs: prefs.clone(),
                     draft_theme: theme.clone(),
+                    original_theme: theme.clone(),
                 })
         });
-        let theme_before_frame = draft.draft_theme.clone();
 
         let mut ok_clicked = false;
         let mut cancel_clicked = false;
@@ -167,41 +179,34 @@ impl PreferencesDialog {
                     if ui.button("Cancel").clicked() {
                         cancel_clicked = true;
                     }
-                    if ui.button("Apply").clicked() {
-                        draft.draft_theme.apply(ctx);
-                        SteamUi::apply(ctx);
-                    }
                 });
             });
 
-        if ok_clicked {
-            *prefs = draft.draft_prefs;
-            *theme = draft.draft_theme;
-            theme.apply(ctx);
-            ctx.data_mut(|d| d.remove::<PreferencesDraft>(draft_id));
-            *open = false;
-            return PreferencesOutcome::Saved;
-        }
+        // The main window applies the selected theme itself, every frame: the
+        // draft one while this dialog is open. The dialog's own style must not
+        // leak into it.
+        ctx.set_style(previous_style);
 
-        if cancel_clicked || !*open {
-            if draft.draft_theme != draft.original_theme {
-                draft.original_theme.apply(ctx);
-            } else {
-                ctx.set_style(previous_style);
-            }
-            ctx.data_mut(|d| d.remove::<PreferencesDraft>(draft_id));
-            *open = false;
-            return PreferencesOutcome::Cancelled;
-        }
-
-        if draft.draft_theme != theme_before_frame {
-            draft.draft_theme.apply(ctx);
+        let outcome = if ok_clicked {
+            PreferencesOutcome::Saved
+        } else if cancel_clicked || !*open {
+            PreferencesOutcome::Cancelled
         } else {
-            ctx.set_style(previous_style);
+            ctx.data_mut(|d| d.insert_temp(draft_id, draft));
+            return PreferencesOutcome::Open;
+        };
+        if ok_clicked {
+            // The interface size is not edited here, and may have been changed
+            // from the keyboard since the draft was made.
+            let ui_scale = prefs.ui_scale;
+            *prefs = draft.draft_prefs;
+            prefs.ui_scale = ui_scale;
+            *theme = draft.draft_theme;
         }
-
-        ctx.data_mut(|d| d.insert_temp(draft_id, draft));
-        PreferencesOutcome::Open
+        *open = false;
+        ctx.data_mut(|d| d.remove::<PreferencesDraft>(draft_id));
+        ctx.request_repaint();
+        outcome
     }
 
     fn show_general_tab_static(ui: &mut egui::Ui, prefs: &mut Preferences, has_catver_ini: bool) {
@@ -398,25 +403,9 @@ impl PreferencesDialog {
                     columns[column].horizontal(|ui| {
                         if ui.radio(is_selected, theme_option.display_name()).clicked() {
                             *theme = theme_option.clone();
-                            theme_option.apply(ctx);
                             ctx.request_repaint();
                         }
                     });
-                }
-            });
-
-            // Add a test button to verify theme application
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("Test Theme").clicked() {
-                    theme.apply(ctx);
-                    SteamUi::apply(ctx);
-                    ctx.request_repaint();
-                }
-                if ui.button("Apply Theme").clicked() {
-                    theme.apply(ctx);
-                    SteamUi::apply(ctx);
-                    ctx.request_repaint();
                 }
             });
         });
@@ -623,6 +612,11 @@ mod tests {
         let _ = click_at(&ctx, dark_blue_pos, &mut prefs, &mut theme, &mut open);
         // External theme must NOT have mutated yet!
         assert_eq!(theme, Theme::ModernSpacious);
+        // The main window shows it already, and the dialog keeps its own style.
+        assert_eq!(
+            PreferencesDialog::previewed_theme(&ctx),
+            Some(Theme::DarkBlue)
+        );
 
         // Click Cancel -> must rollback without touching prefs or theme
         let cancel_pos = find_text_center(&out_disp, "Cancel").expect("Cancel button");
@@ -631,6 +625,7 @@ mod tests {
         assert!(!open);
         assert!(prefs.confirm_exit);
         assert_eq!(theme, Theme::ModernSpacious);
+        assert_eq!(PreferencesDialog::previewed_theme(&ctx), None);
 
         // Re-open in a clean frame pass, toggle confirm_exit, and click OK -> must commit and return Saved
         let ctx_ok = egui::Context::default();
@@ -710,7 +705,7 @@ mod tests {
             );
         }
 
-        for label in ["Search for new games at startup", "OK", "Cancel", "Apply"] {
+        for label in ["Search for new games at startup", "OK", "Cancel"] {
             let pos = find_text_center(&out, label)
                 .unwrap_or_else(|| panic!("button/control '{label}' must be rendered"));
             assert!(

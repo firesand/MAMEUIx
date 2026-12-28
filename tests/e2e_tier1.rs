@@ -190,13 +190,13 @@ fn scroll_detail_to_history(driver: &X11Driver, wid: u64) {
 
 fn launch_legacy_classic_first_row(driver: &X11Driver, wid: u64, wait_after: Duration) {
     // In LegacyClassic (mame_app.rs:722-728), `Up` from None clamps to filtered[0],
-    // then clicking the toolbar "▶ Play" button (65, 45) launches selected_game.
+    // then clicking the toolbar "▶ Play" button (68, 61) launches selected_game.
     driver
         .send_keys(wid, &["Up"])
         .expect("select first row in LegacyClassic");
     thread::sleep(Duration::from_millis(120));
     driver
-        .click_at(wid, 65, 45)
+        .click_at(wid, 68, 61)
         .expect("click LegacyClassic toolbar Play button");
     thread::sleep(wait_after);
 }
@@ -1554,7 +1554,10 @@ fn t1_f05_05_real_mame_listxml_exposes_chips_displays_disks_and_softwarelists() 
                     && let Ok(Some(attr)) = e.try_get_attribute("name")
                 {
                     current_machine = attr
-                        .decode_and_unescape_value(reader.decoder())
+                        .decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            reader.decoder(),
+                        )
                         .ok()
                         .map(|c| c.into_owned());
                 } else {
@@ -3977,7 +3980,10 @@ fn t1_f14_01_system_hash_a2600_xml_parses_software_entries() {
                 if tag == "softwarelist"
                     && let Ok(Some(attr)) = e.try_get_attribute("name")
                     && attr
-                        .decode_and_unescape_value(reader.decoder())
+                        .decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            reader.decoder(),
+                        )
                         .ok()
                         .as_deref()
                         == Some("a2600")
@@ -3986,7 +3992,10 @@ fn t1_f14_01_system_hash_a2600_xml_parses_software_entries() {
                 } else if tag == "software" {
                     if let Ok(Some(attr)) = e.try_get_attribute("name")
                         && attr
-                            .decode_and_unescape_value(reader.decoder())
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                reader.decoder(),
+                            )
                             .ok()
                             .as_deref()
                             == Some("combat")
@@ -3999,7 +4008,10 @@ fn t1_f14_01_system_hash_a2600_xml_parses_software_entries() {
                 } else if tag == "part"
                     && let Ok(Some(attr)) = e.try_get_attribute("name")
                     && attr
-                        .decode_and_unescape_value(reader.decoder())
+                        .decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            reader.decoder(),
+                        )
                         .ok()
                         .as_deref()
                         == Some("cart")
@@ -4355,10 +4367,10 @@ fn t1_f15_04_preferences_dialog_cancel_discards_and_ok_persists_atomically() {
         .capture_window_rgba(w1)
         .expect("capture before Preferences");
 
-    driver.click_at(w1, 107, 11).expect("click Options menu");
+    driver.click_at(w1, 130, 20).expect("click Options menu");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(w1, 140, 56)
+        .click_at(w1, 152, 75)
         .expect("click Preferences item");
     thread::sleep(Duration::from_millis(350));
     let pref_open = driver
@@ -4372,11 +4384,11 @@ fn t1_f15_04_preferences_dialog_cancel_discards_and_ok_persists_atomically() {
 
     // Toggle Checkbox 0 (Search for new games at startup) then click Cancel
     driver
-        .click_at(w1, 592, 290)
+        .click_at(w1, 594, 306)
         .expect("toggle search_new_games checkbox");
     thread::sleep(Duration::from_millis(150));
     driver
-        .click_at(w1, 1067, 665)
+        .click_at(w1, 1101, 666)
         .expect("click Preferences Cancel");
     thread::sleep(Duration::from_millis(250));
     wait_close_gracefully(&driver, w1, m1);
@@ -4405,18 +4417,18 @@ fn t1_f15_04_preferences_dialog_cancel_discards_and_ok_persists_atomically() {
         .expect("wait")
         .expect("wid");
     thread::sleep(Duration::from_millis(650));
-    driver.click_at(w2, 107, 11).expect("click Options menu");
+    driver.click_at(w2, 130, 20).expect("click Options menu");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(w2, 140, 56)
+        .click_at(w2, 152, 75)
         .expect("click Preferences item");
     thread::sleep(Duration::from_millis(350));
     driver
-        .click_at(w2, 592, 290)
+        .click_at(w2, 594, 306)
         .expect("toggle search_new_games checkbox");
     thread::sleep(Duration::from_millis(150));
     driver
-        .click_at(w2, 1148, 665)
+        .click_at(w2, 1171, 666)
         .expect("click Preferences OK");
     thread::sleep(Duration::from_millis(250));
     wait_close_gracefully(&driver, w2, m2);
@@ -4466,17 +4478,17 @@ fn t1_f15_05_legacy_plugin_support_info_and_properties_do_not_block_ui() {
         .expect("capture before menu/dialog");
 
     // Trigger Tools -> Plugin Support Info (which runs a 1.5s mock -showconfig / -showplugins)
-    driver.click_at(wid, 156, 11).expect("click Tools menu");
+    driver.click_at(wid, 186, 20).expect("click Tools menu");
     thread::sleep(Duration::from_millis(250));
     let t_click = Instant::now();
     driver
-        .click_at(wid, 180, 90)
+        .click_at(wid, 254, 119)
         .expect("click Plugin Support Info");
 
-    // Immediately click toolbar "ℹ Properties" button (182, 45) while plugin probe is still sleeping 1.5s
+    // Immediately click toolbar "ℹ Properties" button (187, 61) while plugin probe is still sleeping 1.5s
     thread::sleep(Duration::from_millis(120));
     driver
-        .click_at(wid, 182, 45)
+        .click_at(wid, 187, 61)
         .expect("click Properties toolbar button");
     thread::sleep(Duration::from_millis(250));
     let prop_shot = driver

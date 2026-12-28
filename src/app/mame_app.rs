@@ -2,9 +2,11 @@
 // File utama yang mengkoordinasikan seluruh aplikasi
 // FIXED VERSION dengan optimasi untuk handle 48,000+ games
 
-use crate::mame::{GameScanner, GameSessionEnded, PluginSupport};
+use crate::mame::{GameExit, GameScanner, PluginSupport};
 use crate::models::*;
 use crate::ui::components::mame_finder::MameFinderDialog;
+use crate::ui::components::preferences::PreferencesDialog;
+use crate::ui::components::steam_ui::SteamUi;
 use crate::ui::dock::{
     DockTab, MameTabViewer, create_default_layout, dock_style, restore_dock_state,
     serialize_dock_state,
@@ -26,6 +28,36 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Only an in-flight scan should prevent a new load; errors are retryable.
+fn can_start_mame_load(stage: LoadingStage) -> bool {
+    matches!(
+        stage,
+        LoadingStage::Idle | LoadingStage::Complete | LoadingStage::Error
+    )
+}
+
+/// Record a finished run in the play statistics. A run that did not exit
+/// successfully is not a play: nothing is recorded and its reason is returned
+/// so the caller can show it.
+fn record_game_exit(config: &mut AppConfig, exit: &GameExit) -> Option<String> {
+    if let Some(reason) = exit.failure_reason() {
+        return Some(reason);
+    }
+
+    let stats = config.game_stats.entry(exit.rom_name.clone()).or_default();
+    stats.play_count = stats.play_count.saturating_add(1);
+    // RFC 3339 in UTC. Formatting a UTC timestamp cannot fail for the
+    // current date range, so a failure only leaves the field unchanged.
+    if let Ok(now) =
+        time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)
+    {
+        stats.last_played = Some(now);
+    }
+    let seconds = u32::try_from(exit.play_time.as_secs()).unwrap_or(u32::MAX);
+    stats.total_play_time = stats.total_play_time.saturating_add(seconds);
+    None
+}
 
 #[derive(Debug, Default)]
 struct PerPassRenderGuard {
@@ -83,11 +115,11 @@ pub struct MameApp {
     pub performance_manager: PerformanceManager, // Monitor FPS dan lag
     pub last_verify_gen: u64,
 
-    // Watched launch sessions & errors
-    session_tx: mpsc::Sender<GameSessionEnded>,
-    session_rx: mpsc::Receiver<GameSessionEnded>,
-    active_sessions: usize,
-    egui_ctx: Option<egui::Context>,
+    // Exits reported by the thread that watches each launched game.
+    game_exit_tx: mpsc::Sender<GameExit>,
+    game_exit_rx: mpsc::Receiver<GameExit>,
+    // Lets a watcher thread wake the UI when a game exits while the window is idle.
+    repaint_ctx: egui::Context,
     pub last_launch_error: Option<(String, String)>,
 
     // Async plugin support info modal
@@ -104,11 +136,12 @@ pub struct MameApp {
     // Dialog management
     pub dialog_manager: DialogManager,
 
-    // Theme management
-    pub theme_applied: bool,
-
-    // Protect globally identified legacy chrome from accidental duplicate rendering.
+    // Protect globally identified chrome from duplicate rendering in one pass.
     toolbar_render_guard: PerPassRenderGuard,
+
+    // The interface size last handed to egui, to tell a change made with
+    // egui's own zoom shortcuts from one made in the settings.
+    applied_ui_scale: Option<f32>,
 
     pub dock_tree: DockState<DockTab>,
     pub hardware_filter: Option<HardwareFilter>,
@@ -156,6 +189,9 @@ impl MameApp {
         config.filter_settings.migrate_from_legacy();
 
         let mut app = Self::build_app(config, runtime_shell_override);
+        app.repaint_ctx = cc.egui_ctx.clone();
+        // Settings that could not be used as stored must not vanish silently.
+        // This is shown even when routine notifications are turned off.
         if let Some(notice) = notice {
             log::warn!("{notice}");
             app.notifications.error_detailed("Settings", notice);
@@ -195,7 +231,7 @@ impl MameApp {
         config: AppConfig,
         runtime_shell_override: Option<UiShellMode>,
     ) -> Self {
-        let (session_tx, session_rx) = mpsc::channel();
+        let (game_exit_tx, game_exit_rx) = mpsc::channel();
         let dock_tree = restore_dock_state(config.dock_state_json.as_deref());
         let mut performance_manager = PerformanceManager::new();
         performance_manager.set_debug_info_visible(config.preferences.show_fps);
@@ -233,10 +269,9 @@ impl MameApp {
             ),
             performance_manager,
             last_verify_gen: 0,
-            session_tx,
-            session_rx,
-            active_sessions: 0,
-            egui_ctx: None,
+            game_exit_tx,
+            game_exit_rx,
+            repaint_ctx: egui::Context::default(),
             last_launch_error: None,
             plugin_info_rx: None,
             plugin_info_window_open: false,
@@ -246,8 +281,8 @@ impl MameApp {
             last_fullscreen_applied,
             last_pref_window_size,
             dialog_manager: DialogManager::new(),
-            theme_applied: false,
             toolbar_render_guard: PerPassRenderGuard::default(),
+            applied_ui_scale: None,
             dock_tree,
             hardware_filter: HardwareFilter::load_from_config(&config),
             notifications: NotificationManager::new(),
@@ -277,7 +312,7 @@ impl MameApp {
     pub fn clear_artwork_caches(&mut self) {
         self.artwork_panel.clear_caches();
         if let Some(shell) = self.redesign_shell.as_mut() {
-            shell.state.artwork_loader.clear_caches();
+            shell.state.artwork_loader.clear_cache();
         }
     }
 
@@ -322,12 +357,21 @@ impl MameApp {
         }
     }
 
+    /// Make every game list show changed data.
+    fn refresh_game_lists(&mut self) {
+        self.game_list.invalidate_cache();
+        self.game_list_view.invalidate_cache();
+        if let Some(shell) = self.redesign_shell.as_mut() {
+            shell.state.mark_sidebar_stats_dirty();
+            shell.state.mark_table_dirty();
+        }
+    }
+
     /// Build game index untuk fast lookup - CRITICAL untuk performance!
     pub fn build_game_index(&mut self) {
         self.game_index_manager
             .build_game_index(&self.games, &self.config.favorite_games);
-        self.game_list.invalidate_cache();
-        self.game_list_view.invalidate_cache();
+        self.refresh_game_lists();
     }
 
     /// OPTIMIZED: Update filtered games cache dengan GameIndex
@@ -377,15 +421,21 @@ impl MameApp {
         let game_name = game.name.clone();
         let game_description = game.description.clone();
 
-        match crate::mame::launch_game_watched_with_repaint(
+        let exit_tx = self.game_exit_tx.clone();
+        let repaint_ctx = self.repaint_ctx.clone();
+        let launched = crate::mame::launch_game_monitored(
             &game_name,
             software_name,
             &self.config,
-            self.session_tx.clone(),
-            self.egui_ctx.clone(),
-        ) {
+            move |exit| {
+                // The window may be idle behind the game; wake it to handle the exit.
+                let _ = exit_tx.send(exit);
+                repaint_ctx.request_repaint();
+            },
+        );
+
+        match launched {
             Ok(()) => {
-                self.active_sessions += 1;
                 self.last_launch_error = None;
                 if self.config.preferences.enable_toast_notifications {
                     let msg = match software_name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -395,14 +445,85 @@ impl MameApp {
                     self.notifications.info("Launching", msg);
                 }
             }
+            // A failure is shown even when routine notifications are turned
+            // off: not every screen shows `last_launch_error`.
             Err(error) => {
-                log::error!("Failed to launch '{}': {}", game_name, error);
-                self.last_launch_error = Some((game_name, error.clone()));
-                if self.config.preferences.enable_toast_notifications {
-                    self.notifications.error("Launch failed", error);
-                }
+                log::error!("Failed to launch '{game_name}': {error}");
+                self.notifications
+                    .error_detailed("Launch failed", format!("{game_description}\n{error}"));
+                self.last_launch_error = Some((game_name, error.to_string()));
             }
         }
+    }
+
+    /// Keep the interface size setting and egui's zoom in step. The setting is
+    /// handed to egui; a change made with egui's own shortcuts (Ctrl +, Ctrl -,
+    /// Ctrl 0) is taken back into the setting so that it is remembered.
+    /// Returns whether the setting changed and should be saved.
+    fn sync_ui_scale(&mut self, ctx: &egui::Context) -> bool {
+        // egui moves in steps of a tenth; anything smaller is rounding.
+        const SAME: f32 = 0.005;
+        let current = ctx.zoom_factor();
+        let changed_from_keyboard = self
+            .applied_ui_scale
+            .is_some_and(|applied| (current - applied).abs() > SAME);
+        if changed_from_keyboard {
+            self.config.preferences.ui_scale = current;
+        }
+        let wanted = self.config.preferences.clamped_ui_scale();
+        self.config.preferences.ui_scale = wanted;
+        if (current - wanted).abs() > SAME {
+            // Takes effect at the start of the next pass.
+            ctx.set_zoom_factor(wanted);
+        }
+        self.applied_ui_scale = Some(wanted);
+        changed_from_keyboard
+    }
+
+    /// The redesign has one search box and no field selector, so there a
+    /// search covers title, set name, manufacturer and year. The legacy shells
+    /// keep their explicit search modes. The stored filters are the same for
+    /// both, so changing shell alone has to refresh the results.
+    fn follow_shell_search_scope(&mut self) {
+        let all_fields = self.active_ui_shell() == UiShellMode::RedesignPreview;
+        if self.game_index_manager.set_search_all_fields(all_fields) {
+            self.refresh_game_lists();
+        }
+    }
+
+    /// Handle the games that exited since the last frame: count the successful
+    /// runs as plays and report the others. Returns whether there were any.
+    pub fn process_game_exits(&mut self) -> bool {
+        let exits: Vec<GameExit> = self.game_exit_rx.try_iter().collect();
+        for exit in &exits {
+            let Some(reason) = record_game_exit(&mut self.config, exit) else {
+                self.show_recorded_play(&exit.rom_name);
+                continue;
+            };
+            let index = self.game_index_manager.game_index.as_ref();
+            let game = index
+                .and_then(|index| index.get_game_index(&exit.rom_name))
+                .and_then(|idx| self.games.get(idx))
+                .map_or(exit.rom_name.as_str(), |game| game.description.as_str());
+            log::error!("{game} ({}): {reason}", exit.rom_name);
+            self.notifications.error_detailed(
+                format!("{} reported an error", exit.emulator),
+                format!("{game}\n{reason}"),
+            );
+            self.last_launch_error = Some((exit.rom_name.clone(), reason));
+        }
+        !exits.is_empty()
+    }
+
+    /// Bring the game lists up to date with a play that was just recorded.
+    fn show_recorded_play(&mut self, rom_name: &str) {
+        let played = self.config.game_stats.get(rom_name);
+        let play_count = played.map_or(0, |stats| stats.play_count);
+        if let Some(game) = self.games.iter_mut().find(|g| g.name == rom_name) {
+            game.play_count = play_count;
+        }
+        self.refresh_game_lists();
+        self.auto_save_config();
     }
 
     /// Process pending search after debounce delay
@@ -444,10 +565,7 @@ impl MameApp {
     }
 
     fn load_mame_data_with_options(&mut self, force_rescan: bool) {
-        if self.loading_stage != LoadingStage::Idle
-            && self.loading_stage != LoadingStage::Complete
-            && self.loading_stage != LoadingStage::Error
-        {
+        if !can_start_mame_load(self.loading_stage) {
             log::debug!("Load already in progress, skipping...");
             return;
         }
@@ -802,12 +920,7 @@ impl MameApp {
 
         if !self.games.is_empty() {
             self.game_index_manager.mark_cache_dirty();
-            self.game_list.invalidate_cache();
-            self.game_list_view.invalidate_cache();
-            if let Some(shell) = self.redesign_shell.as_mut() {
-                shell.state.mark_sidebar_stats_dirty();
-                shell.state.mark_table_dirty();
-            }
+            self.refresh_game_lists();
             self.update_filtered_games_cache();
         }
     }
@@ -838,71 +951,6 @@ impl MameApp {
         self.auto_save_config();
     }
 
-    pub fn update_game_stats(&mut self, rom_name: &str, play_time: u32) {
-        let stats = self
-            .config
-            .game_stats
-            .entry(rom_name.to_string())
-            .or_default();
-
-        stats.play_count += 1;
-        stats.last_played = Some(chrono::Utc::now().to_rfc3339());
-        stats.total_play_time += play_time;
-
-        if let Some(idx) = self
-            .game_index_manager
-            .game_index
-            .as_ref()
-            .and_then(|index| index.get_game_index(rom_name))
-        {
-            if let Some(game) = self.games.get_mut(idx) {
-                game.play_count = stats.play_count;
-            }
-        } else if let Some(game) = self.games.iter_mut().find(|g| g.name == rom_name) {
-            game.play_count = stats.play_count;
-        }
-
-        self.auto_save_config();
-    }
-
-    pub fn apply_session_ended(&mut self, ended: GameSessionEnded) {
-        if ended.exit_code == Some(0) {
-            self.update_game_stats(&ended.rom_name, ended.play_time_secs as u32);
-            if let Some(shell) = self.redesign_shell.as_mut() {
-                shell.state.mark_sidebar_stats_dirty();
-                shell.state.mark_table_dirty();
-            }
-            self.game_list.invalidate_cache();
-            self.game_list_view.invalidate_cache();
-        } else {
-            let trimmed_err = ended.stderr_output.trim();
-            let err_text = if trimmed_err.is_empty() {
-                match ended.exit_code {
-                    Some(code) => format!("MAME exited with status code {code}"),
-                    None => "MAME terminated unexpectedly".to_string(),
-                }
-            } else {
-                trimmed_err.to_string()
-            };
-            log::error!("MAME launch failed for '{}': {}", ended.rom_name, err_text);
-            self.last_launch_error = Some((ended.rom_name.clone(), err_text.clone()));
-            if self.config.preferences.enable_toast_notifications {
-                self.notifications
-                    .error(format!("MAME error ({})", ended.rom_name), err_text);
-            }
-        }
-    }
-
-    pub fn poll_game_sessions(&mut self) -> bool {
-        let mut any = false;
-        while let Ok(ended) = self.session_rx.try_recv() {
-            self.active_sessions = self.active_sessions.saturating_sub(1);
-            self.apply_session_ended(ended);
-            any = true;
-        }
-        any
-    }
-
     pub fn init_default_icon(&mut self, ctx: &egui::Context) {
         self.icon_manager
             .init_default_icon(ctx, self.config.icon_size);
@@ -929,12 +977,7 @@ impl MameApp {
             .apply_to_games_if_dirty(&mut self.games, &mut self.last_verify_gen);
         if changed {
             self.game_index_manager.mark_cache_dirty();
-            self.game_list.invalidate_cache();
-            self.game_list_view.invalidate_cache();
-            if let Some(shell) = self.redesign_shell.as_mut() {
-                shell.state.mark_sidebar_stats_dirty();
-                shell.state.mark_table_dirty();
-            }
+            self.refresh_game_lists();
         }
         changed
     }
@@ -1036,10 +1079,13 @@ impl MameApp {
 /// CRITICAL: Optimized App trait implementation
 impl eframe::App for MameApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.egui_ctx = Some(ctx.clone());
-
         // Update performance monitor
         self.performance_manager.frame_start();
+
+        if self.sync_ui_scale(ctx) {
+            self.save_config();
+        }
+        self.follow_shell_search_scope();
 
         // Batch all state updates before rendering
         let mut needs_repaint = false;
@@ -1070,8 +1116,8 @@ impl eframe::App for MameApp {
             self.config.selected_rom = Some(game.name.clone());
         }
 
-        // Drain background watched MAME launches BEFORE taking self.redesign_shell
-        if self.poll_game_sessions() {
+        // Before drawing, which takes self.redesign_shell.
+        if self.process_game_exits() {
             needs_repaint = true;
         }
 
@@ -1187,19 +1233,10 @@ impl eframe::App for MameApp {
         // Smart repaint scheduling
         if needs_repaint
             || self.plugin_info_loading
-            || self.active_sessions > 0
             || (self.loading_stage == LoadingStage::LoadingMame
                 || self.loading_stage == LoadingStage::ScanningRoms)
         {
             ctx.request_repaint_after(Duration::from_millis(100));
-        }
-
-        if active_shell == UiShellMode::RedesignPreview {
-            // Redesign uses its own token theme; don't apply legacy theme first.
-            self.theme_applied = true;
-        } else if !self.theme_applied {
-            self.config.theme.apply(ctx);
-            self.theme_applied = true;
         }
 
         if self.icon_manager.default_icon_texture.is_none() && self.config.show_rom_icons {
@@ -1214,29 +1251,7 @@ impl eframe::App for MameApp {
             ctx.request_repaint();
         }
 
-        if active_shell == UiShellMode::RedesignPreview {
-            if let Some(mut shell) = self.redesign_shell.take() {
-                shell.show(ctx, self);
-                self.redesign_shell = Some(shell);
-            }
-        } else {
-            // Legacy chrome is owned here; content renderers must not recreate it.
-            self.show_toolbar(ctx);
-
-            match active_shell {
-                UiShellMode::LegacyClassic => self.show_classic_content(ctx),
-                UiShellMode::LegacyDock | UiShellMode::RedesignPreview => {
-                    self.show_dock_layout(ctx);
-                }
-            }
-
-            // Legacy status bar
-            egui::TopBottomPanel::bottom("status_bar")
-                .exact_height(40.0)
-                .show(ctx, |ui| {
-                    self.show_legacy_status_bar(ui);
-                });
-        }
+        self.show_main_layout(ctx);
 
         // Dialogs + toasts run for both legacy and redesign shells
         let dialog_actions = self.dialog_manager.render_dialogs(
@@ -1291,9 +1306,9 @@ impl eframe::App for MameApp {
         self.show_launch_error_modal(ctx);
         self.show_confirm_exit_modal(ctx);
 
-        if self.config.preferences.enable_toast_notifications {
-            self.notifications.show(ctx);
-        }
+        // Routine toasts are only queued when the preference allows them;
+        // launch failures are queued regardless and must still be drawn.
+        self.notifications.show(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1510,94 +1525,95 @@ impl MameApp {
         }
     }
 
+    /// The selected theme, or the one tried out in the preferences.
+    fn shown_theme(&self, ctx: &egui::Context) -> Theme {
+        let open = self.dialog_manager.is_dialog_open(DialogType::Preferences);
+        let tried_out = PreferencesDialog::previewed_theme(ctx).filter(|_| open);
+        tried_out.unwrap_or_else(|| self.config.theme.clone())
+    }
+
+    fn show_main_layout(&mut self, ctx: &egui::Context) {
+        let active_shell = self.active_ui_shell();
+        if active_shell == UiShellMode::RedesignPreview {
+            if let Some(mut shell) = self.redesign_shell.take() {
+                shell.show(ctx, self);
+                self.redesign_shell = Some(shell);
+            }
+        } else {
+            // Apply the selected full style before every legacy frame. Dialogs can
+            // change the theme or shell live, so a one-time flag can become stale.
+            if let Some(shell) = self.redesign_shell.as_mut() {
+                shell.state.style_applied = false;
+            }
+            self.shown_theme(ctx).apply(ctx);
+            // Both legacy layouts share one toolbar; each renders only its content.
+            self.show_toolbar(ctx);
+
+            // Reserve the footer before the content panels consume the remaining area.
+            egui::TopBottomPanel::bottom("status_bar")
+                .frame(
+                    egui::Frame::new()
+                        .fill(ctx.style().visuals.panel_fill)
+                        .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke)
+                        .inner_margin(egui::Margin::symmetric(16, 4)),
+                )
+                .exact_height(40.0)
+                .show(ctx, |ui| {
+                    self.show_legacy_status_bar(ui);
+                });
+
+            match active_shell {
+                UiShellMode::LegacyClassic => self.show_classic_content(ctx),
+                UiShellMode::LegacyDock | UiShellMode::RedesignPreview => {
+                    self.show_dock_layout(ctx);
+                }
+            }
+        }
+    }
+
     fn show_classic_content(&mut self, ctx: &egui::Context) {
-        // Left sidebar with improved styling - ENHANCED: More flexible resizing
+        let outer_frame = egui::Frame::new()
+            .fill(ctx.style().visuals.panel_fill)
+            .inner_margin(egui::Margin::same(12));
         egui::SidePanel::left("sidebar")
             .resizable(true)
-            .default_width(280.0)
+            .default_width(300.0)
             .min_width(100.0)
             .max_width(500.0)
-            .show(ctx, |ui| {
-                self.render_sidebar_panel(ui);
-            });
+            .frame(outer_frame)
+            .show(ctx, |ui| self.render_sidebar_panel(ui));
 
-        // Right panel with improved layout - ENHANCED: Much more flexible resizing
         egui::SidePanel::right("artwork")
             .resizable(true)
-            .default_width(350.0) // Default width
-            .min_width(100.0) // ENHANCED: Much smaller minimum for maximum flexibility
-            .max_width(1000.0) // ENHANCED: Much larger maximum for wide panels
+            .default_width(350.0)
+            .min_width(100.0)
+            .max_width(1000.0)
+            .frame(outer_frame)
             .show(ctx, |ui| {
-                ui.add_space(12.0); // Add top padding
-
-                // Split the panel vertically with better proportions
-                // ENHANCED: Give history panel more space for MAME info content
-                let available_height = ui.available_height();
-                let artwork_height = available_height * 0.45; // 45% for artwork (reduced from 60%)
-                let history_height = available_height * 0.55; // 55% for history (increased from 40%)
-
-                // Top section - Artwork panel
+                let artwork_height = (ui.available_height() - 12.0).max(0.0) * 0.45;
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), artwork_height),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                        ui.label(
-                            egui::RichText::new("Game Artwork")
-                                .heading()
-                                .color(egui::Color32::from_rgb(64, 156, 255)),
-                        );
-                        ui.add_space(8.0);
-                        self.artwork_panel.show(
-                            ui,
-                            &self.selected_game,
-                            &self.games,
-                            &self.config.extra_asset_dirs,
-                            &self.config,
-                        );
+                        SteamUi::content_frame(ui.style()).show(ui, |ui| {
+                            self.render_artwork_panel(ui);
+                        });
                     },
                 );
-
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(16.0);
-
-                // Bottom section - History panel
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), history_height),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new("Game History")
-                                .heading()
-                                .color(egui::Color32::from_rgb(64, 156, 255)),
-                        );
-                        ui.add_space(8.0);
-
-                        // Update history panel with selected game
-                        if let Some(idx) = self.selected_game {
-                            if let Some(game) = self.games.get(idx) {
-                                self.history_panel.set_selected_game(
-                                    Some(game.name.clone()),
-                                    Some(game.name.clone()),
-                                    &self.config,
-                                );
-                            }
-                        } else {
-                            self.history_panel
-                                .set_selected_game(None, None, &self.config);
-                        }
-
-                        self.history_panel.show(ui, &self.config);
-                    },
-                );
-
-                ui.add_space(12.0); // Add bottom padding
+                ui.add_space(12.0);
+                SteamUi::content_frame(ui.style()).show(ui, |ui| {
+                    self.render_history_panel(ui);
+                });
             });
 
-        // Main content area with improved styling
-        egui::CentralPanel::default().show(ctx, |ui| {
-            self.render_game_list_panel(ui, ctx);
-        });
+        egui::CentralPanel::default()
+            .frame(outer_frame)
+            .show(ctx, |ui| {
+                SteamUi::content_frame(ui.style()).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.render_game_list_panel(ui, ctx);
+                });
+            });
     }
 
     pub fn show_dock_layout(&mut self, ctx: &egui::Context) {
@@ -1612,9 +1628,9 @@ impl MameApp {
     }
 
     pub fn render_sidebar_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
         let old_search = self.config.filter_settings.search_text.clone();
         let old_search_mode = self.config.filter_settings.search_mode.clone();
+        let old_hide_romless = self.config.filter_settings.hide_romless_systems;
         let old_catver_category = self.config.filter_settings.catver_category.clone();
         let old_hidden_categories = self.config.hidden_categories.clone();
         let old_apply_hidden_categories = self.config.filter_settings.apply_hidden_categories;
@@ -1627,23 +1643,31 @@ impl MameApp {
         let old_manufacturer = self.config.filter_settings.manufacturer.clone();
         let old_selected_manufacturers = self.config.filter_settings.selected_manufacturers.clone();
 
-        self.sidebar.show(
-            ui,
-            &mut self.selected_filter,
-            &mut self.config.filter_settings,
-            Some(&self.category_manager),
-            &mut self.config.hidden_categories,
-            &mut self.dialog_manager,
-            self.hardware_filter.as_ref(),
-            &self.all_manufacturers,
-        );
+        egui::ScrollArea::vertical()
+            .id_salt("main_sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.sidebar.show(
+                    ui,
+                    &mut self.selected_filter,
+                    &mut self.config.filter_settings,
+                    Some(&self.category_manager),
+                    &mut self.config.hidden_categories,
+                    &mut self.dialog_manager,
+                    self.hardware_filter.as_ref(),
+                    &self.all_manufacturers,
+                )
+            });
 
-        let filters_changed = self
-            .config
-            .filter_settings
-            .availability_filters
-            .show_available
-            != old_availability.show_available
+        let rom_requirement_changed =
+            self.config.filter_settings.hide_romless_systems != old_hide_romless;
+        let filters_changed = rom_requirement_changed
+            || self
+                .config
+                .filter_settings
+                .availability_filters
+                .show_available
+                != old_availability.show_available
             || self
                 .config
                 .filter_settings
@@ -1682,14 +1706,21 @@ impl MameApp {
             }
         }
 
+        if rom_requirement_changed {
+            self.refresh_game_lists();
+            self.save_config();
+            ui.ctx().request_repaint();
+        }
+
         if self.config.preferences.show_fps {
             ui.add_space(16.0);
             ui.separator();
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new("Performance")
-                    .heading()
-                    .color(egui::Color32::from_rgb(64, 156, 255)),
+                    .size(14.5)
+                    .strong()
+                    .color(ui.visuals().hyperlink_color),
             );
             self.performance_manager.show_debug_info(ui);
         }
@@ -1697,11 +1728,11 @@ impl MameApp {
     }
 
     pub fn render_artwork_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
         ui.label(
             egui::RichText::new("Game Artwork")
-                .heading()
-                .color(egui::Color32::from_rgb(64, 156, 255)),
+                .size(14.5)
+                .strong()
+                .color(ui.visuals().hyperlink_color),
         );
         ui.add_space(8.0);
         self.artwork_panel.show(
@@ -1714,11 +1745,11 @@ impl MameApp {
     }
 
     pub fn render_history_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
         ui.label(
             egui::RichText::new("Game History")
-                .heading()
-                .color(egui::Color32::from_rgb(64, 156, 255)),
+                .size(14.5)
+                .strong()
+                .color(ui.visuals().hyperlink_color),
         );
         ui.add_space(8.0);
         if let Some(idx) = self.selected_game {
@@ -1741,8 +1772,6 @@ impl MameApp {
     }
 
     pub fn render_game_list_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let _ = ctx;
-
         match self.loading_stage {
             LoadingStage::LoadingMame => {
                 ui.centered_and_justified(|ui| {
@@ -1812,7 +1841,7 @@ impl MameApp {
                         egui::RichText::new("⚠ Loading Error")
                             .heading()
                             .size(24.0)
-                            .color(egui::Color32::RED),
+                            .color(ui.visuals().error_fg_color),
                     );
                     ui.add_space(20.0);
                     ui.label(
@@ -1934,12 +1963,12 @@ impl MameApp {
 
                     // Show game list with improved styling - switch between table and list view
                     let theme_colors =
-                        crate::models::GameListColors::for_theme(self.config.theme.clone());
+                        crate::models::GameListColors::for_theme(self.shown_theme(ctx));
                     self.game_list
                         .set_clone_color(Some(self.config.preferences.clone_color));
                     self.game_list_view
                         .set_clone_color(Some(self.config.preferences.clone_color));
-                    let (double_clicked, favorite_toggled, properties_requested) =
+                    let (play_requested, favorite_toggled, properties_requested) =
                         match self.config.view_mode {
                             crate::models::config::ViewMode::Table => {
                                 self.game_list.show(
@@ -1995,9 +2024,8 @@ impl MameApp {
                     }
 
                     // Handle properties request
-                    if properties_requested
-                        && let Some(selected_idx) = self.selected_game
-                        && let Some(game) = self.games.get(selected_idx)
+                    if let Some(target_idx) = properties_requested
+                        && let Some(game) = self.games.get(target_idx)
                     {
                         let dialog = crate::ui::components::game_properties::GamePropertiesDialog::new_with_config(
                                 Some(game),
@@ -2009,7 +2037,7 @@ impl MameApp {
                     }
 
                     // Handle double-click to launch game
-                    if double_clicked && let Some(idx) = self.selected_game {
+                    if let Some(idx) = play_requested {
                         self.launch_game_at_index(idx);
                     }
                 }
@@ -2020,8 +2048,7 @@ impl MameApp {
     }
 
     fn show_legacy_status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
             match self.loading_stage {
                 LoadingStage::LoadingMame => {
                     ui.label(egui::RichText::new("Loading MAME database...").size(14.0));
@@ -2093,7 +2120,7 @@ impl MameApp {
                         egui::Button::new(
                             egui::RichText::new(format!("🎮 MAME {mame_version}")).size(12.0),
                         )
-                        .fill(egui::Color32::from_rgb(76, 175, 80))
+                        .fill(ui.visuals().faint_bg_color)
                         .min_size(egui::Vec2::new(80.0, 24.0)),
                     );
                 });
@@ -2103,11 +2130,11 @@ impl MameApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let fps = self.performance_manager.get_average_fps();
                     let color = if fps < 20.0 {
-                        egui::Color32::RED
+                        SteamUi::DANGER
                     } else if fps < 30.0 {
-                        egui::Color32::YELLOW
+                        SteamUi::WARNING
                     } else {
-                        egui::Color32::GREEN
+                        SteamUi::SUCCESS
                     };
                     ui.colored_label(
                         color,
@@ -2116,7 +2143,6 @@ impl MameApp {
                 });
             }
         });
-        ui.add_space(8.0);
     }
 
     fn show_toolbar(&mut self, ctx: &egui::Context) {
@@ -2127,7 +2153,14 @@ impl MameApp {
             return;
         }
 
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+        egui::TopBottomPanel::top("toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(ctx.style().visuals.panel_fill)
+                    .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     ui.separator();
@@ -2253,37 +2286,30 @@ impl MameApp {
                 });
             });
 
-            // Modern toolbar with grouped actions
-            ui.horizontal(|ui| {
-                let loading = self.loading_stage != LoadingStage::Idle
-                    && self.loading_stage != LoadingStage::Complete
-                    && self.loading_stage != LoadingStage::Error;
-
-                ui.add_enabled_ui(!loading, |ui| {
-                    // Play button group with modern styling
-                    ui.group(|ui| {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let loading = matches!(
+                        self.loading_stage,
+                        LoadingStage::LoadingMame | LoadingStage::ScanningRoms
+                    );
+                    ui.add_enabled_ui(!loading, |ui| {
                         if ui
                             .add(
-                                egui::Button::new(
-                                    egui::RichText::new("▶ Play").size(16.0).strong(),
-                                )
-                                .fill(egui::Color32::from_rgb(76, 175, 80))
-                                .min_size(egui::Vec2::new(100.0, 32.0)),
+                                egui::Button::new(egui::RichText::new("▶ Play").strong())
+                                    .fill(ui.visuals().selection.bg_fill)
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        ui.visuals().hyperlink_color,
+                                    ))
+                                    .min_size(egui::vec2(100.0, 36.0)),
                             )
                             .clicked()
                             && let Some(idx) = self.selected_game
                         {
                             self.launch_game_at_index(idx);
                         }
-
-                        ui.separator();
-
                         if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("ℹ Properties").size(14.0))
-                                    .fill(egui::Color32::from_rgb(33, 150, 243))
-                                    .min_size(egui::Vec2::new(90.0, 28.0)),
-                            )
+                            .add_sized([120.0, 36.0], egui::Button::new("ℹ Properties"))
                             .clicked()
                         {
                             let game = self.selected_game.and_then(|idx| self.games.get(idx));
@@ -2295,79 +2321,43 @@ impl MameApp {
                             self.dialog_manager.set_game_properties_dialog(Some(dialog));
                             self.dialog_manager.open_dialog(DialogType::GameProperties);
                         }
-                    });
-
-                    ui.add_space(16.0);
-
-                    ui.separator();
-
-                    // View mode toggle dengan animation
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("View:").size(14.0));
-
-                        let is_table = matches!(
-                            self.config.view_mode,
-                            crate::models::config::ViewMode::Table
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("View:").color(ui.visuals().weak_text_color()),
                         );
-                        let is_list =
-                            matches!(self.config.view_mode, crate::models::config::ViewMode::List);
-
-                        if ui
-                            .add(
-                                egui::Button::selectable(is_table, "⊞ Table")
-                                    .min_size(egui::Vec2::new(80.0, 28.0)),
-                            )
-                            .on_hover_text("Table View")
-                            .clicked()
-                        {
-                            self.config.view_mode = crate::models::config::ViewMode::Table;
-                            self.save_config();
-                        }
-
-                        if ui
-                            .add(
-                                egui::Button::selectable(is_list, "☰ List")
-                                    .min_size(egui::Vec2::new(80.0, 28.0)),
-                            )
-                            .on_hover_text("List View")
-                            .clicked()
-                        {
-                            self.config.view_mode = crate::models::config::ViewMode::List;
-                            self.save_config();
+                        for (mode, label) in [
+                            (crate::models::config::ViewMode::Table, "⊞ Table"),
+                            (crate::models::config::ViewMode::List, "☰ List"),
+                        ] {
+                            if ui
+                                .add_sized(
+                                    [80.0, 36.0],
+                                    egui::Button::selectable(self.config.view_mode == mode, label),
+                                )
+                                .clicked()
+                            {
+                                self.config.view_mode = mode;
+                                self.save_config();
+                            }
                         }
                     });
-
                     ui.separator();
-
-                    // Action buttons
-
                     if loading {
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new(egui::RichText::new("🔄 Loading...").size(14.0)),
-                        );
-                    } else {
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("🔄 Refresh").size(14.0))
-                                    .fill(egui::Color32::from_rgb(255, 152, 0))
-                                    .min_size(egui::Vec2::new(80.0, 28.0)),
-                            )
-                            .clicked()
-                        {
-                            self.on_refresh_clicked();
-                        }
+                        ui.add_enabled(false, egui::Button::new("🔄 Loading..."));
+                    } else if ui
+                        .add_sized([100.0, 36.0], egui::Button::new("🔄 Refresh"))
+                        .clicked()
+                    {
+                        self.on_refresh_clicked();
                     }
                 });
             });
-        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mame::GameSessionEnded;
     use crate::ui::components::rom_verify::{VerificationResult, VerifyStatus};
     use tempfile::TempDir;
 
@@ -2443,19 +2433,19 @@ mod tests {
     }
 
     #[test]
-    fn apply_session_ended_updates_stats_on_zero_and_surfaces_stderr_on_failure() {
+    fn game_exits_update_stats_on_success_and_surface_stderr_on_failure() {
         let mut cfg = AppConfig::default();
         cfg.preferences.auto_save = false;
         let mut app = MameApp::build_app(cfg, None);
         app.games = vec![sample_game("pacman", "Maze")];
         app.build_game_index();
 
-        app.apply_session_ended(GameSessionEnded {
-            rom_name: "pacman".to_string(),
-            play_time_secs: 42,
-            exit_code: Some(0),
-            stderr_output: String::new(),
-        });
+        let report = |app: &mut MameApp, seconds, code, stderr| {
+            let exit = GameExit::for_test("pacman", Duration::from_secs(seconds), code, stderr);
+            app.game_exit_tx.send(exit).unwrap();
+            assert!(app.process_game_exits());
+        };
+        report(&mut app, 42, 0, "");
         let stats = app.config.game_stats.get("pacman").expect("stats created");
         assert_eq!(stats.play_count, 1);
         assert_eq!(stats.total_play_time, 42);
@@ -2463,16 +2453,14 @@ mod tests {
         assert_eq!(app.games[0].play_count, 1);
         assert!(app.last_launch_error.is_none());
 
-        app.apply_session_ended(GameSessionEnded {
-            rom_name: "pacman".to_string(),
-            play_time_secs: 0,
-            exit_code: Some(2),
-            stderr_output: "pacman.6e NOT FOUND".to_string(),
-        });
+        report(&mut app, 0, 2, "pacman.6e NOT FOUND");
         assert_eq!(app.config.game_stats["pacman"].play_count, 1);
         assert_eq!(
             app.last_launch_error,
-            Some(("pacman".to_string(), "pacman.6e NOT FOUND".to_string()))
+            Some((
+                "pacman".to_string(),
+                "MAME exited with code 2: pacman.6e NOT FOUND".to_string()
+            ))
         );
     }
 
@@ -2520,7 +2508,7 @@ mod tests {
             list("keta"),
             list("kof98")
         );
-        crate::mame::write_test_script(&player, &body);
+        crate::testing::write_executable_script(&player, &format!("#!/bin/sh\n{body}"));
 
         let mut config = AppConfig::default();
         config.mame_executables.push(crate::models::MameExecutable {
@@ -2563,7 +2551,7 @@ mod tests {
         assert_eq!(given, named(RomStatus::Missing, RomStatus::Available));
 
         // A player that can't answer leaves the list, without a claim.
-        crate::mame::write_test_script(&player, "exit 1");
+        crate::testing::write_executable_script(&player, "#!/bin/sh\nexit 1\n");
         app.on_refresh_clicked();
         assert_eq!(
             wait(&mut app),
@@ -2632,54 +2620,820 @@ mod tests {
         assert_eq!(app.selected_game, Some(0));
     }
 
+    fn app_for_loading_test(config: AppConfig) -> MameApp {
+        let mut app = MameApp::build_app(config, None);
+        app.loading_stage = LoadingStage::Error;
+        app.hardware_filter = None;
+        app
+    }
+
     #[test]
-    fn active_sessions_schedules_idle_repaint_and_consumes_session_end() {
-        let mut cfg = AppConfig::default();
-        cfg.preferences.auto_save = false;
-        let mut app = MameApp::build_app(cfg, Some(UiShellMode::RedesignPreview));
-        app.games = vec![sample_game("pacman", "Maze")];
-        app.build_game_index();
-        app.active_sessions = 1;
-
-        let ctx = egui::Context::default();
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1024.0, 720.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                // Directly exercise the update repaint scheduling & session polling path
-                // without needing an eframe::Frame.
-                app.egui_ctx = Some(ctx.clone());
-                let _ = app.poll_game_sessions();
-                if app.active_sessions > 0 {
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                }
-            },
+    fn only_successful_runs_are_recorded_as_plays() {
+        let mut config = AppConfig::default();
+        let rejected = GameExit::for_test(
+            "pacman",
+            Duration::from_secs(1),
+            6,
+            "Error: unknown option: -bilinear\n",
         );
-        let root_delay = output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .map(|v| v.repaint_delay)
-            .unwrap_or(Duration::MAX);
-        assert!(
-            root_delay <= Duration::from_millis(100),
-            "expected idle repaint scheduled <=100ms when active_sessions > 0, got {root_delay:?}"
+        assert_eq!(
+            record_game_exit(&mut config, &rejected).as_deref(),
+            Some("MAME exited with code 6: Error: unknown option: -bilinear")
         );
+        assert!(config.game_stats.is_empty());
 
-        app.session_tx
-            .send(GameSessionEnded {
-                rom_name: "pacman".to_string(),
-                play_time_secs: 15,
-                exit_code: Some(0),
-                stderr_output: String::new(),
-            })
+        let played = GameExit::for_test("pacman", Duration::from_secs(90), 0, "");
+        assert_eq!(record_game_exit(&mut config, &played), None);
+        assert_eq!(record_game_exit(&mut config, &played), None);
+        let stats = &config.game_stats["pacman"];
+        assert_eq!((stats.play_count, stats.total_play_time), (2, 180));
+        assert!(stats.last_played.is_some());
+    }
+
+    #[test]
+    fn a_failed_exit_reported_by_a_watcher_is_not_counted() {
+        let mut app = app_for_loading_test(AppConfig::default());
+        // Only the failure path runs here; a recorded play would save the
+        // configuration, which a unit test must not do.
+        app.game_exit_tx
+            .send(GameExit::for_test(
+                "pacman",
+                Duration::from_secs(2),
+                2,
+                "Fatal error: Required files are missing, the machine cannot be run.\n",
+            ))
             .unwrap();
-        assert!(app.poll_game_sessions());
-        assert_eq!(app.active_sessions, 0);
-        assert_eq!(app.config.game_stats["pacman"].play_count, 1);
+        app.process_game_exits();
+        assert!(app.config.game_stats.is_empty());
+        assert!(app.game_exit_rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_that_mame_rejects_wakes_the_ui_and_is_not_counted() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("mame-stub");
+        crate::testing::write_executable_script(&executable, "#!/bin/sh\nexit 6\n");
+        let mut app = app_for_loading_test(AppConfig {
+            mame_executables: vec![MameExecutable {
+                name: "Test MAME".into(),
+                path: executable.to_string_lossy().into_owned(),
+                version: "test".into(),
+                total_games: 0,
+                working_games: 0,
+            }],
+            ..Default::default()
+        });
+        app.games = vec![Game {
+            name: "pacman".into(),
+            description: "Pac-Man".into(),
+            manufacturer: "Namco".into(),
+            year: "1980".into(),
+            driver: "pacman.cpp".into(),
+            driver_status: "good".into(),
+            status: RomStatus::Available,
+            parent: None,
+            category: String::new(),
+            play_count: 0,
+            is_clone: false,
+            is_device: false,
+            is_bios: false,
+            controls: String::new(),
+            requires_chd: false,
+            requires_roms: true,
+            chd_name: None,
+            verification_status: None,
+            ..Default::default()
+        }];
+        // Stands in for the event loop: eframe repaints when this is called.
+        let (wake_tx, wake_rx) = mpsc::channel();
+        app.repaint_ctx.set_request_repaint_callback(move |_| {
+            let _ = wake_tx.send(());
+        });
+
+        app.launch_game_at_index(0);
+        wake_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the watcher must wake an idle UI when MAME exits");
+        // Only the failure path runs here; a recorded play would save the
+        // configuration, which a unit test must not do.
+        app.process_game_exits();
+        assert!(app.config.game_stats.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_game_wakes_the_ui_and_counts_as_one_play() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("rmame");
+        // What the sound system may print is not a failure.
+        crate::testing::write_executable_script(
+            &executable,
+            "#!/bin/sh\necho 'ALSA lib pcm_dmix.c: unable to open slave' >&2\n",
+        );
+        let mut config = AppConfig::default();
+        config.preferences.auto_save = false;
+        config.mame_executables.push(MameExecutable {
+            path: executable.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let mut app = app_for_loading_test(config);
+        app.games = vec![sample_game("ket", "Shooter")];
+        app.build_game_index();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        app.repaint_ctx.set_request_repaint_callback(move |_| {
+            let _ = wake_tx.send(());
+        });
+
+        app.launch_game_at_index(0);
+        wake_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the watcher must wake an idle UI when the game exits");
+        assert!(app.process_game_exits());
+        assert_eq!(app.config.game_stats["ket"].play_count, 1);
+        assert_eq!(app.games[0].play_count, 1);
+        assert_eq!(app.last_launch_error, None);
+        assert!(!app.process_game_exits());
+    }
+
+    fn search_fixture(name: &str, title: &str, manufacturer: &str, year: &str) -> Game {
+        Game {
+            name: name.into(),
+            description: title.into(),
+            manufacturer: manufacturer.into(),
+            year: year.into(),
+            driver: "fixture.cpp".into(),
+            driver_status: "good".into(),
+            status: RomStatus::Available,
+            parent: None,
+            category: String::new(),
+            play_count: 0,
+            is_clone: false,
+            is_device: false,
+            is_bios: false,
+            controls: String::new(),
+            requires_chd: false,
+            requires_roms: true,
+            chd_name: None,
+            verification_status: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_redesign_search_box_covers_every_field_and_legacy_title_search_does_not() {
+        let mut app = app_for_loading_test(AppConfig::default());
+        app.games = vec![
+            search_fixture("ddonpach", "DoDonPachi", "Cave", "1997"),
+            search_fixture("cavelon", "Cavelon", "Jetsoft", "1983"),
+            search_fixture("sf2", "Street Fighter II", "Capcom", "1991"),
+        ];
+        app.build_game_index();
+        app.config.filter_settings.search_text = "cave".into();
+
+        app.config.preferences.ui_shell = UiShellMode::RedesignPreview;
+        app.follow_shell_search_scope();
+        app.update_filtered_games_cache();
+        assert_eq!(app.game_index_manager.get_filtered_games(), [0, 1]);
+
+        // The scope comes from the shell and is not stored: the file keeps a
+        // search mode that every version of the application can read.
+        assert_eq!(
+            app.config.filter_settings.search_mode,
+            SearchMode::GameTitle
+        );
+        let stored = toml::to_string(&app.config).unwrap();
+        assert!(stored.contains("search_mode = \"GameTitle\""), "{stored}");
+
+        // Changing shell alone refreshes the results of the same query.
+        app.config.preferences.ui_shell = UiShellMode::LegacyDock;
+        app.follow_shell_search_scope();
+        assert!(app.game_index_manager.is_cache_dirty());
+        app.update_filtered_games_cache();
+        assert_eq!(app.game_index_manager.get_filtered_games(), [1]);
+    }
+
+    #[test]
+    fn interface_size_follows_the_setting_and_remembers_keyboard_zoom() {
+        let mut config = AppConfig::default();
+        config.preferences.ui_scale = 1.5;
+        let mut app = app_for_loading_test(config);
+        let ctx = egui::Context::default();
+        // One pass in which the application looks at the size, as `update` does.
+        let pass = |app: &mut MameApp| {
+            let mut save = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                save = app.sync_ui_scale(ctx);
+            });
+            save
+        };
+
+        // The stored size is applied, and applying it is not a change to save.
+        assert!(!pass(&mut app));
+        assert!(!pass(&mut app));
+        assert_eq!(ctx.zoom_factor(), 1.5);
+
+        // A size chosen in the settings.
+        app.config.preferences.ui_scale = 2.0;
+        assert!(!pass(&mut app));
+        assert!(!pass(&mut app));
+        assert_eq!(ctx.zoom_factor(), 2.0);
+
+        // Ctrl + and Ctrl - change egui's zoom directly, before the
+        // application's pass. The new size is taken into the setting and
+        // reported for saving, once.
+        ctx.set_zoom_factor(1.7);
+        assert!(pass(&mut app));
+        assert_eq!(app.config.preferences.ui_scale, 1.7);
+        assert!(!pass(&mut app));
+        assert_eq!(ctx.zoom_factor(), 1.7);
+
+        // The keyboard can go far beyond what is usable; the setting cannot.
+        ctx.set_zoom_factor(0.3);
+        assert!(pass(&mut app));
+        assert_eq!(app.config.preferences.ui_scale, crate::models::UI_SCALE_MIN);
+        assert!(!pass(&mut app));
+        assert_eq!(ctx.zoom_factor(), crate::models::UI_SCALE_MIN);
+    }
+
+    #[test]
+    fn the_redesign_library_still_lists_games_at_the_largest_interface_size() {
+        fn has_text(shape: &egui::Shape, wanted: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains(wanted),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, wanted)),
+                _ => false,
+            }
+        }
+
+        let mut config = AppConfig::default();
+        config.preferences.ui_shell = UiShellMode::RedesignPreview;
+        config.preferences.ui_scale = crate::models::UI_SCALE_PRESETS
+            .iter()
+            .map(|(_, scale)| *scale)
+            .fold(1.0, f32::max);
+        let scale = config.preferences.ui_scale;
+        let mut app = app_for_loading_test(config);
+        app.loading_stage = LoadingStage::Complete;
+        app.games = vec![search_fixture("ddonpach", "DoDonPachi", "Cave", "1997")];
+        app.build_game_index();
+        let context = egui::Context::default();
+        crate::ui::redesign::fonts::install(&context);
+
+        // A 1200x800 pixel window: the larger everything is drawn, the fewer
+        // points there are to lay it out in.
+        let mut output = None;
+        for frame in 0..4 {
+            output = Some(context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0) / scale,
+                    )),
+                    time: Some(f64::from(frame) * 0.05),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.sync_ui_scale(ctx);
+                    app.follow_shell_search_scope();
+                    app.show_main_layout(ctx);
+                },
+            ));
+        }
+        assert_eq!(context.zoom_factor(), scale);
+        let output = output.unwrap();
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| has_text(&shape.shape, "DoDonPachi")),
+            "the game list is not drawn at {scale}x"
+        );
+    }
+
+    #[test]
+    fn main_style_tracks_theme_and_shell_changes_after_preferences() {
+        let mut app = app_for_loading_test(AppConfig::default());
+        let context = egui::Context::default();
+        crate::ui::redesign::fonts::install(&context);
+        let mut time = 0.0;
+        for (mode, theme) in [
+            (UiShellMode::LegacyClassic, Theme::DarkBlue),
+            (UiShellMode::LegacyClassic, Theme::ModernSpacious),
+            (UiShellMode::LegacyDock, Theme::LightClassic),
+            (UiShellMode::RedesignPreview, Theme::ModernSpacious),
+            (UiShellMode::LegacyClassic, Theme::ModernSpacious),
+            (UiShellMode::RedesignPreview, Theme::ModernSpacious),
+            (UiShellMode::LegacyDock, Theme::ModernSpacious),
+        ] {
+            app.config.preferences.ui_shell = mode;
+            app.config.theme = theme.clone();
+            let expected = egui::Context::default();
+            if mode == UiShellMode::RedesignPreview {
+                RedesignTokens::apply(&expected);
+            } else if theme == Theme::ModernSpacious {
+                // Compare the main window with the reference dialog style,
+                // rather than merely checking Theme::apply against itself.
+                SteamUi::apply(&expected);
+            } else {
+                theme.apply(&expected);
+            }
+            time += 0.05;
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 1000.0),
+                    )),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.show_main_layout(ctx);
+                    let main_style = ctx.style();
+                    assert_eq!(main_style.visuals, expected.style().visuals);
+                    assert_eq!(main_style.text_styles, expected.style().text_styles);
+                    assert_eq!(
+                        main_style.spacing.button_padding,
+                        expected.style().spacing.button_padding
+                    );
+                    assert_eq!(
+                        main_style.spacing.item_spacing,
+                        expected.style().spacing.item_spacing
+                    );
+                    let mut open = true;
+                    PreferencesDialog::show(
+                        ctx,
+                        &mut app.config.preferences,
+                        &mut app.config.theme,
+                        &mut open,
+                        false,
+                    );
+                    assert_eq!(ctx.style().as_ref(), main_style.as_ref());
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn shell_switching_renders_each_legacy_toolbar_control_once() {
+        fn count_label(shape: &egui::Shape, label: &str) -> usize {
+            match shape {
+                egui::Shape::Text(text) => usize::from(text.galley.job.text == label),
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().map(|shape| count_label(shape, label)).sum()
+                }
+                _ => 0,
+            }
+        }
+
+        for stage in [LoadingStage::Error, LoadingStage::Complete] {
+            let mut app = app_for_loading_test(AppConfig::default());
+            app.loading_stage = stage;
+            let context = egui::Context::default();
+            crate::ui::redesign::fonts::install(&context);
+            let mut time = 0.0;
+
+            for mode in [
+                UiShellMode::LegacyClassic,
+                UiShellMode::LegacyDock,
+                UiShellMode::LegacyClassic,
+                UiShellMode::RedesignPreview,
+                UiShellMode::LegacyClassic,
+            ] {
+                app.config.preferences.ui_shell = mode;
+                // Exercise the same shell dispatch as App::update. The initial
+                // frame measures toolbar groups before egui paints their contents.
+                for frame in 0..3 {
+                    time += 0.05;
+                    let output = context.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(1280.0, 900.0),
+                            )),
+                            time: Some(time),
+                            ..Default::default()
+                        },
+                        |ctx| app.show_main_layout(ctx),
+                    );
+                    if frame == 0 {
+                        continue;
+                    }
+                    for label in [
+                        "File",
+                        "Game",
+                        "Options",
+                        "Tools",
+                        "Help",
+                        "▶ Play",
+                        "ℹ Properties",
+                        "⊞ Table",
+                        "☰ List",
+                        "🔄 Refresh",
+                    ] {
+                        let count: usize = output
+                            .shapes
+                            .iter()
+                            .map(|shape| count_label(&shape.shape, label))
+                            .sum();
+                        assert_eq!(
+                            count,
+                            usize::from(mode != UiShellMode::RedesignPreview),
+                            "unexpected count for {label:?} in {mode:?}, {stage:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_restarts_a_failed_initial_mame_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = AppConfig {
+            mame_executables: vec![MameExecutable {
+                name: "Retry fixture".into(),
+                path: directory.path().join("missing-mame").display().to_string(),
+                version: String::new(),
+                total_games: 0,
+                working_games: 0,
+            }],
+            ..AppConfig::default()
+        };
+        let mut app = app_for_loading_test(config);
+
+        app.on_refresh_clicked();
+
+        assert_eq!(app.loading_stage, LoadingStage::LoadingMame);
+        assert!(app.loading_rx.is_some());
+        assert!(app.loading_start_time.is_some());
+    }
+
+    #[test]
+    fn retry_guard_preserves_an_in_flight_scan_receiver() {
+        for stage in [LoadingStage::LoadingMame, LoadingStage::ScanningRoms] {
+            let mut app = app_for_loading_test(AppConfig::default());
+            let (sender, receiver) = mpsc::channel();
+            app.loading_stage = stage;
+            app.loading_rx = Some(receiver);
+
+            app.load_mame_data_threaded();
+
+            assert_eq!(app.loading_stage, stage);
+            sender.send(LoadingMessage::MameLoadStarted).unwrap();
+            assert!(matches!(
+                app.loading_rx.as_ref().unwrap().try_recv(),
+                Ok(LoadingMessage::MameLoadStarted)
+            ));
+        }
+    }
+
+    #[test]
+    fn changing_sidebar_search_mode_recomputes_an_unchanged_query() {
+        fn game(name: &str, title: &str, manufacturer: &str) -> Game {
+            Game {
+                name: name.into(),
+                description: title.into(),
+                manufacturer: manufacturer.into(),
+                year: "1990".into(),
+                driver: "fixture.cpp".into(),
+                driver_status: "good".into(),
+                status: RomStatus::Available,
+                parent: None,
+                category: String::new(),
+                play_count: 0,
+                is_clone: false,
+                is_device: false,
+                is_bios: false,
+                controls: String::new(),
+                requires_chd: false,
+                requires_roms: true,
+                chd_name: None,
+                verification_status: None,
+                ..Default::default()
+            }
+        }
+        fn label_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+            fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.pos + text.galley.size() / 2.0)
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                    _ => None,
+                }
+            }
+            // Popup labels are painted after the sidebar's identical section
+            // label; interact with the topmost matching text.
+            output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|shape| find(&shape.shape, label))
+                .unwrap()
+        }
+        fn click(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+
+        let mut app = app_for_loading_test(AppConfig::default());
+        app.games = vec![
+            game("sega", "Capcom Fighter", "Sega"),
+            game("capcom", "Fighter", "Capcom"),
+        ];
+        app.config.filter_settings.search_text = "Capcom".into();
+        app.build_game_index();
+        app.update_filtered_games_cache();
+        assert_eq!(app.game_index_manager.get_filtered_games(), &[0]);
+
+        let context = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 0.05;
+            context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360.0, 900.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.render_sidebar_panel(ui));
+                },
+            )
+        };
+        frame(Vec::new());
+        let output = frame(Vec::new());
+        let mode = label_position(&output, "🎯 Game Title");
+        frame(click(mode, true));
+        frame(click(mode, false));
+        let output = frame(Vec::new());
+        let manufacturer = label_position(&output, "🏭 Manufacturer");
+        frame(click(manufacturer, true));
+        frame(click(manufacturer, false));
+
+        assert_eq!(app.config.filter_settings.search_text, "Capcom");
+        assert_eq!(
+            app.config.filter_settings.search_mode,
+            SearchMode::Manufacturer
+        );
+        assert_eq!(app.game_index_manager.get_filtered_games(), &[1]);
+    }
+
+    #[test]
+    fn romless_filter_ui_persists_and_switches_shells_in_an_isolated_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::mame_app::tests::romless_filter_ui_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MAMEUIX_ROMLESS_UI_CHILD", "1")
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("HOME", directory.path().join("home"))
+            .env("APPDATA", directory.path().join("appdata"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "child UI regression failed:\n{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "invoked by isolated UI regression with a temporary config home"]
+    fn romless_filter_ui_child() {
+        use crate::ui::panels::sidebar::ROMLESS_FILTER_LABEL;
+        use crate::ui::redesign::{RedesignState, test_library as library};
+        assert_eq!(
+            std::env::var("MAMEUIX_ROMLESS_UI_CHILD").as_deref(),
+            Ok("1")
+        );
+
+        fn text_position(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+            fn find(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(item) if item.galley.job.text.contains(text) => {
+                        Some(item.pos + item.galley.size() / 2.0)
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().rev().find_map(|shape| find(shape, text))
+                    }
+                    _ => None,
+                }
+            }
+            output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|shape| find(&shape.shape, text))
+        }
+        fn frame(
+            context: &egui::Context,
+            app: &mut MameApp,
+            state: &mut RedesignState,
+            redesign: bool,
+            time: &mut f64,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            *time += 0.05;
+            context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 900.0),
+                    )),
+                    time: Some(*time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    if redesign {
+                        library::show(ctx, app, state);
+                    } else {
+                        egui::SidePanel::left("test_legacy_sidebar")
+                            .exact_width(300.0)
+                            .show(ctx, |ui| app.render_sidebar_panel(ui));
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| app.render_game_list_panel(ui, ctx));
+                    }
+                },
+            )
+        }
+        fn click(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+        fn assert_visible(
+            app: &MameApp,
+            state: &RedesignState,
+            output: &egui::FullOutput,
+            redesign: bool,
+        ) {
+            let hide = app.config.filter_settings.hide_romless_systems;
+            let expected: &[usize] = if hide { &[0] } else { &[0, 1] };
+            assert_eq!(app.game_index_manager.get_filtered_games(), expected);
+            assert!(text_position(output, "Audit Needs ROMs").is_some());
+            assert_eq!(text_position(output, "Audit ROM Free").is_some(), !hide);
+            if redesign {
+                assert_eq!(state.sidebar_stats.all, expected.len());
+                assert_eq!(state.sidebar_stats.available, expected.len());
+                assert_eq!(state.sidebar_stats.favorites, expected.len());
+                assert_eq!(state.table_rows.len(), expected.len());
+            }
+        }
+
+        let media_game = Game {
+            name: "media".into(),
+            description: "Audit Needs ROMs".into(),
+            manufacturer: "Audit".into(),
+            year: "1990".into(),
+            driver: "fixture.cpp".into(),
+            driver_status: "good".into(),
+            status: RomStatus::Available,
+            parent: None,
+            category: String::new(),
+            play_count: 0,
+            is_clone: false,
+            is_device: false,
+            is_bios: false,
+            controls: String::new(),
+            requires_chd: false,
+            requires_roms: true,
+            chd_name: None,
+            verification_status: None,
+            ..Default::default()
+        };
+        let mut romfree_game = media_game.clone();
+        romfree_game.name = "romfree".into();
+        romfree_game.description = "Audit ROM Free".into();
+        romfree_game.requires_roms = false;
+        let games = vec![media_game, romfree_game];
+        let config = AppConfig {
+            show_rom_icons: false,
+            favorite_games: std::collections::HashSet::from(["media".into(), "romfree".into()]),
+            ..AppConfig::default()
+        };
+        let mut app = app_for_loading_test(config);
+        app.games = games.clone();
+        app.loading_stage = LoadingStage::Complete;
+        app.build_game_index();
+        let context = egui::Context::default();
+        RedesignTokens::install_fonts(&context);
+        let mut state = RedesignState::default();
+        let mut time = 0.0;
+
+        for redesign in [false, true] {
+            if redesign {
+                RedesignTokens::apply(&context);
+            }
+            frame(
+                &context,
+                &mut app,
+                &mut state,
+                redesign,
+                &mut time,
+                Vec::new(),
+            );
+            let mut output = frame(
+                &context,
+                &mut app,
+                &mut state,
+                redesign,
+                &mut time,
+                Vec::new(),
+            );
+            assert_visible(&app, &state, &output, redesign);
+            // Exercise both directions in each real UI. The final off state in
+            // legacy must be read directly by the previously unused redesign.
+            let expected_values: &[bool] = if redesign {
+                &[true, false, true]
+            } else {
+                &[false, true, false]
+            };
+            for &expected_hide in expected_values {
+                let checkbox =
+                    text_position(&output, ROMLESS_FILTER_LABEL).expect("ROM requirement checkbox");
+                frame(
+                    &context,
+                    &mut app,
+                    &mut state,
+                    redesign,
+                    &mut time,
+                    click(checkbox, true),
+                );
+                frame(
+                    &context,
+                    &mut app,
+                    &mut state,
+                    redesign,
+                    &mut time,
+                    click(checkbox, false),
+                );
+                output = frame(
+                    &context,
+                    &mut app,
+                    &mut state,
+                    redesign,
+                    &mut time,
+                    Vec::new(),
+                );
+                assert_eq!(
+                    app.config.filter_settings.hide_romless_systems,
+                    expected_hide
+                );
+                assert_visible(&app, &state, &output, redesign);
+                assert_eq!(
+                    crate::config::load_config()
+                        .config
+                        .filter_settings
+                        .hide_romless_systems,
+                    expected_hide
+                );
+            }
+        }
+        // Returning to a cached legacy table must honor the redesign toggle.
+        let output = frame(&context, &mut app, &mut state, false, &mut time, Vec::new());
+        assert_visible(&app, &state, &output, false);
+
+        // A fresh app state loaded from disk retains the same option.
+        let reloaded = crate::config::load_config();
+        assert_eq!(reloaded.notice, None);
+        let mut restarted = app_for_loading_test(reloaded.config);
+        restarted.games = games;
+        restarted.loading_stage = LoadingStage::Complete;
+        restarted.build_game_index();
+        let output = frame(
+            &context,
+            &mut restarted,
+            &mut state,
+            false,
+            &mut time,
+            Vec::new(),
+        );
+        assert_visible(&restarted, &state, &output, false);
     }
 }

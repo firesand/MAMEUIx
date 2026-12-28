@@ -25,23 +25,26 @@ pub struct DisplayInfo {
 }
 
 /// Represents a single game/ROM in the MAME system
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Game {
-    pub name: String,             // ROM filename without extension
-    pub description: String,      // Human-readable game name
-    pub manufacturer: String,     // Company that made the game
-    pub year: String,             // Year of release
-    pub driver: String,           // MAME driver used
-    pub driver_status: String,    // Driver status: good, imperfect, preliminary
-    pub status: RomStatus,        // Current status of this ROM
-    pub parent: Option<String>,   // Parent ROM name if this is a clone
-    pub category: String,         // Game category/genre
-    pub play_count: u32,          // How many times played
-    pub is_clone: bool,           // Whether this is a clone ROM
-    pub is_device: bool,          // Whether this is a device ROM
-    pub is_bios: bool,            // Whether this is a BIOS ROM
-    pub controls: String,         // Control scheme description
+    pub name: String,           // ROM filename without extension
+    pub description: String,    // Human-readable game name
+    pub manufacturer: String,   // Company that made the game
+    pub year: String,           // Year of release
+    pub driver: String,         // MAME driver used
+    pub driver_status: String,  // Driver status: good, imperfect, preliminary
+    pub status: RomStatus,      // Current status of this ROM
+    pub parent: Option<String>, // Parent ROM name if this is a clone
+    pub category: String,       // Game category/genre
+    pub play_count: u32,        // How many times played
+    pub is_clone: bool,         // Whether this is a clone ROM
+    pub is_device: bool,        // Whether this is a device ROM
+    pub is_bios: bool,          // Whether this is a BIOS ROM
+    pub controls: String,       // Control scheme description
+    /// Requires dumped, mandatory ROM/disk media, directly or through a dependency.
+    /// Older serialized metadata stays visible until a fresh MAME scan resolves it.
+    pub requires_roms: bool,
     pub requires_chd: bool,       // Whether this game requires a CHD file
     pub chd_name: Option<String>, // Name of the required CHD file (if any)
     // Verification status tracking
@@ -54,6 +57,40 @@ pub struct Game {
     pub optional_disks: Vec<String>,
     pub software_lists: Vec<String>,
     pub rom_of: Option<String>,
+}
+
+// Nothing is known about a machine until a scan says otherwise, so it counts as
+// one that needs ROMs. The filter that hides the others is on by default.
+impl Default for Game {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            manufacturer: String::new(),
+            year: String::new(),
+            driver: String::new(),
+            driver_status: String::new(),
+            status: RomStatus::default(),
+            parent: None,
+            category: String::new(),
+            play_count: 0,
+            is_clone: false,
+            is_device: false,
+            is_bios: false,
+            controls: String::new(),
+            requires_roms: true,
+            requires_chd: false,
+            chd_name: None,
+            verification_status: None,
+            cpus: Vec::new(),
+            audio_chips: Vec::new(),
+            displays: Vec::new(),
+            required_disks: Vec::new(),
+            optional_disks: Vec::new(),
+            software_lists: Vec::new(),
+            rom_of: None,
+        }
+    }
 }
 
 /// Represents the status of a ROM file
@@ -190,6 +227,7 @@ mod tests {
         let legacy_json = r#"{"name":"pacman","description":"Pac-Man"}"#;
         let legacy: Game = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy.name, "pacman");
+        assert!(legacy.requires_roms && Game::default().requires_roms);
         assert!(legacy.cpus.is_empty());
         assert!(legacy.audio_chips.is_empty());
         assert!(legacy.displays.is_empty());
@@ -239,5 +277,26 @@ mod tests {
         assert_eq!(decoded.optional_disks, full.optional_disks);
         assert_eq!(decoded.software_lists, full.software_lists);
         assert_eq!(decoded.rom_of, full.rom_of);
+    }
+
+    #[test]
+    fn older_serialized_games_conservatively_require_roms() {
+        let mut saved = serde_json::json!({
+            "name": "legacy", "description": "Imported metadata", "manufacturer": "Unknown",
+            "year": "1980", "driver": "test", "driver_status": "good", "status": "Unknown",
+            "parent": null, "category": "Misc.", "play_count": 0, "is_clone": false,
+            "is_device": false, "is_bios": false, "controls": "", "requires_chd": false,
+            "chd_name": null, "verification_status": null
+        });
+        let legacy: Game = serde_json::from_value(saved.clone()).unwrap();
+        assert!(legacy.requires_roms);
+
+        saved["requires_roms"] = false.into();
+        let rescanned: Game = serde_json::from_value(saved).unwrap();
+        assert!(!rescanned.requires_roms);
+        assert_eq!(
+            serde_json::to_value(rescanned).unwrap()["requires_roms"],
+            false
+        );
     }
 }

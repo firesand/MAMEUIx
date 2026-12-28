@@ -474,7 +474,16 @@ fn create_backup_file(directory: &Path) -> io::Result<(PathBuf, File)> {
 
 /// The current UTC time as `YYYYMMDD-HHMMSS`.
 fn backup_stamp() -> String {
-    chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string()
+    let now = time::OffsetDateTime::now_utc();
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    )
 }
 
 fn backup_name(stamp: &str, attempt: u32) -> String {
@@ -831,6 +840,34 @@ mod tests {
     }
 
     #[test]
+    fn interface_size_defaults_to_normal_and_stays_within_bounds() {
+        use crate::models::{UI_SCALE_MAX, UI_SCALE_MIN};
+
+        // A file written before the setting existed.
+        let mut stored = canonical(&rich_config());
+        at(&mut stored, &["preferences"]).remove("ui_scale");
+        let parsed = parse_config(&toml::to_string(&stored).unwrap());
+        assert!(parsed.is_exact());
+        assert_eq!(parsed.config.preferences.ui_scale, 1.0);
+
+        for (written, used) in [
+            (1.5, 1.5),
+            (9.0, UI_SCALE_MAX),
+            (0.1, UI_SCALE_MIN),
+            (-3.0, UI_SCALE_MIN),
+            (f64::NAN, 1.0),
+        ] {
+            at(&mut stored, &["preferences"]).insert("ui_scale".into(), written.into());
+            let parsed = parse_config(&toml::to_string(&stored).unwrap());
+            assert_eq!(
+                parsed.config.preferences.clamped_ui_scale(),
+                used,
+                "{written}"
+            );
+        }
+    }
+
+    #[test]
     fn a_file_without_a_shell_choice_follows_the_dock_layout_flag() {
         for (dock_layout, shell) in [
             (false, UiShellMode::LegacyClassic),
@@ -1112,13 +1149,15 @@ use_dock_layout = false
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("config.toml");
 
-        let mut cfg = AppConfig::default();
-        cfg.theme = Theme::MidnightBlack;
-        cfg.window_width = Some(1440.0);
-        cfg.window_height = Some(900.0);
-        cfg.window_maximized = true;
-        cfg.dock_state_json = Some("{\"tabs\":[\"games\"]}".to_string());
-        cfg.last_selected_game = Some("pacman".to_string());
+        let mut cfg = AppConfig {
+            theme: Theme::MidnightBlack,
+            window_width: Some(1440.0),
+            window_height: Some(900.0),
+            window_maximized: true,
+            dock_state_json: Some("{\"tabs\":[\"games\"]}".to_string()),
+            last_selected_game: Some("pacman".to_string()),
+            ..Default::default()
+        };
         cfg.rom_paths.push(PathBuf::from("/roms/mame"));
 
         save_config_to_path(&cfg, &path).unwrap();

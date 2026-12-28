@@ -21,7 +21,6 @@ pub struct RedesignShell {
 impl RedesignShell {
     pub fn show(&mut self, ctx: &egui::Context, app: &mut MameApp) {
         if !self.state.style_applied {
-            self.state.previous_style = Some((*ctx.style()).clone());
             RedesignTokens::apply(ctx);
             self.state.style_applied = true;
         }
@@ -34,16 +33,28 @@ impl RedesignShell {
             .get(app.config.selected_mame_index)
             .map(|m| m.version.as_str())
             .unwrap_or("—");
-        let total = app.games.len();
-        let available =
-            if !self.state.sidebar_stats_dirty && self.state.sidebar_stats.games_len == total {
-                self.state.sidebar_stats.available
-            } else {
-                app.games
-                    .iter()
-                    .filter(|g| matches!(g.status, crate::models::RomStatus::Available))
-                    .count()
-            };
+        let hide_romless = app.config.filter_settings.hide_romless_systems;
+        let stats = &self.state.sidebar_stats;
+        let (total, available) = if !self.state.sidebar_stats_dirty
+            && stats.games_len == app.games.len()
+            && stats.hide_romless_systems == hide_romless
+        {
+            (stats.all, stats.available)
+        } else {
+            app.games
+                .iter()
+                .filter(|g| !hide_romless || g.requires_roms)
+                .fold((0, 0), |(total, available), game| {
+                    (
+                        total + 1,
+                        available
+                            + usize::from(matches!(
+                                game.status,
+                                crate::models::RomStatus::Available
+                            )),
+                    )
+                })
+        };
 
         egui::TopBottomPanel::top("redesign_topbar")
             .exact_height(RedesignTokens::TOP_BAR_HEIGHT)
@@ -171,7 +182,7 @@ impl RedesignShell {
         action: &views::settings::SettingsAction,
     ) {
         if action.artwork_changed || action.rescan_needed {
-            self.state.artwork_loader.clear_caches();
+            self.state.artwork_loader.clear_cache();
         }
         if action.force_rescan || action.rescan_needed {
             self.state.mark_sidebar_stats_dirty();
@@ -192,7 +203,6 @@ impl RedesignShell {
             // Theme cards configure the legacy shell theme. Keep the
             // redesign token palette active until the user leaves it.
             RedesignTokens::apply(ctx);
-            app.theme_applied = true;
         }
         if action.artwork_changed {
             app.clear_artwork_caches();
@@ -208,14 +218,6 @@ impl RedesignShell {
             app.on_directories_changed();
         } else if action.save_config {
             app.save_config();
-        }
-        if app.active_ui_shell() != UiShellMode::RedesignPreview {
-            if let Some(previous_style) = self.state.previous_style.take() {
-                ctx.set_style(previous_style);
-            }
-            app.config.theme.apply(ctx);
-            app.theme_applied = true;
-            self.state.style_applied = false;
         }
     }
 
@@ -575,42 +577,25 @@ mod tests {
             .expect("redesign_shell should be initialized");
         assert!(app.redesign_shell.is_none());
 
-        let mut missing_cfg = AppConfig::default();
-        missing_cfg.snap_path = Some(tmp.path().join("missing_snap"));
-        let mut present_cfg = AppConfig::default();
-        present_cfg.snap_path = Some(snap_dir.clone());
-        present_cfg.cabinet_path = Some(snap_dir.clone());
+        let cfg = AppConfig {
+            snap_path: Some(snap_dir.clone()),
+            ..Default::default()
+        };
 
         let populate_caches = |shell: &mut super::RedesignShell| {
-            assert!(
-                shell
-                    .state
-                    .artwork_loader
-                    .load_artwork(&ctx, "missing_game", ArtworkType::Screenshot, &missing_cfg)
-                    .is_none()
-            );
-            assert!(
-                shell
-                    .state
-                    .artwork_loader
-                    .is_missed("missing_game", ArtworkType::Screenshot)
-            );
-
+            let loader = &mut shell.state.artwork_loader;
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut loaded = false;
-            while Instant::now() < deadline {
-                if shell
-                    .state
-                    .artwork_loader
-                    .load_artwork(&ctx, "puckman", ArtworkType::Cabinet, &present_cfg)
-                    .is_some()
-                {
-                    loaded = true;
-                    break;
-                }
+            while !(loaded && loader.is_missed("missing_game", ArtworkType::Screenshot)) {
+                assert!(Instant::now() < deadline, "the artwork worker must answer");
+                let missing =
+                    loader.load_artwork(&ctx, "missing_game", ArtworkType::Screenshot, &cfg);
+                assert!(missing.is_none());
+                loaded = loader
+                    .load_artwork(&ctx, "puckman", ArtworkType::Screenshot, &cfg)
+                    .is_some();
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(loaded, "expected sample PNG to decode into texture_cache");
             assert_eq!(shell.state.artwork_loader.cached_texture_count(), 1);
         };
 

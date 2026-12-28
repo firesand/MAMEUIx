@@ -2,10 +2,10 @@
 use crate::mame::CategoryLoader;
 use crate::models::{ChipInfo, DisplayInfo, Game, RomSetType};
 use anyhow::{Context, Result};
-use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,8 @@ use std::time::UNIX_EPOCH;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-const CACHE_SCHEMA_VERSION: u32 = 1;
+// 2: games say whether they need ROM files.
+const CACHE_SCHEMA_VERSION: u32 = 2;
 const CACHE_ARCHIVE_NAME: &str = "games_cache_v1.zip";
 const CACHE_JSON_ENTRY: &str = "games_cache_v1.json";
 
@@ -43,6 +44,7 @@ struct ParsedMachine {
     manufacturer: Option<String>,
     parent: Option<String>,
     rom_of: Option<String>,
+    device_refs: Vec<String>,
     source_file: Option<String>,
     driver_name: Option<String>,
     driver_status: Option<String>,
@@ -55,6 +57,7 @@ struct ParsedMachine {
     required_disks: Vec<String>,
     optional_disks: Vec<String>,
     software_lists: Vec<String>,
+    has_required_media: bool,
 }
 
 pub struct GameScanner {
@@ -318,32 +321,35 @@ impl GameScanner {
                 Support::Partial => "imperfect",
                 Support::BootOnly | Support::Blocked | Support::RomsOnly => "preliminary",
             };
-            self.game_from_machine(ParsedMachine {
-                name: Some(g.id),
-                description: Some(g.title),
-                year: Some(g.year),
-                manufacturer: Some(g.maker),
-                rom_of: g.parent.clone(),
-                parent: g.parent,
-                source_file: Some(g.board),
-                driver_status: Some(status.into()),
-                is_bios: g.support == Support::System,
-                cpus: chips("cpu", g.processors),
-                audio_chips: chips("audio", g.sound),
-                displays: g
-                    .displays
-                    .into_iter()
-                    .map(|d| DisplayInfo {
-                        tag: String::new(),
-                        display_type: "raster".into(),
-                        rotate: d.rotation,
-                        width: Some(d.width),
-                        height: Some(d.height),
-                        refresh: Some(d.refresh_hz),
-                    })
-                    .collect(),
-                ..Default::default()
-            })
+            self.game_from_machine(
+                ParsedMachine {
+                    name: Some(g.id),
+                    description: Some(g.title),
+                    year: Some(g.year),
+                    manufacturer: Some(g.maker),
+                    rom_of: g.parent.clone(),
+                    parent: g.parent,
+                    source_file: Some(g.board),
+                    driver_status: Some(status.into()),
+                    is_bios: g.support == Support::System,
+                    cpus: chips("cpu", g.processors),
+                    audio_chips: chips("audio", g.sound),
+                    displays: g
+                        .displays
+                        .into_iter()
+                        .map(|d| DisplayInfo {
+                            tag: String::new(),
+                            display_type: "raster".into(),
+                            rotate: d.rotation,
+                            width: Some(d.width),
+                            height: Some(d.height),
+                            refresh: Some(d.refresh_hz),
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                true,
+            )
         });
         Ok(games.collect())
     }
@@ -355,7 +361,11 @@ impl GameScanner {
 
     /// Stream-parse MAME `-listxml` output from any `BufRead` source
     pub fn parse_xml_reader<R: BufRead>(&self, reader: R) -> Result<Vec<Game>> {
-        let mut games = Vec::new();
+        Ok(self.games_from_machines(Self::parse_machines(reader)?))
+    }
+
+    fn parse_machines<R: BufRead>(reader: R) -> Result<Vec<ParsedMachine>> {
+        let mut machines = Vec::new();
         let mut xml_reader = Reader::from_reader(reader);
 
         let mut buf = Vec::new();
@@ -386,7 +396,11 @@ impl GameScanner {
                                     Some(Self::read_text_unescaped(&mut xml_reader, event.name())?);
                             }
                             b"driver" => Self::read_driver_attrs(machine, &event, &xml_reader)?,
+                            b"rom" => Self::read_rom_attrs(machine, &event, &xml_reader)?,
                             b"disk" => Self::read_disk_attrs(machine, &event, &xml_reader)?,
+                            b"device_ref" => {
+                                Self::read_device_ref_attrs(machine, &event, &xml_reader)?;
+                            }
                             b"chip" => Self::read_chip_attrs(machine, &event, &xml_reader)?,
                             b"display" => Self::read_display_attrs(machine, &event, &xml_reader)?,
                             b"softwarelist" => {
@@ -396,11 +410,18 @@ impl GameScanner {
                         }
                     }
                 }
+                Event::Empty(event) if event.name().as_ref() == b"machine" => {
+                    machines.push(Self::machine_from_start(&event, &xml_reader)?);
+                }
                 Event::Empty(event) => {
                     if let Some(machine) = current_machine.as_mut() {
                         match event.name().as_ref() {
                             b"driver" => Self::read_driver_attrs(machine, &event, &xml_reader)?,
+                            b"rom" => Self::read_rom_attrs(machine, &event, &xml_reader)?,
                             b"disk" => Self::read_disk_attrs(machine, &event, &xml_reader)?,
+                            b"device_ref" => {
+                                Self::read_device_ref_attrs(machine, &event, &xml_reader)?;
+                            }
                             b"chip" => Self::read_chip_attrs(machine, &event, &xml_reader)?,
                             b"display" => Self::read_display_attrs(machine, &event, &xml_reader)?,
                             b"softwarelist" => {
@@ -411,10 +432,8 @@ impl GameScanner {
                     }
                 }
                 Event::End(event) if event.name().as_ref() == b"machine" => {
-                    if let Some(machine) = current_machine.take()
-                        && let Some(game) = self.game_from_machine(machine)
-                    {
-                        games.push(game);
+                    if let Some(machine) = current_machine.take() {
+                        machines.push(machine);
                     }
                 }
                 Event::Eof => break,
@@ -424,7 +443,54 @@ impl GameScanner {
             buf.clear();
         }
 
-        Ok(games)
+        Ok(machines)
+    }
+
+    fn games_from_machines(&self, machines: Vec<ParsedMachine>) -> Vec<Game> {
+        let by_name: HashMap<&str, usize> = machines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, machine)| machine.name.as_deref().map(|name| (name, index)))
+            .collect();
+        let mut requires_roms: Vec<bool> = machines
+            .iter()
+            .map(|machine| machine.has_required_media)
+            .collect();
+        let mut dependents = vec![Vec::new(); machines.len()];
+        for (index, machine) in machines.iter().enumerate() {
+            for dependency in machine.rom_of.iter().chain(machine.device_refs.iter()) {
+                if let Some(&dependency_index) = by_name.get(dependency.as_str()) {
+                    dependents[dependency_index].push(index);
+                } else {
+                    // A partial XML listing cannot prove an unresolved BIOS or
+                    // device has no ROMs. Keep its dependents visible.
+                    requires_roms[index] = true;
+                }
+            }
+        }
+
+        // Propagate requirements backwards through the dependency graph. Each
+        // node is queued at most once, so forward references and cycles need no
+        // recursion and the work remains O(machines + references).
+        let mut pending: VecDeque<usize> = requires_roms
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &required)| required.then_some(index))
+            .collect();
+        while let Some(index) = pending.pop_front() {
+            for &dependent in &dependents[index] {
+                if !requires_roms[dependent] {
+                    requires_roms[dependent] = true;
+                    pending.push_back(dependent);
+                }
+            }
+        }
+
+        machines
+            .into_iter()
+            .zip(requires_roms)
+            .filter_map(|(machine, required)| self.game_from_machine(machine, required))
+            .collect()
     }
 
     fn machine_from_start<R: BufRead>(
@@ -456,11 +522,44 @@ impl GameScanner {
         Ok(())
     }
 
+    fn read_rom_attrs<R: BufRead>(
+        machine: &mut ParsedMachine,
+        event: &BytesStart<'_>,
+        reader: &Reader<R>,
+    ) -> Result<()> {
+        machine.has_required_media |= Self::is_required_media(event, reader)?;
+        Ok(())
+    }
+
+    fn is_required_media<R: BufRead>(event: &BytesStart<'_>, reader: &Reader<R>) -> Result<bool> {
+        Ok(
+            Self::xml_attr(event, b"optional", reader)?.as_deref() != Some("yes")
+                && Self::xml_attr(event, b"status", reader)?.as_deref() != Some("nodump"),
+        )
+    }
+
+    fn read_device_ref_attrs<R: BufRead>(
+        machine: &mut ParsedMachine,
+        event: &BytesStart<'_>,
+        reader: &Reader<R>,
+    ) -> Result<()> {
+        if let Some(name) = Self::xml_attr(event, b"name", reader)? {
+            machine.device_refs.push(name);
+        } else {
+            // An incomplete reference cannot establish the absence of media.
+            machine.has_required_media = true;
+        }
+        Ok(())
+    }
+
     fn read_disk_attrs<R: BufRead>(
         machine: &mut ParsedMachine,
         event: &BytesStart<'_>,
         reader: &Reader<R>,
     ) -> Result<()> {
+        // Only declared, non-optional, dumped disk images imply a required CHD.
+        let is_required = Self::is_required_media(event, reader)?;
+        machine.has_required_media |= is_required;
         let Some(disk_name) = Self::xml_attr(event, b"name", reader)? else {
             return Ok(());
         };
@@ -473,7 +572,7 @@ impl GameScanner {
             if !machine.optional_disks.contains(&disk_name) {
                 machine.optional_disks.push(disk_name);
             }
-        } else if !machine.required_disks.contains(&disk_name) {
+        } else if is_required && !machine.required_disks.contains(&disk_name) {
             machine.required_disks.push(disk_name);
         }
         Ok(())
@@ -560,7 +659,7 @@ impl GameScanner {
             let attr = attr?;
             if attr.key.as_ref() == key {
                 return Ok(Some(
-                    attr.decode_and_unescape_value(reader.decoder())?
+                    attr.decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())?
                         .into_owned(),
                 ));
             }
@@ -618,7 +717,7 @@ impl GameScanner {
         Ok(out.trim().to_string())
     }
 
-    fn game_from_machine(&self, machine: ParsedMachine) -> Option<Game> {
+    fn game_from_machine(&self, machine: ParsedMachine, requires_roms: bool) -> Option<Game> {
         let name = machine.name?;
         let description = machine.description.unwrap_or_else(|| name.clone());
         let year = machine.year.unwrap_or_else(|| "????".to_string());
@@ -658,6 +757,7 @@ impl GameScanner {
             is_device: machine.is_device,
             is_bios: machine.is_bios,
             controls: String::new(),
+            requires_roms,
             requires_chd,
             chd_name,
             verification_status: None,
@@ -768,28 +868,9 @@ fn file_fingerprint(path: &Path) -> Result<(u64, u64, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::write_executable_script;
     use std::io::Write;
     use tempfile::TempDir;
-
-    fn write_mock_mame_script(script_path: &Path, body: &str) {
-        let tmp_path = script_path.with_extension("sh.tmp");
-        let mut writer = Command::new("/bin/sh")
-            .arg("-c")
-            .arg("cat > \"$1\" && chmod 755 \"$1\" && mv -f \"$1\" \"$2\"")
-            .arg("sh")
-            .arg(&tmp_path)
-            .arg(script_path)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writer
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(body.as_bytes())
-            .unwrap();
-        assert!(writer.wait().unwrap().success());
-    }
 
     #[test]
     fn parses_machine_xml_with_entities_clone_and_chd() {
@@ -917,7 +998,7 @@ mod tests {
             "#!/bin/sh\necho x >> \"{}\"\ncat <<'EOF'\n<mame><machine name=\"pacman\" sourcefile=\"pac.cpp\"><description>Pac-Man</description><year>1980</year><manufacturer>Namco</manufacturer><driver status=\"good\"/></machine></mame>\nEOF\n",
             count_file.display()
         );
-        write_mock_mame_script(&mame_script, &script_body);
+        write_executable_script(&mame_script, &script_body);
 
         let loader = CategoryLoader::new(&catver_file).unwrap();
         let scanner = GameScanner::new(mame_script.to_str().unwrap())
@@ -958,7 +1039,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 3);
 
         // 5. Changing MAME binary size/mtime invalidates cache
-        write_mock_mame_script(&mame_script, &format!("{script_body}# touched\n"));
+        write_executable_script(&mame_script, &format!("{script_body}# touched\n"));
         let g5 = scanner2.scan_games().unwrap();
         assert_eq!(g5.len(), 1);
         assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 4);
@@ -973,10 +1054,11 @@ mod tests {
         let script = format!(
             "#!/bin/sh\n[ \"$*\" = 'games all --json' ] || exit 9\ncat <<'EOF'\n{GAMES}EOF\n"
         );
-        write_mock_mame_script(&program, &script);
+        write_executable_script(&program, &script);
         let scanner = GameScanner::new(program.to_str().unwrap()).with_cache_dir(dir.path().into());
         let games = scanner.scan_games().unwrap();
         assert_eq!(games.len(), 2);
+        assert!(games.iter().all(|g| g.requires_roms));
         let ket = games.iter().find(|g| g.name == "keta").unwrap();
         assert!(ket.is_clone && !ket.is_bios);
         assert_eq!(ket.parent.as_deref(), Some("ket"));
@@ -991,7 +1073,7 @@ mod tests {
         assert_eq!(kof.driver_status, "preliminary");
         assert_eq!(scanner.scan_games().unwrap().len(), 2);
 
-        write_mock_mame_script(&program, "#!/bin/sh\necho '<mame></mame>'\n");
+        write_executable_script(&program, "#!/bin/sh\necho '<mame></mame>'\n");
         assert!(scanner.scan_games().is_err());
     }
 
@@ -1084,6 +1166,7 @@ mod tests {
                     is_device: false,
                     is_bios: i % 100 == 0,
                     controls: "joystick".to_string(),
+                    requires_roms: i % 7 != 0,
                     requires_chd: i % 20 == 0,
                     chd_name: (i % 20 == 0).then(|| format!("disk_{i}")),
                     verification_status: None,
@@ -1185,6 +1268,7 @@ mod tests {
             assert_eq!(actual.is_device, expected.is_device);
             assert_eq!(actual.is_bios, expected.is_bios);
             assert_eq!(actual.controls, expected.controls);
+            assert_eq!(actual.requires_roms, expected.requires_roms);
             assert_eq!(actual.requires_chd, expected.requires_chd);
             assert_eq!(actual.chd_name, expected.chd_name);
             assert_eq!(actual.verification_status, expected.verification_status);
@@ -1196,5 +1280,207 @@ mod tests {
             assert_eq!(actual.software_lists, expected.software_lists);
             assert_eq!(actual.rom_of, expected.rom_of);
         }
+    }
+    fn required_by_name(xml: &str) -> HashMap<String, bool> {
+        GameScanner::new("mame")
+            .parse_xml(xml)
+            .unwrap()
+            .into_iter()
+            .map(|game| (game.name, game.requires_roms))
+            .collect()
+    }
+
+    #[test]
+    fn media_requirements_distinguish_dumped_required_and_optional_media() {
+        let required = required_by_name(
+            r#"
+            <mame>
+                <machine name="no_media"/>
+                <machine name="rom"><rom name="program.bin"/></machine>
+                <machine name="disk"><disk name="diskimage"/></machine>
+                <machine name="optional_rom"><rom name="bonus.bin" optional="yes"/></machine>
+                <machine name="optional_disk"><disk name="bonus" optional="yes"/></machine>
+                <machine name="nodump_rom"><rom name="unknown.bin" status="nodump" optional="no"/></machine>
+                <machine name="nodump_disk"><disk name="unknown" status="nodump" optional="no"/></machine>
+                <machine name="baddump"><rom name="best.bin" status="baddump"/></machine>
+                <machine name="media_slot"><device type="harddisk" mandatory="1"><extension name="chd"/></device></machine>
+            </mame>
+        "#,
+        );
+        assert_eq!(
+            required.len(),
+            9,
+            "The scanner must retain media-free machines"
+        );
+        for name in ["rom", "disk", "baddump"] {
+            assert!(required[name], "{name}");
+        }
+        for name in [
+            "no_media",
+            "optional_rom",
+            "optional_disk",
+            "nodump_rom",
+            "nodump_disk",
+            "media_slot",
+        ] {
+            assert!(!required[name], "{name}");
+        }
+    }
+
+    #[test]
+    fn media_requirements_resolve_bios_and_transitive_device_forward_references() {
+        let required = required_by_name(
+            r#"
+            <mame>
+                <machine name="bios_user" romof="bios"/>
+                <machine name="device_user"><device_ref name="board"/></machine>
+                <machine name="empty_device_user"><device_ref name="empty_device"/></machine>
+                <machine name="empty_bios_user" romof="empty_device"/>
+                <machine name="clone_only" cloneof="bios"/>
+                <machine name="board" isdevice="yes"><device_ref name="firmware"/></machine>
+                <machine name="empty_device" isdevice="yes"/>
+                <machine name="firmware" isdevice="yes"><rom name="firmware.bin"/></machine>
+                <machine name="bios" isbios="yes"><rom name="boot.bin"/></machine>
+            </mame>
+        "#,
+        );
+        for name in ["bios_user", "device_user", "board", "firmware", "bios"] {
+            assert!(required[name], "{name}");
+        }
+        for name in [
+            "empty_device_user",
+            "empty_bios_user",
+            "empty_device",
+            "clone_only",
+        ] {
+            assert!(!required[name], "{name}");
+        }
+    }
+
+    #[test]
+    fn media_requirements_handle_cycles_and_unknown_references_conservatively() {
+        let required = required_by_name(
+            r#"
+            <mame>
+                <machine name="empty_a"><device_ref name="empty_b"/></machine>
+                <machine name="empty_b"><device_ref name="empty_a"/></machine>
+                <machine name="required_a"><device_ref name="required_b"/></machine>
+                <machine name="required_b"><device_ref name="required_a"/><disk name="disk"/></machine>
+                <machine name="unknown_bios" romof="not_in_listing"/>
+                <machine name="unknown_device"><device_ref name="not_in_listing"/></machine>
+                <machine name="unknown_dependent"><device_ref name="unknown_device"/></machine>
+                <machine name="self_cycle" romof="self_cycle"/>
+            </mame>
+        "#,
+        );
+        for name in ["empty_a", "empty_b", "self_cycle"] {
+            assert!(!required[name], "{name}");
+        }
+        for name in [
+            "required_a",
+            "required_b",
+            "unknown_bios",
+            "unknown_device",
+            "unknown_dependent",
+        ] {
+            assert!(required[name], "{name}");
+        }
+    }
+
+    #[test]
+    #[ignore = "set MAMEUIX_TEST_MAME to an installed MAME executable"]
+    fn native_mame_required_roms_classification() {
+        let executable = std::env::var("MAMEUIX_TEST_MAME").expect("set MAMEUIX_TEST_MAME");
+        let output = Command::new(&executable)
+            .args(["-noreadconfig", "-listxml"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let xml = String::from_utf8(output.stdout).unwrap();
+        let games = GameScanner::new(&executable).parse_xml(&xml).unwrap();
+        let required_count = games.iter().filter(|game| game.requires_roms).count();
+        eprintln!(
+            "Native MAME metadata: {} machines, {} require ROMs, {} require no ROMs",
+            games.len(),
+            required_count,
+            games.len() - required_count
+        );
+        for (name, expected) in [
+            ("pong", false),
+            ("a2600", false),
+            ("pacman", true),
+            ("area51", true),
+            ("alto2", true),
+            ("fds", true),
+            ("h19", true),
+            ("h8", true),
+        ] {
+            let game = games.iter().find(|game| game.name == name).unwrap();
+            assert_eq!(game.requires_roms, expected, "{name}");
+        }
+        assert!(games.iter().any(|game| !game.requires_roms));
+    }
+
+    #[test]
+    fn rom_only_games_and_optional_media_do_not_require_chds() {
+        let xml = r#"
+            <mame>
+                <machine name="crusnusa" sourcefile="williams/midvunit.cpp">
+                    <description>Cruis'n USA</description>
+                    <rom name="program.bin" size="1024"/>
+                </machine>
+                <machine name="mk4" sourcefile="williams/midzeus.cpp">
+                    <description>Mortal Kombat 4</description>
+                    <rom name="program.bin" size="1024"/>
+                </machine>
+                <machine name="computer">
+                    <device type="harddisk" mandatory="0">
+                        <extension name="chd"/>
+                    </device>
+                </machine>
+                <machine name="optional">
+                    <disk name="bonus" optional="yes"/>
+                </machine>
+                <machine name="begas">
+                    <disk name="begas" status="nodump" optional="no"/>
+                </machine>
+            </mame>
+        "#;
+        let games = GameScanner::new("mame").parse_xml(xml).unwrap();
+        assert_eq!(games.len(), 5);
+        for game in games {
+            assert!(!game.requires_chd, "{}", game.name);
+            assert_eq!(game.chd_name, None, "{}", game.name);
+        }
+    }
+
+    #[test]
+    fn required_disk_after_optional_disk_keeps_its_xml_name() {
+        let xml = r#"
+            <mame><machine name="diskgame">
+                <disk name="bonus" optional="yes"/>
+                <disk name="unavailable" status="nodump" optional="no"/>
+                <disk name="actual_disk" optional="no"/>
+            </machine></mame>
+        "#;
+        let games = GameScanner::new("mame").parse_xml(xml).unwrap();
+        assert!(games[0].requires_chd);
+        assert_eq!(games[0].chd_name.as_deref(), Some("actual_disk"));
+    }
+
+    #[test]
+    #[ignore = "set MAMEUIX_TEST_MAME to an installed MAME executable"]
+    fn native_mame_nodump_disk_is_not_reported_as_missing_media() {
+        let executable = std::env::var("MAMEUIX_TEST_MAME").expect("set MAMEUIX_TEST_MAME");
+        let output = Command::new(&executable)
+            .args(["-noreadconfig", "-listxml", "begas"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let xml = String::from_utf8(output.stdout).unwrap();
+        let games = GameScanner::new(&executable).parse_xml(&xml).unwrap();
+        let begas = games.iter().find(|game| game.name == "begas").unwrap();
+        assert!(!begas.requires_chd);
+        assert!(begas.chd_name.is_none());
     }
 }

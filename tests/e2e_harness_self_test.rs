@@ -478,7 +478,10 @@ fn self_test_system_mame_share_bgfx_and_hash_assets() {
                 if tag == "softwarelist"
                     && let Ok(Some(attr)) = e.try_get_attribute("name")
                     && attr
-                        .decode_and_unescape_value(reader.decoder())
+                        .decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            reader.decoder(),
+                        )
                         .ok()
                         .as_deref()
                         == Some("a2600")
@@ -487,7 +490,10 @@ fn self_test_system_mame_share_bgfx_and_hash_assets() {
                 } else if tag == "software"
                     && let Ok(Some(attr)) = e.try_get_attribute("name")
                     && attr
-                        .decode_and_unescape_value(reader.decoder())
+                        .decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            reader.decoder(),
+                        )
                         .ok()
                         .as_deref()
                         == Some("combat")

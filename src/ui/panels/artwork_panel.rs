@@ -19,7 +19,7 @@ impl ArtworkPanel {
     }
 
     pub fn clear_caches(&mut self) {
-        self.artwork_loader.clear_caches();
+        self.artwork_loader.clear_cache();
     }
 
     /// Display the artwork panel
@@ -33,10 +33,6 @@ impl ArtworkPanel {
         _asset_dirs: &[PathBuf],
         config: &crate::models::config::AppConfig,
     ) {
-        ui.heading("Artwork");
-
-        ui.separator();
-
         // Check if a game is selected
         if let Some(idx) = selected_game {
             // Use the index to get the game - this is the correct way
@@ -49,7 +45,7 @@ impl ArtworkPanel {
                 ui.separator();
 
                 // Artwork type selection
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(
                         &mut self.selected_artwork_type,
                         ArtworkType::Screenshot,
@@ -81,8 +77,9 @@ impl ArtworkPanel {
                 ui.separator();
 
                 // Try to load and display artwork
-                let artwork_frame =
-                    egui::Frame::dark_canvas(ui.style()).inner_margin(egui::Vec2::splat(10.0));
+                let artwork_frame = egui::Frame::group(ui.style())
+                    .fill(ui.visuals().extreme_bg_color)
+                    .inner_margin(egui::Margin::same(10));
 
                 artwork_frame.show(ui, |ui| {
                     // Try to load the artwork
@@ -93,7 +90,7 @@ impl ArtworkPanel {
                         config,
                     ) {
                         // Calculate size to fit the available space while maintaining aspect ratio
-                        let available_size = ui.available_size();
+                        let available_size = ui.available_size().max(egui::Vec2::ZERO);
                         let texture_size = texture.size_vec2();
 
                         let scale = (available_size.x / texture_size.x)
@@ -105,6 +102,15 @@ impl ArtworkPanel {
                         // Center the image
                         ui.centered_and_justified(|ui| {
                             ui.add(egui::Image::new(&texture).fit_to_exact_size(display_size));
+                        });
+                    } else if self
+                        .artwork_loader
+                        .is_loading(&game.name, self.selected_artwork_type)
+                    {
+                        // Read in the background; the panel is redrawn when
+                        // it arrives.
+                        ui.centered_and_justified(|ui| {
+                            ui.label("Loading...");
                         });
                     } else {
                         // No artwork available

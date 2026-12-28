@@ -1,6 +1,6 @@
 # MAMEUIx Installation
 
-MAMEUIx v0.1.6 is supported on Linux. MAME is a separate runtime dependency and is not bundled with the application. FreeBSD amd64 is currently an experimental source-build target; see [Experimental FreeBSD](#experimental-freebsd).
+MAMEUIx v0.1.8 is supported on Linux. MAME is a separate runtime dependency and is not bundled with the application. FreeBSD amd64 is currently an experimental source-build target; see [Experimental FreeBSD](#experimental-freebsd).
 
 ## AppImage (recommended for Linux)
 
@@ -33,11 +33,28 @@ APPIMAGE_EXTRACT_AND_RUN=1 ./MAMEUIx-*.AppImage
 
 Official AppImages are built on Ubuntu 22.04 to remain compatible with glibc 2.35 and newer.
 
+## Install from the Arch User Repository
+
+The published [AUR package](https://aur.archlinux.org/packages/mameuix) builds MAMEUIx from source and installs MAME as a dependency. The standard AUR workflow is preferred because it lets you inspect the packaging files before building:
+
+```bash
+git clone https://aur.archlinux.org/mameuix.git
+cd mameuix
+makepkg -si
+```
+
+If you already use an AUR helper:
+
+```bash
+yay -S mameuix
+# or: paru -S mameuix
+```
+
 ## Build from source on Linux
 
 Requirements:
 
-- Rust 1.85 or newer and Cargo
+- Rust 1.88 or newer and Cargo
 - MAME 0.200 or newer
 - Git, CMake, `pkg-config`, and a C/C++ toolchain
 - X11/XCB development libraries; Wayland libraries are recommended
@@ -64,10 +81,13 @@ sudo dnf install gcc gcc-c++ curl pkgconf-pkg-config cmake git mame \
 ### Arch Linux and related distributions
 
 ```bash
-sudo pacman -S --needed base-devel curl rust pkgconf cmake ninja mame \
-    libx11 libxcb libxrandr libxinerama libxcursor libxi \
-    libxkbcommon wayland
+sudo pacman -S --needed base-devel git rust pkgconf mame \
+    hicolor-icon-theme libglvnd libx11 libxcursor libxi \
+    libxkbcommon libxkbcommon-x11 libxcb libxrender wayland xz
 ```
+
+Install `xdg-desktop-portal` and the backend appropriate for your desktop if
+native file dialogs are unavailable under Wayland.
 
 ### Compile and run
 
@@ -82,7 +102,7 @@ The `install*.sh` files are Linux-only convenience scripts. The AppImage, native
 
 ## Build native Linux packages
 
-Run package builders from the repository root.
+Run package builders from the repository root. The Arch `0.1.6-1` recipe previously passed a clean Arch Linux build with Rust 1.97 and `namcap` validation. That result does not validate the newer release on Arch. The Debian and RPM recipes are available for testing but have not yet passed equivalent clean-distribution builds.
 
 ### Debian package
 
@@ -102,7 +122,9 @@ sudo dnf install ./mameuix-*.rpm
 
 ### Arch package
 
-The Arch builder creates an isolated source tree so it does not conflict with the repository's own `src/` directory.
+For normal installation, prefer the published AUR workflow above. The repository-local Arch builder creates an isolated source tree so it does not conflict with the repository's own `src/` directory.
+
+The Arch recipe on `main` is updated after each tag so its checksum comes from the published source archive. Use that recipe to package the current release. When building a checked-out tag with the local helper below, its temporary package version comes from `Cargo.toml`. Updating the GitHub recipe does not automatically update the separate AUR repository.
 
 ```bash
 ./build-arch-package.sh

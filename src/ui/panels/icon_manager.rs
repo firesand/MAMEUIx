@@ -4,17 +4,15 @@
 
 use super::icon_performance_monitor::IconPerformanceMonitor;
 use crate::models::{AppConfig, IconInfo};
+use crate::utils::zip_pack::PackedFolder;
 use eframe::egui;
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant, SystemTime};
-use zip::ZipArchive;
+use std::time::{Duration, Instant};
 
-pub const MAX_ICON_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+/// No icon file is larger than this. Reading one is given up.
+pub const MAX_ICON_BYTES: usize = 16 * 1024 * 1024;
 
 // Icon loading result from background thread
 #[derive(Debug)]
@@ -26,15 +24,6 @@ pub struct IconLoadResult {
     height: u32,
     load_time: Option<Duration>,
     success: bool,
-}
-
-#[derive(Clone, Debug)]
-struct IconsZipIndex {
-    zip_path: PathBuf,
-    len: u64,
-    modified: Option<SystemTime>,
-    /// Lowercase ROM stem -> exact ZIP entry path
-    entries: Arc<HashMap<String, String>>,
 }
 
 pub struct IconManager {
@@ -64,10 +53,15 @@ pub struct IconManager {
     thread_pool: Option<rayon::ThreadPool>,
 
     // Async state tracking
-    in_flight: HashSet<String>,
+    /// Icons being read, with the generation they were asked for in.
+    in_flight: HashSet<(u64, String)>,
     generation: u64,
-    last_icons_path: Option<PathBuf>,
-    zip_index_cache: Option<IconsZipIndex>,
+    /// The icons folder and icon size that the cache was filled with.
+    load_settings: Option<(Option<PathBuf>, u32)>,
+    /// Where the icons are: `<game>.ico` files in a folder, or the `icons.zip`
+    /// of the MAME EXTRAs. Shared by the loading threads, which open the pack
+    /// once.
+    icon_source: Option<Arc<PackedFolder>>,
 
     // Performance monitoring
     pub performance_monitor: IconPerformanceMonitor,
@@ -96,8 +90,8 @@ impl IconManager {
             thread_pool: None,
             in_flight: HashSet::new(),
             generation: 0,
-            last_icons_path: config.icons_path.clone(),
-            zip_index_cache: None,
+            load_settings: None,
+            icon_source: None,
             performance_monitor: IconPerformanceMonitor::new(),
         }
     }
@@ -119,7 +113,7 @@ impl IconManager {
         if enable_lazy_icons
             && !self.rom_icons.contains_key(&rom_name)
             && !self.missing_icons.contains(&rom_name)
-            && !self.in_flight.contains(&rom_name)
+            && !self.is_in_flight(&rom_name)
         {
             // Check if already in queue
             if let Ok(mut queue) = self.icon_load_queue.lock()
@@ -135,9 +129,15 @@ impl IconManager {
         self.missing_icons.contains(rom_name)
     }
 
+    /// Whether this icon is being read now.
+    fn is_in_flight(&self, rom_name: &str) -> bool {
+        self.in_flight
+            .contains(&(self.generation, rom_name.to_string()))
+    }
+
     /// Check whether an icon is queued or currently loading in the background
     pub fn is_icon_pending(&self, rom_name: &str) -> bool {
-        if self.in_flight.contains(rom_name) {
+        if self.is_in_flight(rom_name) {
             return true;
         }
         if let Ok(queue) = self.icon_load_queue.lock() {
@@ -160,118 +160,6 @@ impl IconManager {
                 },
             );
         }
-    }
-
-    fn resolve_icons_zip_path(icons_path: &Path) -> Option<PathBuf> {
-        if icons_path.is_file()
-            && icons_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-        {
-            return Some(icons_path.to_path_buf());
-        }
-
-        if icons_path.is_dir() {
-            let packed = icons_path.join("icons.zip");
-            if packed.is_file() {
-                return Some(packed);
-            }
-        } else if icons_path.extension().is_none() {
-            let sibling = icons_path.with_extension("zip");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-        }
-
-        None
-    }
-
-    fn build_icons_zip_index(zip_path: &Path) -> Option<IconsZipIndex> {
-        let meta = std::fs::metadata(zip_path).ok()?;
-        let len = meta.len();
-        let modified = meta.modified().ok();
-
-        let file = File::open(zip_path).ok()?;
-        let archive = ZipArchive::new(BufReader::new(file)).ok()?;
-
-        let mut entries = HashMap::new();
-        for entry_name in archive.file_names() {
-            let normalized = entry_name.replace('\\', "/");
-            if normalized.ends_with('/') {
-                continue;
-            }
-            let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
-            if let Some(ext_start) = file_name.len().checked_sub(4)
-                && ext_start > 0
-                && let (Some(stem_raw), Some(ext)) =
-                    (file_name.get(..ext_start), file_name.get(ext_start..))
-                && ext.eq_ignore_ascii_case(".ico")
-            {
-                let stem = stem_raw.to_lowercase();
-                // Prefer top-level entry if duplicate stems exist, otherwise keep first
-                entries
-                    .entry(stem)
-                    .or_insert_with(|| entry_name.to_string());
-            }
-        }
-
-        Some(IconsZipIndex {
-            zip_path: zip_path.to_path_buf(),
-            len,
-            modified,
-            entries: Arc::new(entries),
-        })
-    }
-
-    fn get_or_build_zip_index(&mut self, icons_path: &Path) -> Option<IconsZipIndex> {
-        let zip_path = Self::resolve_icons_zip_path(icons_path)?;
-        let meta = std::fs::metadata(&zip_path).ok()?;
-        let len = meta.len();
-        let modified = meta.modified().ok();
-
-        if let Some(cached) = &self.zip_index_cache
-            && cached.zip_path == zip_path
-            && cached.len == len
-            && cached.modified == modified
-        {
-            return Some(cached.clone());
-        }
-
-        let built = Self::build_icons_zip_index(&zip_path)?;
-        self.zip_index_cache = Some(built.clone());
-        Some(built)
-    }
-
-    fn read_bounded_icon_zip_entry(
-        entry: zip::read::ZipFile<'_, BufReader<File>>,
-        zip_path: &Path,
-        entry_name: &str,
-    ) -> Option<Vec<u8>> {
-        let declared_size = entry.size();
-        if declared_size > MAX_ICON_ZIP_ENTRY_BYTES {
-            log::warn!(
-                "Skipping oversized icon ZIP entry '{}' in {:?} ({} bytes > {} byte cap)",
-                entry_name,
-                zip_path,
-                declared_size,
-                MAX_ICON_ZIP_ENTRY_BYTES
-            );
-            return None;
-        }
-        let mut buf = Vec::with_capacity(declared_size as usize);
-        let mut limited = entry.take(MAX_ICON_ZIP_ENTRY_BYTES + 1);
-        limited.read_to_end(&mut buf).ok()?;
-        if buf.len() as u64 > MAX_ICON_ZIP_ENTRY_BYTES {
-            log::warn!(
-                "Skipping oversized icon ZIP entry '{}' in {:?} (decompressed size exceeded {} byte cap)",
-                entry_name,
-                zip_path,
-                MAX_ICON_ZIP_ENTRY_BYTES
-            );
-            return None;
-        }
-        Some(buf)
     }
 
     /// Decode raw ICO bytes into resized RGBA8 image data
@@ -332,19 +220,23 @@ impl IconManager {
         config: &AppConfig,
         current_fps: f32,
     ) {
-        if !config.show_rom_icons {
-            return;
+        // Icons from another folder, or of another size, are of no use.
+        let settings = (config.icons_path.clone(), config.icon_size);
+        if self
+            .load_settings
+            .as_ref()
+            .is_some_and(|old| old != &settings)
+        {
+            self.clear_cache();
         }
-
-        // Invalidate miss cache if configured icons_path changed
-        if self.last_icons_path != config.icons_path {
-            self.last_icons_path = config.icons_path.clone();
-            self.missing_icons.clear();
-            self.zip_index_cache = None;
-        }
+        self.load_settings = Some(settings);
 
         // Process any results already delivered by background threads
         self.process_icon_results(ctx);
+
+        if !config.show_rom_icons || config.icons_path.is_none() {
+            return;
+        }
 
         // Initialize thread pool if needed
         if !self.thread_pool_initialized {
@@ -362,14 +254,19 @@ impl IconManager {
             8
         };
 
-        // Collect icons to load from queue
+        // Collect icons to load from queue. What waits stays in the queue, so a
+        // slow drive never has more reads to finish than there are threads.
+        let free_threads = self
+            .max_concurrent_loads
+            .saturating_sub(self.in_flight.len());
+        let max_per_frame = max_per_frame.min(free_threads);
         let mut icons_to_load = Vec::new();
         if let Ok(mut queue) = self.icon_load_queue.lock() {
             while icons_to_load.len() < max_per_frame {
                 if let Some(rom_name) = queue.pop_front() {
                     if !self.rom_icons.contains_key(&rom_name)
                         && !self.missing_icons.contains(&rom_name)
-                        && !self.in_flight.contains(&rom_name)
+                        && !self.is_in_flight(&rom_name)
                     {
                         icons_to_load.push(rom_name);
                     }
@@ -422,86 +319,43 @@ impl IconManager {
             return;
         };
 
-        let zip_index = self.get_or_build_zip_index(&icons_path);
-        if !icons_path.exists() && zip_index.is_none() {
-            for rom_name in icons_to_load {
-                self.missing_icons.insert(rom_name);
-            }
-            return;
-        }
-
-        for rom_name in &icons_to_load {
-            self.in_flight.insert(rom_name.clone());
-        }
-
+        let source = Arc::clone(
+            self.icon_source
+                .get_or_insert_with(|| Arc::new(PackedFolder::new(icons_path, &["icons"]))),
+        );
         let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
         let icon_size = config.icon_size.clamp(1, max_side);
         let generation = self.generation;
-        let ctx_clone = ctx.clone();
 
-        let job = move || {
-            let start_time = Instant::now();
-            let mut archive: Option<ZipArchive<BufReader<File>>> = None;
-            let mut archive_open_failed = false;
-
-            let raw_items: Vec<(String, Option<Vec<u8>>)> = icons_to_load
-                .into_iter()
-                .map(|rom_name| {
-                    // 1. Try loose .ico file first (when icons_path is a directory)
-                    if icons_path.is_dir() {
-                        let ico_path = icons_path.join(format!("{}.ico", rom_name));
-                        if ico_path.is_file()
-                            && let Ok(bytes) = std::fs::read(&ico_path)
-                        {
-                            return (rom_name, Some(bytes));
-                        }
-                    }
-
-                    // 2. Fallback to packed icons.zip using cached central-directory index
-                    if let Some(ref z_idx) = zip_index
-                        && let Some(entry_name) = z_idx.entries.get(&rom_name.to_lowercase())
-                    {
-                        if archive.is_none()
-                            && !archive_open_failed
-                            && let Ok(file) = File::open(&z_idx.zip_path)
-                        {
-                            match ZipArchive::new(BufReader::new(file)) {
-                                Ok(z) => archive = Some(z),
-                                Err(_) => archive_open_failed = true,
-                            }
-                        } else if archive.is_none() {
-                            archive_open_failed = true;
-                        }
-
-                        if let Some(ref mut z) = archive
-                            && let Ok(entry) = z.by_name(entry_name)
-                            && let Some(buf) = Self::read_bounded_icon_zip_entry(
-                                entry,
-                                &z_idx.zip_path,
-                                entry_name,
-                            )
-                        {
-                            return (rom_name, Some(buf));
-                        }
-                    }
-
-                    (rom_name, None)
-                })
-                .collect();
-
-            raw_items.into_par_iter().for_each(|(rom_name, ico_bytes)| {
+        for rom_name in icons_to_load {
+            let key = (generation, rom_name.clone());
+            if !self.in_flight.insert(key.clone()) {
+                continue;
+            }
+            let source = Arc::clone(&source);
+            let tx = tx.clone();
+            let ctx = ctx.clone();
+            let load_icon = move || {
+                let start_time = Instant::now();
+                // A loose .ico file in the folder, or the entry in the pack.
+                let ico_bytes = source
+                    .read(&format!("{rom_name}.ico"))
+                    .filter(|bytes| bytes.len() <= MAX_ICON_BYTES);
                 let result =
                     Self::decode_ico_bytes(rom_name, ico_bytes, icon_size, generation, start_time);
-                let _ = tx.send(result);
-            });
-
-            ctx_clone.request_repaint();
-        };
-
-        if let Some(pool) = &self.thread_pool {
-            pool.spawn(job);
-        } else {
-            std::thread::spawn(job);
+                if tx.send(result).is_ok() {
+                    ctx.request_repaint();
+                }
+            };
+            if let Some(pool) = &self.thread_pool {
+                pool.spawn(load_icon);
+            } else if let Err(err) = std::thread::Builder::new()
+                .name("icon-loader-fallback".to_string())
+                .spawn(load_icon)
+            {
+                self.in_flight.remove(&key);
+                log::warn!("Failed to start icon loader: {err}");
+            }
         }
     }
 
@@ -510,11 +364,11 @@ impl IconManager {
         let max_side = ctx.input(|i| i.max_texture_side).max(1);
         if let Some(ref rx) = self.icon_results_rx {
             while let Ok(result) = rx.try_recv() {
+                self.in_flight
+                    .remove(&(result.generation, result.rom_name.clone()));
                 if result.generation != self.generation {
                     continue;
                 }
-
-                self.in_flight.remove(&result.rom_name);
 
                 // Record performance metrics
                 if let Some(load_time) = result.load_time {
@@ -642,12 +496,14 @@ impl IconManager {
 
     /// Clear all cached icons
     pub fn clear_cache(&mut self) {
+        // Old loads still count toward the limit until they finish, but their
+        // results are not used.
         self.generation = self.generation.wrapping_add(1);
         self.rom_icons.clear();
         self.icon_info.clear();
         self.missing_icons.clear();
-        self.in_flight.clear();
-        self.zip_index_cache = None;
+        // A pack in use is closed once its last reader is done.
+        self.icon_source = None;
         if let Ok(mut queue) = self.icon_load_queue.lock() {
             queue.clear();
         }
@@ -658,7 +514,6 @@ impl IconManager {
         self.rom_icons.remove(rom_name);
         self.icon_info.remove(rom_name);
         self.missing_icons.remove(rom_name);
-        self.in_flight.remove(rom_name);
     }
 
     /// Get cache statistics
@@ -698,6 +553,7 @@ impl IconManager {
 mod tests {
     use super::*;
     use image::{ImageBuffer, ImageFormat, Rgba};
+    use std::fs::File;
     use std::io::Write;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
@@ -714,6 +570,19 @@ mod tests {
     fn make_dummy_texture(ctx: &egui::Context, name: &str) -> egui::TextureHandle {
         let image = egui::ColorImage::from_rgba_unmultiplied([2, 2], &[255; 16]);
         ctx.load_texture(name, image, egui::TextureOptions::default())
+    }
+
+    /// Keep the window running until every icon is loaded or known missing.
+    fn load_all(manager: &mut IconManager, config: &AppConfig, games: &[&str]) {
+        let ctx = egui::Context::default();
+        for game in games {
+            manager.queue_icon_load(game.to_string(), true);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while games.iter().any(|game| manager.is_icon_pending(game)) && Instant::now() < deadline {
+            manager.process_icon_queue(&ctx, config, 60.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -733,10 +602,12 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        let mut config = AppConfig::default();
-        config.show_rom_icons = true;
-        config.icons_path = Some(dir.path().to_path_buf());
-        config.icon_size = 24;
+        let config = AppConfig {
+            show_rom_icons: true,
+            icons_path: Some(dir.path().to_path_buf()),
+            icon_size: 24,
+            ..Default::default()
+        };
 
         let mut manager = IconManager::new(&config);
         let ctx = egui::Context::default();
@@ -773,8 +644,10 @@ mod tests {
 
     #[test]
     fn missing_icons_are_separated_and_lru_evicts_least_recently_accessed_loaded_icons() {
-        let mut config = AppConfig::default();
-        config.max_cached_icons = 2;
+        let config = AppConfig {
+            max_cached_icons: 2,
+            ..Default::default()
+        };
         let mut manager = IconManager::new(&config);
         let ctx = egui::Context::default();
 
@@ -847,14 +720,13 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        let mut config = AppConfig::default();
-        config.icons_path = Some(zip_path.clone());
+        let config = AppConfig {
+            icons_path: Some(zip_path),
+            ..Default::default()
+        };
         let mut manager = IconManager::new(&config);
-        let idx = manager.get_or_build_zip_index(&zip_path).unwrap();
-        assert_eq!(
-            idx.entries.get("mspacman").map(String::as_str),
-            Some("sub/folder/MSPACMAN.ICO")
-        );
+        load_all(&mut manager, &config, &["mspacman"]);
+        assert!(manager.rom_icons.contains_key("mspacman"));
     }
 
     #[test]
@@ -868,8 +740,8 @@ mod tests {
         assert_eq!(manager.generation, 1);
 
         // Simulate an active generation-1 load in flight for both a hit and a miss key
-        manager.in_flight.insert("pacman".to_string());
-        manager.in_flight.insert("galaga".to_string());
+        manager.in_flight.insert((1, "pacman".to_string()));
+        manager.in_flight.insert((1, "galaga".to_string()));
         assert!(manager.is_icon_pending("pacman"));
         assert!(manager.is_icon_pending("galaga"));
 
@@ -937,7 +809,7 @@ mod tests {
             writer.write_all(&valid_ico).unwrap();
             let zeros = vec![0u8; 1024 * 1024];
             let mut written = valid_ico.len() as u64;
-            let target = MAX_ICON_ZIP_ENTRY_BYTES + 1024;
+            let target = MAX_ICON_BYTES as u64 + 1024;
             while written < target {
                 let chunk = ((target - written) as usize).min(zeros.len());
                 writer.write_all(&zeros[..chunk]).unwrap();
@@ -946,10 +818,12 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        let mut config = AppConfig::default();
-        config.show_rom_icons = true;
-        config.icons_path = Some(dir.path().to_path_buf());
-        config.icon_size = 24;
+        let config = AppConfig {
+            show_rom_icons: true,
+            icons_path: Some(dir.path().to_path_buf()),
+            icon_size: 24,
+            ..Default::default()
+        };
 
         let mut manager = IconManager::new(&config);
         let ctx = egui::Context::default();
@@ -976,7 +850,7 @@ mod tests {
         let ctx = egui::Context::default();
         let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
 
-        manager.in_flight.insert("oversized".to_string());
+        manager.in_flight.insert((0, "oversized".to_string()));
         let tx = manager.icon_results_tx.as_ref().unwrap().clone();
         tx.send(IconLoadResult {
             rom_name: "oversized".to_string(),
@@ -1022,37 +896,154 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        let mut config = AppConfig::default();
-        config.show_rom_icons = true;
-        config.icons_path = Some(dir.path().to_path_buf());
-        config.icon_size = 24;
+        let config = AppConfig {
+            show_rom_icons: true,
+            icons_path: Some(dir.path().to_path_buf()),
+            icon_size: 24,
+            ..Default::default()
+        };
 
         let mut manager = IconManager::new(&config);
-        let idx = manager
-            .get_or_build_zip_index(dir.path())
-            .expect("icons.zip index should build without panicking");
-        assert_eq!(
-            idx.entries.get("valid_🦀").map(String::as_str),
-            Some("valid_🦀.ico")
-        );
-        assert_eq!(idx.entries.len(), 1);
-
-        let ctx = egui::Context::default();
-        manager.queue_icon_load("valid_🦀".to_string(), true);
-        manager.queue_icon_load("missing_rom".to_string(), true);
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            manager.process_icon_queue(&ctx, &config, 60.0);
-            if manager.rom_icons.contains_key("valid_🦀") && manager.is_icon_missing("missing_rom")
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        load_all(&mut manager, &config, &["valid_🦀", "missing_rom"]);
 
         assert!(manager.rom_icons.contains_key("valid_🦀"));
         assert!(manager.is_icon_missing("missing_rom"));
         assert!(!manager.is_icon_pending("missing_rom"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_icon_read_does_not_block_ui_or_duplicate_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("slow.ico");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            // A synchronous UI loader cannot signal us until this timeout expires.
+            let released_by_ui = release_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            std::fs::write(fifo, b"invalid icon").unwrap();
+            released_by_ui
+        });
+        let config = AppConfig {
+            icons_path: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut manager = IconManager::new(&config);
+        manager.max_concurrent_loads = 1;
+        manager.queue_icon_load("slow".into(), true);
+        manager.queue_icon_load("next".into(), true);
+        manager.process_icon_queue(&ctx, &config, 60.0);
+        manager.queue_icon_load("slow".into(), true);
+        manager.process_icon_queue(&ctx, &config, 60.0);
+        let pending = manager.in_flight.len();
+        let queued = manager.icon_load_queue.lock().unwrap().len();
+        let _ = release_tx.send(());
+        assert!(
+            writer.join().unwrap(),
+            "UI waited for the blocking file read"
+        );
+        assert_eq!(pending, 1, "more than one load was scheduled");
+        assert_eq!(queued, 1, "in-flight icon was queued a second time");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !manager.in_flight.is_empty() && Instant::now() < deadline {
+            manager.process_icon_results(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(manager.in_flight.is_empty());
+        assert!(manager.is_icon_missing("slow"));
+    }
+
+    #[test]
+    fn icons_are_read_from_the_pack_in_the_configured_folder() {
+        let mut icon = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(16, 16)
+            .write_to(&mut icon, image::ImageFormat::Ico)
+            .unwrap();
+        // The folder of the MAME EXTRAs, where icons come as `icons.zip`.
+        let extras = tempfile::tempdir().unwrap();
+        let mut writer =
+            zip::ZipWriter::new(std::fs::File::create(extras.path().join("icons.zip")).unwrap());
+        writer
+            .start_file("pacman.ico", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(icon.get_ref()).unwrap();
+        writer.finish().unwrap();
+
+        let config = AppConfig {
+            icons_path: Some(extras.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut manager = IconManager::new(&config);
+        load_all(&mut manager, &config, &["pacman", "galaga"]);
+
+        assert_eq!(
+            manager.rom_icons["pacman"].size(),
+            [config.icon_size as usize; 2]
+        );
+        assert!(!manager.is_icon_missing("pacman"));
+        // Most packs lack an icon for some machines; that is remembered.
+        assert!(manager.is_icon_missing("galaga"));
+        assert!(!manager.is_icon_pending("galaga"));
+    }
+
+    #[test]
+    fn clearing_cache_rejects_old_worker_results() {
+        let mut manager = IconManager::new(&AppConfig::default());
+        let generation = manager.generation;
+        manager.in_flight.insert((generation, "old".into()));
+        manager.clear_cache();
+        manager
+            .icon_results_tx
+            .as_ref()
+            .unwrap()
+            .send(IconLoadResult {
+                generation,
+                rom_name: "old".into(),
+                icon_data: Some(vec![255; 4]),
+                width: 1,
+                height: 1,
+                load_time: None,
+                success: true,
+            })
+            .unwrap();
+        manager.process_icon_results(&egui::Context::default());
+        assert!(manager.rom_icons.is_empty());
+        assert!(manager.icon_info.is_empty());
+        assert!(manager.in_flight.is_empty());
+    }
+
+    #[test]
+    fn another_icon_size_or_folder_loads_the_icons_again() {
+        let small = TempDir::new().unwrap();
+        std::fs::write(small.path().join("pacman.ico"), make_ico_bytes([9; 4])).unwrap();
+        let mut config = AppConfig {
+            icons_path: Some(small.path().to_path_buf()),
+            icon_size: 24,
+            ..Default::default()
+        };
+        let mut manager = IconManager::new(&config);
+        load_all(&mut manager, &config, &["pacman", "galaga"]);
+        assert_eq!(manager.rom_icons["pacman"].size(), [24; 2]);
+        assert!(manager.is_icon_missing("galaga"));
+
+        config.icon_size = 48;
+        manager.process_icon_queue(&egui::Context::default(), &config, 60.0);
+        load_all(&mut manager, &config, &["pacman"]);
+        assert_eq!(manager.rom_icons["pacman"].size(), [48; 2]);
+
+        let other = TempDir::new().unwrap();
+        std::fs::write(other.path().join("galaga.ico"), make_ico_bytes([9; 4])).unwrap();
+        config.icons_path = Some(other.path().to_path_buf());
+        manager.process_icon_queue(&egui::Context::default(), &config, 60.0);
+        load_all(&mut manager, &config, &["pacman", "galaga"]);
+        assert!(manager.is_icon_missing("pacman"));
+        assert!(manager.rom_icons.contains_key("galaga"));
     }
 }

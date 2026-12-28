@@ -635,6 +635,7 @@ pub fn rebuild_table_rows(app: &MameApp, state: &mut RedesignState) {
         state.sort_direction,
         state.user_sort_override,
         filters_active,
+        app.config.filter_settings.hide_romless_systems,
     );
     state.sync_selected_row_with_game(app.selected_game);
     state.table_rows_dirty = false;
@@ -756,7 +757,9 @@ pub(crate) fn build_table_rows(
     sort_direction: SortDirection,
     user_sorted: bool,
     filters_active: bool,
+    hide_romless_systems: bool,
 ) -> Vec<TableRow> {
+    let hidden = |game: &Game| hide_romless_systems && !game.requires_roms;
     // Only build fallback name/clone maps when GameIndex is unavailable (e.g. unit tests).
     let fallback_maps = if game_index.is_none() {
         let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(games.len());
@@ -789,7 +792,7 @@ pub(crate) fn build_table_rows(
         let Some(game) = games.get(idx) else {
             continue;
         };
-        if !collection_matches_game(collection, game, favorite_games, game_stats) {
+        if hidden(game) || !collection_matches_game(collection, game, favorite_games, game_stats) {
             continue;
         }
 
@@ -818,7 +821,17 @@ pub(crate) fn build_table_rows(
             }
         });
 
-        if let Some(p_idx) = parent_idx {
+        if parent_idx.is_some_and(|p_idx| games.get(p_idx).is_some_and(hidden)) {
+            // Some systems with their own media (e.g. FDS) clone a ROM-free
+            // system. Keep a matching clone actionable when this filter hides
+            // its parent, by giving it a row of its own.
+            families.push(ParentFamily {
+                index: idx,
+                is_orphan_clone: false,
+                parent_matched: true,
+                matched_clones: Vec::new(),
+            });
+        } else if let Some(p_idx) = parent_idx {
             if let Some(&pos) = parent_pos.get(&p_idx) {
                 if !families[pos].matched_clones.contains(&idx) {
                     families[pos].matched_clones.push(idx);
@@ -940,7 +953,7 @@ pub(crate) fn build_table_rows(
         }
 
         let parent = &games[fam.index];
-        let all_clones: &[usize] = if let Some(gi) = game_index {
+        let family_clones: &[usize] = if let Some(gi) = game_index {
             gi.get_clone_indices(&parent.name)
         } else if let Some((_, ref parent_to_clones)) = fallback_maps {
             parent_to_clones
@@ -950,9 +963,15 @@ pub(crate) fn build_table_rows(
         } else {
             &[]
         };
+        let all_clones = || {
+            family_clones
+                .iter()
+                .copied()
+                .filter(|&clone| games.get(clone).is_some_and(|game| !hidden(game)))
+        };
 
         let clone_count = if !filters_active && collection == RedesignCollection::AllGames {
-            all_clones.len()
+            all_clones().count()
         } else {
             fam.matched_clones.len()
         };
@@ -973,7 +992,7 @@ pub(crate) fn build_table_rows(
         if auto_expand_clones || manual_expanded {
             let mut clones_to_emit: Vec<usize> =
                 if !filters_active && collection == RedesignCollection::AllGames {
-                    all_clones.to_vec()
+                    all_clones().collect()
                 } else {
                     fam.matched_clones
                 };
@@ -1220,8 +1239,19 @@ fn table_icon_texture(
             return Some(texture);
         }
 
-        if should_queue_icon_load(&app.icon_manager, &game.name) {
-            app.queue_icon_load(game.name.clone());
+        // Many machines have no icon. One that is known to be missing is not
+        // asked for again; only then does a snapshot stand in for it. With
+        // on-demand loading turned off there is no icon to wait for.
+        if app.config.preferences.performance.enable_lazy_icons
+            && !app.icon_manager.is_icon_missing(&game.name)
+        {
+            if should_queue_icon_load(&app.icon_manager, &game.name) {
+                app.queue_icon_load(game.name.clone());
+                // A queued icon is started at the beginning of the next frame.
+                // Once it is being read, its arrival wakes the window by itself.
+                ui.ctx().request_repaint();
+            }
+            return None;
         }
     }
 
@@ -1241,6 +1271,14 @@ fn load_snapshot_thumbnail(
                 .load_artwork(ctx, rom_name, ArtworkType::Screenshot, &app.config)
         {
             return Some(texture);
+        }
+        // The parent's snapshot is only wanted once the game's own is known
+        // to be missing.
+        if state
+            .artwork_loader
+            .is_loading(rom_name, ArtworkType::Screenshot)
+        {
+            return None;
         }
     }
     None
@@ -1371,6 +1409,7 @@ mod tests {
             is_bios: false,
             controls: String::new(),
             requires_chd: false,
+            requires_roms: true,
             chd_name: None,
             verification_status: None,
             ..Default::default()
@@ -1402,6 +1441,7 @@ mod tests {
                 SortDirection::Ascending,
                 false,
                 false,
+                true
             ),
             vec![
                 TableRow::Parent {
@@ -1427,6 +1467,7 @@ mod tests {
                 SortDirection::Ascending,
                 false,
                 true,
+                true
             ),
             vec![
                 TableRow::Parent {
@@ -1455,8 +1496,194 @@ mod tests {
                 SortDirection::Ascending,
                 false,
                 true,
+                true
             ),
             vec![TableRow::Clone { index: 0 }]
+        );
+    }
+
+    #[test]
+    fn expansion_never_reintroduces_romless_parents_or_clones() {
+        let mut games = vec![
+            hierarchy_game("media_parent", "Test", "1990", None),
+            hierarchy_game("romless_clone", "Test", "1990", Some("media_parent")),
+            hierarchy_game("media_clone", "Test", "1990", Some("media_parent")),
+            hierarchy_game("romless_parent", "Test", "1990", None),
+            hierarchy_game("dependent_clone", "Test", "1990", Some("romless_parent")),
+        ];
+        games[1].requires_roms = false;
+        games[3].requires_roms = false;
+        let expanded = HashSet::from(["media_parent".into(), "romless_parent".into()]);
+        // Defend even against a stale pre-filtered list containing every row.
+        let filtered = [0, 1, 2, 3, 4];
+        assert_eq!(
+            build_table_rows(
+                &games,
+                &filtered,
+                None,
+                &expanded,
+                RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
+                true
+            ),
+            vec![
+                TableRow::Parent {
+                    index: 4,
+                    clone_count: 0
+                },
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 1
+                },
+                TableRow::Clone { index: 2 },
+            ]
+        );
+        assert_eq!(
+            build_table_rows(
+                &games,
+                &filtered,
+                None,
+                &expanded,
+                RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
+                false
+            ),
+            vec![
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 2
+                },
+                TableRow::Clone { index: 2 },
+                TableRow::Clone { index: 1 },
+                TableRow::Parent {
+                    index: 3,
+                    clone_count: 1
+                },
+                TableRow::Clone { index: 4 },
+            ]
+        );
+    }
+
+    #[test]
+    fn required_clone_is_standalone_only_when_its_romless_parent_is_hidden() {
+        let mut games = vec![
+            hierarchy_game("famicom", "Nintendo", "1983", None),
+            hierarchy_game("fds", "Nintendo", "1986", Some("famicom")),
+            hierarchy_game("regular_parent", "Other", "1990", None),
+            hierarchy_game("regular_clone", "Nintendo", "1991", Some("regular_parent")),
+        ];
+        games[0].requires_roms = false;
+        let expanded = HashSet::from(["famicom".into()]);
+        // Both clones can match a query/manufacturer facet. The one whose parent
+        // is excluded by the ROM requirement gets a standalone row, and the
+        // other is listed under its parent.
+        assert_eq!(
+            build_table_rows(
+                &games,
+                &[1, 3],
+                None,
+                &expanded,
+                RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
+                true
+            ),
+            vec![
+                TableRow::Parent {
+                    index: 1,
+                    clone_count: 0
+                },
+                TableRow::Parent {
+                    index: 2,
+                    clone_count: 1
+                },
+                TableRow::Clone { index: 3 },
+            ]
+        );
+        assert_eq!(
+            build_table_rows(
+                &games,
+                &[1, 3],
+                None,
+                &expanded,
+                RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
+                false
+            ),
+            vec![
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 1
+                },
+                TableRow::Clone { index: 1 },
+                TableRow::Parent {
+                    index: 2,
+                    clone_count: 1
+                },
+                TableRow::Clone { index: 3 },
+            ]
+        );
+        assert_eq!(
+            build_table_rows(
+                &games,
+                &[0, 1],
+                None,
+                &expanded,
+                RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
+                false
+            ),
+            vec![
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 1
+                },
+                TableRow::Clone { index: 1 },
+            ]
+        );
+        assert_eq!(
+            build_table_rows(
+                &games,
+                &[0, 1],
+                None,
+                &expanded,
+                RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
+                true
+            ),
+            vec![TableRow::Parent {
+                index: 1,
+                clone_count: 0
+            }]
         );
     }
 
@@ -1501,6 +1728,7 @@ mod tests {
                 SortDirection::Ascending,
                 false,
                 true,
+                true
             ),
             vec![
                 TableRow::Parent {
@@ -1561,6 +1789,7 @@ mod tests {
             SortDirection::Ascending,
             false,
             false,
+            true,
         );
         assert!(avail_rows.contains(&TableRow::Parent {
             index: 0,
@@ -1581,6 +1810,7 @@ mod tests {
             SortDirection::Ascending,
             false,
             false,
+            true,
         );
         assert_eq!(
             fav_rows,
@@ -1606,6 +1836,7 @@ mod tests {
             SortDirection::Ascending,
             false,
             false,
+            true,
         );
         assert_eq!(
             recent_rows,
@@ -1635,6 +1866,7 @@ mod tests {
             SortDirection::Ascending,
             false,
             false,
+            true,
         );
         assert_eq!(
             most_rows,
@@ -1698,6 +1930,7 @@ mod tests {
                 dir,
                 true,
                 false,
+                true,
             )
             .into_iter()
             .map(|r| r.game_index())
@@ -1735,6 +1968,62 @@ mod tests {
     }
 
     #[test]
+    fn a_search_that_only_matches_a_clone_lists_it_under_its_parent() {
+        let games = vec![
+            hierarchy_game("bublbobl", "Taito", "1986", None),
+            hierarchy_game("bublcave", "bootleg", "2012", Some("bublbobl")),
+            hierarchy_game("ddonpach", "Cave", "1997", None),
+            hierarchy_game("ddonpachj", "Cave", "1997", Some("ddonpach")),
+        ];
+        let mut manager = GameIndexManager::new();
+        manager.enhanced_search = None;
+        manager.game_index = Some(GameIndex::build_from_slice(&games, HashSet::new()));
+        manager.set_search_all_fields(true);
+        let filters = FilterSettings {
+            search_text: "cave".to_string(),
+            ..FilterSettings::default()
+        };
+        manager.update_filtered_games_cache(
+            &games,
+            FilterCategory::All,
+            &filters,
+            &HashSet::new(),
+            None,
+        );
+
+        // The search finds the clone by its set name. Its parent does not
+        // match, but is listed all the same, opened at the clone that does.
+        assert_eq!(manager.get_filtered_games(), &[1, 2, 3]);
+        assert_eq!(
+            build_table_rows(
+                &games,
+                manager.get_filtered_games(),
+                manager.game_index.as_ref(),
+                &HashSet::new(),
+                RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                true,
+                true,
+            ),
+            vec![
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 1,
+                },
+                TableRow::Clone { index: 1 },
+                TableRow::Parent {
+                    index: 2,
+                    clone_count: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn missing_and_issue_rows_follow_the_sidebar_status_predicates() {
         let mut games = vec![
             hierarchy_game("missing", "Test", "1980", None),
@@ -1760,6 +2049,7 @@ mod tests {
                 SortDirection::Ascending,
                 false,
                 false,
+                true
             ),
             vec![TableRow::Parent {
                 index: 0,
@@ -1779,6 +2069,7 @@ mod tests {
                 SortDirection::Ascending,
                 false,
                 false,
+                true
             ),
             vec![
                 TableRow::Parent {
@@ -1844,6 +2135,7 @@ mod tests {
             SortDirection::Ascending,
             false,
             false,
+            true,
         );
         assert_eq!(rows.len(), 1);
         match &rows[0] {

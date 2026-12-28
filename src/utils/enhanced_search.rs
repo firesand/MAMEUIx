@@ -482,6 +482,51 @@ impl SearchEngine {
         results
     }
 
+    /// Search the title, set name, manufacturer and year at once. Every word must
+    /// be found, each in any of them, so that "cave 1997" finds what Cave
+    /// released in 1997.
+    pub fn search_every_field(
+        &mut self,
+        games: &[Game],
+        candidates: &[usize],
+        query: &str,
+    ) -> Vec<usize> {
+        let started = Instant::now();
+        self.search_count += 1;
+        let query_lower = query.to_lowercase();
+        let words: Vec<&str> = query_lower.split_whitespace().collect();
+        let matches = |idx: &usize| {
+            games.get(*idx).is_some_and(|game| {
+                words
+                    .iter()
+                    .all(|word| Self::any_field_contains(game, word))
+            })
+        };
+        let results = if candidates.len() >= PARALLEL_THRESHOLD {
+            candidates
+                .par_iter()
+                .copied()
+                .filter(|idx| matches(idx))
+                .collect()
+        } else {
+            candidates
+                .iter()
+                .copied()
+                .filter(|idx| matches(idx))
+                .collect()
+        };
+        self.last_search_duration = started.elapsed();
+        results
+    }
+
+    /// Whether the title, set name, manufacturer or year contains a word.
+    pub(crate) fn any_field_contains(game: &Game, word_lower: &str) -> bool {
+        contains_ci(&game.description, word_lower)
+            || contains_ci(&game.name, word_lower)
+            || contains_ci(&game.manufacturer, word_lower)
+            || contains_ci(&game.year, word_lower)
+    }
+
     /// Backward-compatible scoped search without external HardwareFilter
     pub fn enhanced_search(
         &mut self,
@@ -795,5 +840,80 @@ mod tests {
             .enhanced_search(&games, "midway", &SearchMode::TitleOrRom)
             .unwrap();
         assert_eq!(desc_match, vec![0]);
+    }
+
+    #[test]
+    fn fulltext_search_returns_current_game_ids_after_reindexing() {
+        let mut engine = SearchEngine::new(SearchConfig::default());
+        let first = [
+            make_game("alpha", "Space Fighter", "Maker", "1990"),
+            make_game("bravo", "Racing Driver", "Maker", "1990"),
+        ];
+        let second = [make_game("charlie", "Racing Legend", "Maker", "1990")];
+        let mut find = |games: &[Game], query| {
+            engine.initialize_fulltext_index(games).unwrap();
+            engine
+                .enhanced_search(games, query, &SearchMode::FullText)
+                .unwrap()
+        };
+        assert_eq!(find(&first, "Racing"), vec![1]);
+        assert_eq!(find(&second, "Racing"), vec![0]);
+        assert!(find(&second, "Space").is_empty());
+    }
+
+    #[test]
+    fn candidate_search_filters_before_limits_and_keeps_original_game_ids() {
+        let games = vec![
+            make_game("strong", "Racing", "Maker", "1990"),
+            make_game(
+                "target",
+                "A long Racing title with extra words",
+                "Maker",
+                "1990",
+            ),
+        ];
+        let mut engine = SearchEngine::new(SearchConfig {
+            max_fuzzy_results: 1,
+            fulltext_limit: 1,
+            ..SearchConfig::default()
+        });
+        for mode in [SearchMode::FuzzySearch, SearchMode::FullText] {
+            let mut find = |among: Option<&[usize]>| {
+                engine.search_candidates(&games, among, "Racing", &mode, None)
+            };
+            assert_eq!(find(None), vec![0]);
+            assert_eq!(find(Some(&[1])), vec![1]);
+            assert!(find(Some(&[])).is_empty());
+            assert!(find(Some(&[99])).is_empty());
+        }
+        engine.update_config(SearchConfig {
+            fulltext_limit: 0,
+            ..SearchConfig::default()
+        });
+        assert!(
+            engine
+                .enhanced_search(&games, "Racing", &SearchMode::FullText)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn explicit_regex_supports_alternation_and_never_unions_other_search_modes() {
+        let games = vec![
+            make_game("sf", "Street Fighter", "Maker", "1990"),
+            make_game("pac", "Pac Man", "Maker", "1990"),
+            make_game("other", "Unrelated", "Street Fighter", "1990"),
+        ];
+        let mut engine = SearchEngine::new(SearchConfig::default());
+        let mut find = |among: Option<&[usize]>, pattern| {
+            engine.search_candidates(&games, among, pattern, &SearchMode::Regex, None)
+        };
+        assert_eq!(find(None, "Street|Pac"), vec![0, 1]);
+        assert_eq!(find(None, "Street"), vec![0]);
+        assert_eq!(find(Some(&[1]), "Street|Pac"), vec![1]);
+        assert!(find(Some(&[]), "Street|Pac").is_empty());
+        assert!(find(Some(&[99]), "Street|Pac").is_empty());
+        assert!(find(None, "[").is_empty());
     }
 }

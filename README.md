@@ -2,9 +2,22 @@
 
 A modern, fast, and user-friendly frontend for MAME (Multiple Arcade Machine Emulator) written in Rust using the egui framework.
 
-**Current Version: 0.1.6** - Experimental Redesign and Software Lists Preview
+**Current Version: 0.1.8** - ROM Filtering, Consistent Styling, and Reliability
 
-## Recent Improvements (v0.1.6)
+## Recent Improvements (v0.1.8)
+
+- Added **Hide systems that don't require ROMs**, enabled by default and saved between sessions
+- Matched Classic and Dock window styling to Settings/Preferences with **Modern Spacious**
+- Fixed verification results, per-game paths and launch arguments, filtered search, context-menu targets, and loading retries
+- Improved icon loading, installer behavior, and dependency checks
+
+## Improvements in v0.1.7
+
+- Fixed duplicate toolbar rendering that made the File, Game, Options, Tools, and Help menus unresponsive in Classic mode
+- Preserved existing Classic preferences so upgrading does not require deleting or resetting user configuration
+- Added a per-pass render guard to prevent duplicate legacy toolbar rendering from reintroducing the problem
+
+## Improvements in v0.1.6
 
 - Added an opt-in, experimental redesigned UI; the dock-panel UI remains the default
 - Added a Software Lists preview for browsing MAME hash XML and checking best-effort media-path presence
@@ -14,7 +27,16 @@ A modern, fast, and user-friendly frontend for MAME (Multiple Arcade Machine Emu
 - Simplified the About dialog and reorganized public guides under `docs/`
 - Added initial, unverified FreeBSD amd64 source-build readiness
 
+Select **Options → Preferences → Display → Modern Spacious** for the same panel colors, typography, and controls as Settings/Preferences. Other themes remain available.
+
 Enable the redesign from **Preferences → UI shell → Redesign preview (experimental)** or launch MAMEUIx with `--redesign`. You can switch back to the default dock-panel UI at any time.
+
+The **Hide systems that don't require ROMs** filter uses MAME metadata, including
+required ROM/CHD media in referenced BIOSes and devices. It does not depend on
+whether your ROM files are installed. Turn it off to restore ROM-free games such
+as Pong and systems such as the Atari 2600. Variants that require media remain
+visible even when their ROM-free parent is hidden. This reduces the catalog; it does not
+classify every remaining entry as an arcade game.
 
 ## Previous Improvements (v0.1.5)
 
@@ -102,7 +124,7 @@ Enable the redesign from **Preferences → UI shell → Redesign preview (experi
 
 ### 🎨 User Interface
 - **Modern Design**: Clean, intuitive interface built with egui
-- **10 Beautiful Themes**: Choose from Dark Blue, Neon Green, Arcade Purple, Light Classic, and 6 more themes
+- **11 Themes**: Modern Spacious matches Settings/Preferences; Dark Blue, Neon Green, Arcade Purple, Light Classic, and other palettes remain available
 - **Responsive Layout**: Adapts to different screen sizes
 - **Fully Resizable Columns**: All table columns can be resized to any width with persistent settings
 - **Artwork Display**: Shows game artwork and screenshots
@@ -164,7 +186,7 @@ Enable the redesign from **Preferences → UI shell → Redesign preview (experi
 ## System Requirements
 
 - **OS**: Linux; FreeBSD amd64 is an experimental source-build target
-- **Rust**: 1.85.0 or later when building from source
+- **Rust**: 1.88.0 or later when building from source
 - **MAME**: Any recent version (0.200+ recommended)
 - **Memory**: 4GB RAM minimum, 8GB recommended for large ROM collections
 - **Storage**: 100MB for application, additional space for ROMs and artwork
@@ -181,6 +203,23 @@ chmod +x MAMEUIx-*.AppImage
 
 Pre-built AppImages are attached to [GitHub Releases](https://github.com/firesand/MAMEUIx/releases). MAME must be installed separately.
 
+### Arch Linux (AUR)
+
+Use the standard AUR workflow:
+
+```bash
+git clone https://aur.archlinux.org/mameuix.git
+cd mameuix
+makepkg -si
+```
+
+Alternatively, use an installed AUR helper:
+
+```bash
+yay -S mameuix
+# or: paru -S mameuix
+```
+
 ### Build from source
 
 ```bash
@@ -190,7 +229,7 @@ cargo build --release --locked
 ./target/release/mameuix
 ```
 
-Native Debian, RPM, Arch, Gentoo, dependency, and experimental FreeBSD instructions are in the [installation guide](docs/INSTALL.md). The public documentation index is under [`docs/`](docs/README.md).
+Packaging recipes for Debian, RPM, Arch, and Gentoo, plus dependency and experimental FreeBSD instructions, are in the [installation guide](docs/INSTALL.md). The Arch AUR package has passed a clean build; the Debian and RPM recipes still require clean-distribution validation. The public documentation index is under [`docs/`](docs/README.md).
 
 ## Configuration
 
@@ -237,7 +276,7 @@ forwarded by the active launcher. See [BGFX and GLSL Configuration](docs/BGFX_GL
 - **Double-click**: Launch a game (if ROMs are available)
 
 ### Advanced Features
-- **Theme Selection**: Choose from 10 beautiful themes via Options → Theme menu
+- **Theme Selection**: Choose from 11 themes via Options → Preferences → Display
 - **Column Resizing**: Drag column dividers to resize any column to any width
 - **Column Width Persistence**: Column widths are automatically saved every 5 seconds
 - **Favorites**: Click the star icon to mark favorite games
@@ -296,7 +335,7 @@ The game list table supports full column customization:
 - **Ctrl+P**: Open preferences
 - **F5**: Refresh game list
 - **Escape**: Clear search
-- **Options → Theme**: Quick theme switching
+- **Options → Preferences → Display**: Theme selection
 
 ## File Structure
 
@@ -344,9 +383,9 @@ The application is optimized for performance:
 
 ## Development Status
 
-✅ **Current Release**: v0.1.6 keeps the dock-panel UI as the default and adds opt-in previews
+✅ **Current Release**: v0.1.8 adds ROM requirement filtering, consistent main-window styling, and reliability fixes
 🔄 **Active Development**: Ongoing UI, performance, and packaging refinements
-📦 **Packaging**: Complete Linux distribution support (Debian, RPM, Arch)
+📦 **Packaging**: Arch AUR `0.1.6-1` was validated previously; the new release and Debian/RPM recipes still need clean-distribution package validation
 🧪 **FreeBSD**: Experimental amd64 source-build path; native validation is still required
 🎯 **Roadmap**: Performance optimizations and feature enhancements
 🔧 **New Features**: Experimental redesign, Software Lists preview, ROM verification, BGFX launch configuration, and experimental GLSL tooling
@@ -426,7 +465,18 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Version History
 
-### v0.1.6 (Latest Release)
+### v0.1.8 (Latest Release)
+- Persistent ROM requirement filtering across both library sidebars
+- Shared Modern Spacious styling for main windows, Settings, and Preferences
+- Verification, search, launch, UI interaction, installer, and dependency fixes
+
+### v0.1.7
+- **Classic interface stability**:
+  - Fixed File, Game, Options, Tools, and Help menus that did not respond in Classic mode
+  - Existing Classic preferences continue to work without deleting or resetting configuration
+  - Added a defensive per-pass guard against duplicate legacy toolbar rendering
+
+### v0.1.6
 - **Experimental redesign preview**:
   - Opt-in Steam-inspired Library, game detail, verification, and settings views
   - Public Sans typography, responsive layouts, and redesign-specific styling
@@ -510,7 +560,7 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 - **Enhanced UI**: Improved preferences dialog with theme selection
 - **Better Performance**: Optimized rendering and reduced UI lag
 - **Bug Fixes**: Fixed borrow checker issues and compilation warnings
-- **Packaging**: Complete Linux distribution support (Debian, RPM, Arch)
+- **Packaging**: Added initial Debian, RPM, and Arch packaging recipes
 
 ### v0.1.0
 - Initial release

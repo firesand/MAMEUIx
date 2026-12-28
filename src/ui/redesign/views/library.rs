@@ -7,8 +7,13 @@ use super::super::widgets::{
 };
 use crate::app::MameApp;
 use crate::models::{FilterSettings, SearchMode, StatusFilter};
+use crate::ui::panels::sidebar::romless_filter_checkbox;
 use eframe::egui;
 use std::collections::HashMap;
+
+/// What the search box covers, shown while it is empty.
+const SEARCH_HINT: &str = "Search title, maker, year or set…";
+const SEARCH_HINT_WITH_SHORTCUT: &str = "Search title, maker, year or set…  (Ctrl+F)";
 
 pub struct LibraryAction {
     pub open_detail: Option<usize>,
@@ -28,12 +33,19 @@ pub fn show(ctx: &egui::Context, app: &mut MameApp, state: &mut RedesignState) -
         toggle_favorite: None,
         filters_changed: false,
     };
+    let old_hide_romless = app.config.filter_settings.hide_romless_systems;
 
     state.ensure_filters_initialized(
         &app.config.filter_settings,
         app.config.sort_column,
         app.config.sort_direction,
     );
+    // The option can change in the other shell while this view is inactive.
+    if state.sidebar_stats.hide_romless_systems != app.config.filter_settings.hide_romless_systems {
+        state.mark_sidebar_stats_dirty();
+        state.mark_table_dirty();
+        app.game_index_manager.mark_cache_dirty();
+    }
     state.ensure_search_buf(&app.config.filter_settings.search_text);
     apply_search_debounce(ctx, app, state, &mut action);
 
@@ -55,6 +67,17 @@ pub fn show(ctx: &egui::Context, app: &mut MameApp, state: &mut RedesignState) -
             .show(ctx, |ui| {
                 show_sidebar(ui, app, state, &mut action);
             });
+    }
+
+    if app.config.filter_settings.hide_romless_systems != old_hide_romless {
+        action.filters_changed = true;
+        app.game_index_manager.mark_cache_dirty();
+        app.game_list.invalidate_cache();
+        app.game_list_view.invalidate_cache();
+        state.mark_table_dirty();
+        state.mark_sidebar_stats_dirty();
+        app.save_config();
+        ctx.request_repaint();
     }
 
     sync_filters_to_config(app, state, &mut action);
@@ -158,7 +181,7 @@ fn show_compact_toolbar(ui: &mut egui::Ui, state: &mut RedesignState) {
                 let search = ui.add_sized(
                     [search_width, 28.0],
                     egui::TextEdit::singleline(&mut state.search_text_buf)
-                        .hint_text("Search games…")
+                        .hint_text(SEARCH_HINT)
                         .font(egui::TextStyle::Body),
                 );
                 focus_search_if_requested(&search, state);
@@ -269,11 +292,17 @@ pub(crate) fn sync_filters_to_config(
     );
 }
 
-/// The redesign exposes title/ROM search, collection, CHD, manufacturer, catver category,
-/// and decade controls. Clear legacy-only predicates so they cannot silently
-/// constrain the visible redesign library.
+/// The redesign exposes one search box, collection, CHD, manufacturer, catver
+/// category, and decade controls. Clear legacy-only predicates so they cannot
+/// silently constrain the visible redesign library. The search box covers
+/// title, set name, manufacturer and year; that wider scope comes from the
+/// shell in use and is not stored.
 fn normalize_hidden_redesign_filters(fs: &mut FilterSettings) -> bool {
-    let changed = fs.search_mode != SearchMode::TitleOrRom
+    let title_search = matches!(
+        fs.search_mode,
+        SearchMode::GameTitle | SearchMode::TitleOrRom
+    );
+    let changed = !title_search
         || !fs.cpu_filter.is_empty()
         || !fs.device_filter.is_empty()
         || !fs.sound_filter.is_empty()
@@ -283,7 +312,9 @@ fn normalize_hidden_redesign_filters(fs: &mut FilterSettings) -> bool {
         || !fs.status_filters.show_not_working
         || fs.other_filters.show_parents_only;
 
-    fs.search_mode = SearchMode::TitleOrRom;
+    if !title_search {
+        fs.search_mode = SearchMode::GameTitle;
+    }
     fs.cpu_filter.clear();
     fs.device_filter.clear();
     fs.sound_filter.clear();
@@ -360,7 +391,7 @@ fn show_sidebar(
             let search = ui.add(
                 egui::TextEdit::singleline(&mut state.search_text_buf)
                     .desired_width(ui.available_width() - 24.0)
-                    .hint_text("Search games…  (Ctrl+F)")
+                    .hint_text(SEARCH_HINT_WITH_SHORTCUT)
                     .font(egui::TextStyle::Body),
             );
             focus_search_if_requested(&search, state);
@@ -467,7 +498,8 @@ fn show_sidebar(
                             let has_filters = state.selected_manufacturer.is_some()
                                 || state.selected_category.is_some()
                                 || state.year_decade.is_some()
-                                || state.chd_only;
+                                || state.chd_only
+                                || app.config.filter_settings.hide_romless_systems;
                             if has_filters {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -484,12 +516,18 @@ fn show_sidebar(
                                             state.selected_category = None;
                                             state.year_decade = None;
                                             state.chd_only = false;
+                                            app.config.filter_settings.hide_romless_systems = false;
                                             action.filters_changed = true;
                                         }
                                     },
                                 );
                             }
                         });
+                        ui.add_space(4.0);
+
+                        if romless_filter_checkbox(ui, &mut app.config.filter_settings).changed() {
+                            action.filters_changed = true;
+                        }
                         ui.add_space(4.0);
 
                         let chd_count = sidebar.chd_count;
@@ -715,6 +753,13 @@ fn rebuild_sidebar_stats(app: &MameApp, state: &mut RedesignState) {
     let mut chd_count = 0usize;
 
     for g in &app.games {
+        if !app
+            .config
+            .filter_settings
+            .rom_requirement_matches(g.requires_roms)
+        {
+            continue;
+        }
         if g.requires_chd {
             chd_count += 1;
         }
@@ -745,51 +790,41 @@ fn rebuild_sidebar_stats(app: &MameApp, state: &mut RedesignState) {
         categories,
         decades: YearDecade::FILTER_CHOICES.to_vec(),
         games_len: app.games.len(),
+        hide_romless_systems: app.config.filter_settings.hide_romless_systems,
     };
     state.sidebar_stats_dirty = false;
 }
 
 fn collection_counts(app: &MameApp) -> CollectionCounts {
-    let all = app.games.len();
-    let mut available = 0usize;
-    let mut favorites = 0usize;
-    let mut missing = 0usize;
-    let mut issues = 0usize;
-    let mut recently_played = 0usize;
-    let mut most_played = 0usize;
-
-    for g in &app.games {
-        if RedesignCollection::Available.matches_status(g.status) {
-            available += 1;
+    let mut counts = CollectionCounts {
+        all: 0,
+        available: 0,
+        favorites: 0,
+        missing: 0,
+        issues: 0,
+        recently_played: 0,
+        most_played: 0,
+    };
+    for game in &app.games {
+        if !app
+            .config
+            .filter_settings
+            .rom_requirement_matches(game.requires_roms)
+        {
+            continue;
         }
-        if RedesignCollection::Missing.matches_status(g.status) {
-            missing += 1;
-        }
-        if RedesignCollection::Issues.matches_status(g.status) {
-            issues += 1;
-        }
-        if app.config.favorite_games.contains(&g.name) {
-            favorites += 1;
-        }
-        if let Some(stats) = app.config.game_stats.get(&g.name) {
-            if stats.play_count > 0 || stats.last_played.is_some() {
-                recently_played += 1;
-            }
-            if stats.play_count > 0 {
-                most_played += 1;
-            }
+        counts.all += 1;
+        counts.available += usize::from(RedesignCollection::Available.matches_status(game.status));
+        counts.favorites += usize::from(app.config.favorite_games.contains(&game.name));
+        counts.missing += usize::from(RedesignCollection::Missing.matches_status(game.status));
+        counts.issues += usize::from(RedesignCollection::Issues.matches_status(game.status));
+        if let Some(stats) = app.config.game_stats.get(&game.name) {
+            counts.recently_played +=
+                usize::from(stats.play_count > 0 || stats.last_played.is_some());
+            counts.most_played += usize::from(stats.play_count > 0);
         }
     }
-
-    CollectionCounts {
-        all,
-        available,
-        favorites,
-        missing,
-        issues,
-        recently_played,
-        most_played,
-    }
+    counts
 }
 
 #[cfg(test)]
@@ -872,7 +907,7 @@ mod tests {
         filters.other_filters.show_parents_only = true;
 
         assert!(normalize_hidden_redesign_filters(&mut filters));
-        assert_eq!(filters.search_mode, SearchMode::TitleOrRom);
+        assert_eq!(filters.search_mode, SearchMode::GameTitle);
         assert_eq!(filters.catver_category.as_deref(), Some("Fighter"));
         assert!(filters.cpu_filter.is_empty());
         assert!(filters.device_filter.is_empty());
@@ -887,8 +922,6 @@ mod tests {
     #[test]
     fn default_filters_need_no_hidden_redesign_normalization() {
         let mut filters = FilterSettings::default();
-        assert!(normalize_hidden_redesign_filters(&mut filters));
-        assert_eq!(filters.search_mode, SearchMode::TitleOrRom);
         assert!(!normalize_hidden_redesign_filters(&mut filters));
     }
 

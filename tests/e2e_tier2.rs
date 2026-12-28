@@ -203,7 +203,7 @@ fn launch_legacy_classic_first_row(driver: &X11Driver, wid: u64, wait_after: Dur
         .expect("select first row in LegacyClassic");
     thread::sleep(Duration::from_millis(120));
     driver
-        .click_at(wid, 65, 45)
+        .click_at(wid, 68, 61)
         .expect("click LegacyClassic toolbar Play button");
     thread::sleep(wait_after);
 }
@@ -212,11 +212,11 @@ fn trigger_legacy_preferences_save(driver: &X11Driver, wid: u64) {
     // Toggle LegacyClassic toolbar List -> Table view to trigger save_config()
     // cleanly at y=50 (independent of dialog height) while keeping ViewMode::Table.
     driver
-        .click_at(wid, 367, 50)
+        .click_at(wid, 447, 61)
         .expect("click List view toggle");
     thread::sleep(Duration::from_millis(150));
     driver
-        .click_at(wid, 305, 50)
+        .click_at(wid, 358, 61)
         .expect("click Table view toggle");
     thread::sleep(Duration::from_millis(200));
 }
@@ -645,14 +645,14 @@ fn t2_f02_02_redesign_flag_on_legacy_dock_renders_redesign_without_mutating_conf
 
 #[test]
 #[ignore = "E2E suite - enabled in Final Milestone"]
-fn t2_f02_03_atomic_save_replaces_stale_tmp_and_leaves_no_tmp_file() {
+fn t2_f02_03_atomic_save_ignores_stale_tmp_and_leaves_no_tmp_file() {
     let Some((xvfb, driver)) = require_xvfb_and_x11() else {
         return;
     };
     let (env, _mock, mut cfg) = setup_mock_env(MockMameBuilder::new(), &[]);
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
-    env.write_config_toml(&FixtureFactory::toml_table_to_string(&cfg))
-        .expect("write config");
+    let before = FixtureFactory::toml_table_to_string(&cfg);
+    env.write_config_toml(&before).expect("write config");
     let tmp_path = env.mameuix_config_dir().join("config.toml.tmp");
     fs::write(&tmp_path, b"CORRUPT_LEFTOVER").expect("write stale config.toml.tmp");
 
@@ -667,9 +667,18 @@ fn t2_f02_03_atomic_save_replaces_stale_tmp_and_leaves_no_tmp_file() {
     trigger_legacy_preferences_save(&driver, wid);
     wait_close_gracefully(&driver, wid, managed);
 
+    // Each save writes its own temporary file, so a leftover does no harm.
+    let after = fs::read_to_string(env.mameuix_config_dir().join("config.toml")).expect("config");
+    assert_ne!(after, before, "Preferences OK must save the settings");
+    assert!(!after.contains("CORRUPT_LEFTOVER"));
+    let leftovers: Vec<_> = fs::read_dir(env.mameuix_config_dir())
+        .expect("read config folder")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| name != "config.toml.tmp" && name.to_string_lossy().contains(".tmp"))
+        .collect();
     assert!(
-        !tmp_path.exists(),
-        "stale config.toml.tmp must not remain after atomic save"
+        leftovers.is_empty(),
+        "a save left files behind: {leftovers:?}"
     );
     let saved = env
         .parse_config_toml()
@@ -1949,13 +1958,13 @@ fn t2_f06_05_sidebar_search_mode_switch_invalidates_cached_search_immediately() 
         .expect("wid");
     thread::sleep(Duration::from_millis(700));
 
-    // Open Sidebar Search Mode ComboBox (65, 165) and select Manufacturer (73, 252)
+    // Open Sidebar Search Mode ComboBox (148, 235) and select Manufacturer (104, 386)
     driver
-        .click_at(wid, 65, 165)
+        .click_at(wid, 148, 235)
         .expect("open search_mode_combo");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(wid, 73, 252)
+        .click_at(wid, 104, 386)
         .expect("select Manufacturer mode");
     thread::sleep(Duration::from_millis(350));
 
@@ -2405,14 +2414,14 @@ fn t2_f08_03_empty_rom_paths_with_nonempty_extra_rom_dirs_loads_and_scans() {
         if shell == "RedesignPreview" {
             launch_via_search_and_enter(&driver, wid, "kinst", Duration::from_millis(500));
         } else {
-            driver.click_at(wid, 80, 102).expect("focus Legacy search");
+            driver.click_at(wid, 120, 147).expect("focus Legacy search");
             thread::sleep(Duration::from_millis(100));
             driver
                 .type_text(wid, "Killer Instinct")
                 .expect("type Killer Instinct");
             thread::sleep(Duration::from_millis(450));
             driver
-                .click_at(wid, 550, 95)
+                .click_at(wid, 640, 123)
                 .expect("unfocus Legacy search");
             thread::sleep(Duration::from_millis(100));
             launch_legacy_classic_first_row(&driver, wid, Duration::from_millis(500));
@@ -3439,6 +3448,8 @@ fn t2_f11_04_clear_cache_resets_icons_and_missing_icons_on_icons_path_change() {
     fs::write(icons_magenta.join("puckman.ico"), &magenta_ico).expect("write puckman.ico");
 
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     cfg.insert(
         "icons_path".into(),
         toml::Value::String(icons_empty.display().to_string()),
@@ -3464,20 +3475,20 @@ fn t2_f11_04_clear_cache_resets_icons_and_missing_icons_on_icons_path_change() {
     );
 
     // Edit Icons path in-process via Options -> Directories & Paths -> Support Files -> Icons
-    driver.click_at(wid, 107, 11).expect("click Options");
+    driver.click_at(wid, 130, 20).expect("click Options");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(wid, 153, 35)
+        .click_at(wid, 190, 47)
         .expect("click Directories & Paths");
     thread::sleep(Duration::from_millis(350));
-    driver.click_at(wid, 318, 330).expect("click Support Files");
+    driver.click_at(wid, 319, 349).expect("click Support Files");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(wid, 1180, 660)
+        .click_at(wid, 1180, 672)
         .expect("scroll Support Files to bottom");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(wid, 692, 643)
+        .click_at(wid, 706, 644)
         .expect("focus Icons TextEdit");
     thread::sleep(Duration::from_millis(120));
     driver
@@ -3488,7 +3499,7 @@ fn t2_f11_04_clear_cache_resets_icons_and_missing_icons_on_icons_path_change() {
         .expect("type icons_magenta path");
     thread::sleep(Duration::from_millis(150));
     driver
-        .click_at(wid, 1152, 689)
+        .click_at(wid, 1156, 683)
         .expect("click Directories OK");
     thread::sleep(Duration::from_millis(1000));
 
@@ -3690,6 +3701,8 @@ fn t2_f12_03_directories_changed_invalidates_stale_artwork_and_zip_index() {
     .expect("write snap_v2");
 
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     cfg.insert(
         "snap_path".into(),
         toml::Value::String(snap_v1.display().to_string()),
@@ -3721,13 +3734,13 @@ fn t2_f12_03_directories_changed_invalidates_stale_artwork_and_zip_index() {
         "v1 must not show cyan in right-side Artwork panel yet"
     );
 
-    driver.click_at(wid, 107, 11).expect("Options");
+    driver.click_at(wid, 130, 20).expect("Options");
     thread::sleep(Duration::from_millis(250));
-    driver.click_at(wid, 153, 35).expect("Directories & Paths");
+    driver.click_at(wid, 190, 47).expect("Directories & Paths");
     thread::sleep(Duration::from_millis(350));
-    driver.click_at(wid, 318, 330).expect("Support Files");
+    driver.click_at(wid, 319, 349).expect("Support Files");
     thread::sleep(Duration::from_millis(250));
-    driver.click_at(wid, 692, 448).expect("focus Snap TextEdit");
+    driver.click_at(wid, 706, 468).expect("focus Snap TextEdit");
     thread::sleep(Duration::from_millis(120));
     driver
         .send_keys(wid, &["ctrl+a", "BackSpace"])
@@ -3737,7 +3750,7 @@ fn t2_f12_03_directories_changed_invalidates_stale_artwork_and_zip_index() {
         .expect("type snap_v2");
     thread::sleep(Duration::from_millis(150));
     driver
-        .click_at(wid, 1152, 689)
+        .click_at(wid, 1156, 683)
         .expect("click Directories OK");
     thread::sleep(Duration::from_millis(400));
     let mut shot_v2 = None;
@@ -4071,26 +4084,26 @@ fn t2_f13_03_directory_change_clears_history_cache_and_reloads_updated_dat() {
         .expect("wait_for_window")
         .expect("wid");
     thread::sleep(Duration::from_millis(700));
-    driver.click_at(wid, 80, 102).expect("focus Legacy search");
+    driver.click_at(wid, 120, 147).expect("focus Legacy search");
     thread::sleep(Duration::from_millis(100));
     driver.type_text(wid, "Pac-Man").expect("filter to Pac-Man");
     thread::sleep(Duration::from_millis(450));
     driver
-        .click_at(wid, 550, 95)
+        .click_at(wid, 640, 123)
         .expect("unfocus Legacy search");
     thread::sleep(Duration::from_millis(100));
     driver.send_keys(wid, &["Up"]).expect("select pacman");
     thread::sleep(Duration::from_millis(700));
     let shot_v1 = driver.capture_window_rgba(wid).expect("capture v1");
 
-    driver.click_at(wid, 107, 11).expect("Options");
+    driver.click_at(wid, 130, 20).expect("Options");
     thread::sleep(Duration::from_millis(250));
-    driver.click_at(wid, 153, 35).expect("Directories & Paths");
+    driver.click_at(wid, 190, 47).expect("Directories & Paths");
     thread::sleep(Duration::from_millis(350));
-    driver.click_at(wid, 318, 382).expect("INI & DAT Files");
+    driver.click_at(wid, 319, 401).expect("INI & DAT Files");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(wid, 692, 538)
+        .click_at(wid, 706, 558)
         .expect("focus History TextEdit");
     thread::sleep(Duration::from_millis(120));
     driver
@@ -4101,7 +4114,7 @@ fn t2_f13_03_directory_change_clears_history_cache_and_reloads_updated_dat() {
         .expect("type h2");
     thread::sleep(Duration::from_millis(150));
     driver
-        .click_at(wid, 1152, 689)
+        .click_at(wid, 1156, 683)
         .expect("click Directories OK");
     thread::sleep(Duration::from_millis(1200));
     driver.send_keys(wid, &["Up"]).expect("re-select pacman");
@@ -4771,26 +4784,26 @@ fn t2_f15_03_preferences_dialog_wires_window_width_fullscreen_vsync_confirm_exit
         .expect("wid");
     thread::sleep(Duration::from_millis(650));
 
-    driver.click_at(wid, 107, 11).expect("click Options");
+    driver.click_at(wid, 130, 20).expect("click Options");
     thread::sleep(Duration::from_millis(250));
-    driver.click_at(wid, 126, 55).expect("click Preferences");
+    driver.click_at(wid, 152, 75).expect("click Preferences");
     thread::sleep(Duration::from_millis(350));
 
     // Toggle "Confirm before exiting" on General tab
-    driver.click_at(wid, 646, 428).expect("toggle confirm_exit");
+    driver.click_at(wid, 581, 447).expect("toggle confirm_exit");
     thread::sleep(Duration::from_millis(150));
 
     // Switch to Display tab and toggle fullscreen, vsync, and Window Width
     driver
-        .click_at(wid, 418, 278)
+        .click_at(wid, 424, 297)
         .expect("click Display section");
     thread::sleep(Duration::from_millis(250));
-    driver.click_at(wid, 620, 590).expect("toggle fullscreen");
+    driver.click_at(wid, 580, 608).expect("toggle fullscreen");
     thread::sleep(Duration::from_millis(120));
-    driver.click_at(wid, 620, 618).expect("toggle vsync");
+    driver.click_at(wid, 580, 637).expect("toggle vsync");
     thread::sleep(Duration::from_millis(120));
     driver
-        .click_at(wid, 704, 650)
+        .click_at(wid, 709, 672)
         .expect("click Window Width DragValue");
     thread::sleep(Duration::from_millis(120));
     driver
@@ -4801,7 +4814,7 @@ fn t2_f15_03_preferences_dialog_wires_window_width_fullscreen_vsync_confirm_exit
     thread::sleep(Duration::from_millis(150));
 
     driver
-        .click_at(wid, 1147, 746)
+        .click_at(wid, 1156, 747)
         .expect("click Preferences OK");
 
     // Wait for config.toml persistence BEFORE closing so any confirm_exit modal cannot block reading saved TOML.
@@ -4874,16 +4887,16 @@ fn t2_f15_04_legacy_rom_verify_dialog_x_close_button_closes_window() {
     thread::sleep(Duration::from_millis(700));
     let shot_base = driver.capture_window_rgba(wid).expect("capture base");
 
-    driver.click_at(wid, 156, 11).expect("click Tools");
+    driver.click_at(wid, 186, 20).expect("click Tools");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(wid, 180, 36)
+        .click_at(wid, 248, 47)
         .expect("click ROM Verification");
     thread::sleep(Duration::from_millis(350));
     let shot_open = driver.capture_window_rgba(wid).expect("capture open");
 
     driver
-        .click_at(wid, 1185, 137)
+        .click_at(wid, 1164, 193)
         .expect("click RomVerifyDialog × close button");
     thread::sleep(Duration::from_millis(300));
     let shot_closed = driver.capture_window_rgba(wid).expect("capture closed");
@@ -4929,18 +4942,18 @@ fn t2_f15_05_show_plugin_info_runs_async_and_surfaces_ui_result() {
     driver.send_keys(wid, &["Up"]).expect("select pacman");
     thread::sleep(Duration::from_millis(120));
 
-    driver.click_at(wid, 156, 11).expect("click Tools");
+    driver.click_at(wid, 186, 20).expect("click Tools");
     thread::sleep(Duration::from_millis(250));
     let t0 = Instant::now();
     driver
-        .click_at(wid, 209, 87)
+        .click_at(wid, 254, 119)
         .expect("click Plugin Support Info");
     thread::sleep(Duration::from_millis(100));
     let shot_during = driver
         .capture_window_rgba(wid)
         .expect("capture during probe");
     driver
-        .click_at(wid, 182, 45)
+        .click_at(wid, 187, 61)
         .expect("click Properties immediately");
     let ui_elapsed = t0.elapsed();
 
@@ -5429,6 +5442,8 @@ fn t2_f17_03_changing_catver_or_history_path_invalidates_history_panel_cache() {
     fs::write(&c2, "[Category]\npacman=Maze / Updated\n").expect("write c2");
 
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     cfg.insert(
         "history_path".into(),
         toml::Value::String(h1.display().to_string()),
@@ -5448,26 +5463,26 @@ fn t2_f17_03_changing_catver_or_history_path_invalidates_history_panel_cache() {
         .expect("wait_for_window")
         .expect("wid");
     thread::sleep(Duration::from_millis(700));
-    driver.click_at(wid, 80, 102).expect("focus Legacy search");
+    driver.click_at(wid, 120, 147).expect("focus Legacy search");
     thread::sleep(Duration::from_millis(100));
     driver.type_text(wid, "Pac-Man").expect("filter to Pac-Man");
     thread::sleep(Duration::from_millis(450));
     driver
-        .click_at(wid, 550, 95)
+        .click_at(wid, 640, 123)
         .expect("unfocus Legacy search");
     thread::sleep(Duration::from_millis(100));
     driver.send_keys(wid, &["Up"]).expect("select pacman");
     thread::sleep(Duration::from_millis(700));
     let shot_before = driver.capture_window_rgba(wid).expect("capture before");
 
-    driver.click_at(wid, 107, 11).expect("Options");
+    driver.click_at(wid, 130, 20).expect("Options");
     thread::sleep(Duration::from_millis(250));
-    driver.click_at(wid, 153, 35).expect("Directories & Paths");
+    driver.click_at(wid, 190, 47).expect("Directories & Paths");
     thread::sleep(Duration::from_millis(350));
-    driver.click_at(wid, 318, 382).expect("INI & DAT Files");
+    driver.click_at(wid, 319, 401).expect("INI & DAT Files");
     thread::sleep(Duration::from_millis(250));
 
-    driver.click_at(wid, 692, 368).expect("focus Catver INI");
+    driver.click_at(wid, 706, 387).expect("focus Catver INI");
     thread::sleep(Duration::from_millis(120));
     driver
         .send_keys(wid, &["ctrl+a", "BackSpace"])
@@ -5476,7 +5491,7 @@ fn t2_f17_03_changing_catver_or_history_path_invalidates_history_panel_cache() {
         .type_text(wid, &c2.display().to_string())
         .expect("type c2");
 
-    driver.click_at(wid, 692, 538).expect("focus History");
+    driver.click_at(wid, 706, 558).expect("focus History");
     thread::sleep(Duration::from_millis(120));
     driver
         .send_keys(wid, &["ctrl+a", "BackSpace"])
@@ -5487,7 +5502,7 @@ fn t2_f17_03_changing_catver_or_history_path_invalidates_history_panel_cache() {
     thread::sleep(Duration::from_millis(150));
 
     driver
-        .click_at(wid, 1152, 689)
+        .click_at(wid, 1156, 683)
         .expect("click Directories OK");
     thread::sleep(Duration::from_millis(1200));
     driver.send_keys(wid, &["Up"]).expect("re-select pacman");
@@ -5519,6 +5534,8 @@ fn t2_f17_04_revalidating_invalid_mame_path_shows_error_without_corrupting_entry
     };
     let (env, mock, mut cfg) = setup_mock_env(MockMameBuilder::new(), &[]);
     set_table_str(&mut cfg, "preferences", "ui_shell", "LegacyClassic");
+    // The "Games loaded" pop-up would push the dialog down while it shows.
+    set_table_bool(&mut cfg, "preferences", "enable_toast_notifications", false);
     set_nested_value(
         &mut cfg,
         &["mame_executables"],
@@ -5547,12 +5564,12 @@ fn t2_f17_04_revalidating_invalid_mame_path_shows_error_without_corrupting_entry
         .expect("wid");
     thread::sleep(Duration::from_millis(700));
 
-    driver.click_at(wid, 107, 11).expect("Options");
+    driver.click_at(wid, 130, 20).expect("Options");
     thread::sleep(Duration::from_millis(250));
-    driver.click_at(wid, 153, 35).expect("Directories & Paths");
+    driver.click_at(wid, 190, 47).expect("Directories & Paths");
     thread::sleep(Duration::from_millis(350));
     driver
-        .click_at(wid, 719, 382)
+        .click_at(wid, 719, 409)
         .expect("focus MAME Path TextEdit");
     thread::sleep(Duration::from_millis(120));
     driver
@@ -5562,13 +5579,13 @@ fn t2_f17_04_revalidating_invalid_mame_path_shows_error_without_corrupting_entry
         .type_text(wid, "/nonexistent/broken_mame")
         .expect("type broken mame");
     thread::sleep(Duration::from_millis(150));
-    driver.click_at(wid, 1044, 382).expect("click Validate");
+    driver.click_at(wid, 1042, 415).expect("click Validate");
     thread::sleep(Duration::from_millis(300));
     let shot_err = driver
         .capture_window_rgba(wid)
         .expect("capture validation error");
     driver
-        .click_at(wid, 1084, 689)
+        .click_at(wid, 1088, 683)
         .expect("click Directories Cancel");
     thread::sleep(Duration::from_millis(250));
     wait_close_gracefully(&driver, wid, managed);
@@ -5748,7 +5765,7 @@ fn t2_f18_01_legacy_table_and_list_survive_theme_and_filter_changes() {
     let shot_dark_table = driver.capture_window_rgba(wid).expect("capture dark table");
 
     driver
-        .click_at(wid, 367, 50)
+        .click_at(wid, 447, 61)
         .expect("click List view toggle");
     let mut shot_dark_list = None;
     let _ = FixtureFactory::wait_until(Duration::from_secs(3), Duration::from_millis(100), || {
@@ -5760,7 +5777,7 @@ fn t2_f18_01_legacy_table_and_list_survive_theme_and_filter_changes() {
     let shot_dark_list = shot_dark_list
         .unwrap_or_else(|| driver.capture_window_rgba(wid).expect("capture dark list"));
 
-    driver.click_at(wid, 107, 11).expect("Options");
+    driver.click_at(wid, 130, 20).expect("Options");
     let mut after_options = None;
     let _ = FixtureFactory::wait_until(Duration::from_secs(3), Duration::from_millis(100), || {
         let shot = driver
@@ -5776,7 +5793,7 @@ fn t2_f18_01_legacy_table_and_list_survive_theme_and_filter_changes() {
             .expect("capture options menu")
     });
 
-    driver.click_at(wid, 126, 55).expect("Preferences");
+    driver.click_at(wid, 152, 75).expect("Preferences");
     let mut after_prefs = None;
     let _ = FixtureFactory::wait_until(Duration::from_secs(4), Duration::from_millis(100), || {
         let shot = driver
@@ -5792,7 +5809,7 @@ fn t2_f18_01_legacy_table_and_list_survive_theme_and_filter_changes() {
             .expect("capture preferences")
     });
 
-    driver.click_at(wid, 418, 278).expect("Display section");
+    driver.click_at(wid, 424, 297).expect("Display section");
     let mut after_display = None;
     let _ = FixtureFactory::wait_until(Duration::from_secs(3), Duration::from_millis(100), || {
         let shot = driver
@@ -5809,7 +5826,7 @@ fn t2_f18_01_legacy_table_and_list_survive_theme_and_filter_changes() {
     });
 
     driver
-        .click_at(wid, 1174, 650)
+        .click_at(wid, 1178, 688)
         .expect("scroll Display to Themes");
     let mut after_scroll = None;
     let _ = FixtureFactory::wait_until(Duration::from_secs(3), Duration::from_millis(100), || {
@@ -5827,7 +5844,7 @@ fn t2_f18_01_legacy_table_and_list_survive_theme_and_filter_changes() {
     });
 
     driver
-        .click_at(wid, 614, 532)
+        .click_at(wid, 628, 585)
         .expect("select Light Classic");
     let mut after_theme = None;
     let _ = FixtureFactory::wait_until(Duration::from_secs(3), Duration::from_millis(100), || {
@@ -5846,7 +5863,7 @@ fn t2_f18_01_legacy_table_and_list_survive_theme_and_filter_changes() {
     });
 
     driver
-        .click_at(wid, 1147, 746)
+        .click_at(wid, 1156, 747)
         .expect("click Preferences OK");
     let mut shot_light_list = None;
     let _ = FixtureFactory::wait_until(Duration::from_secs(4), Duration::from_millis(100), || {
@@ -5860,7 +5877,7 @@ fn t2_f18_01_legacy_table_and_list_survive_theme_and_filter_changes() {
         .unwrap_or_else(|| driver.capture_window_rgba(wid).expect("capture light list"));
 
     driver
-        .click_at(wid, 305, 50)
+        .click_at(wid, 358, 61)
         .expect("click Table view toggle");
     let mut shot_light_table = None;
     let _ = FixtureFactory::wait_until(Duration::from_secs(4), Duration::from_millis(100), || {
@@ -5966,21 +5983,21 @@ fn t2_f18_03_legacy_tools_verify_selected_rom_targets_only_selected_game() {
         .expect("wid");
     thread::sleep(Duration::from_millis(700));
 
-    driver.click_at(wid, 80, 102).expect("focus Legacy search");
+    driver.click_at(wid, 120, 147).expect("focus Legacy search");
     thread::sleep(Duration::from_millis(100));
     driver.type_text(wid, "Pac-Man").expect("filter to Pac-Man");
     thread::sleep(Duration::from_millis(450));
     driver
-        .click_at(wid, 550, 95)
+        .click_at(wid, 640, 123)
         .expect("unfocus Legacy search");
     thread::sleep(Duration::from_millis(100));
     driver.send_keys(wid, &["Up"]).expect("select pacman");
     thread::sleep(Duration::from_millis(150));
 
-    driver.click_at(wid, 156, 11).expect("click Tools");
+    driver.click_at(wid, 186, 20).expect("click Tools");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(wid, 214, 57)
+        .click_at(wid, 260, 75)
         .expect("click Verify Selected ROM");
     let verify_seen =
         FixtureFactory::wait_until(Duration::from_secs(4), Duration::from_millis(50), || {
@@ -6030,7 +6047,7 @@ fn t2_f18_04_legacy_game_properties_and_advanced_settings_no_partialeq_drift() {
         .capture_window_rgba(wid)
         .expect("capture before Properties");
     driver
-        .click_at(wid, 182, 45)
+        .click_at(wid, 187, 61)
         .expect("click Properties toolbar button");
     thread::sleep(Duration::from_millis(300));
     let prop_open = driver
@@ -6069,14 +6086,14 @@ fn t2_f18_04_legacy_game_properties_and_advanced_settings_no_partialeq_drift() {
     }
 
     // Open Options -> Advanced MAME Settings -> Advanced MAME Settings and click Cancel
-    driver.click_at(wid, 107, 11).expect("Options");
+    driver.click_at(wid, 130, 20).expect("Options");
     thread::sleep(Duration::from_millis(250));
     driver
         .click_at(wid, 170, 78)
         .expect("open Advanced MAME Settings submenu");
     thread::sleep(Duration::from_millis(250));
     driver
-        .click_at(wid, 310, 78)
+        .click_at(wid, 430, 102)
         .expect("click Advanced MAME Settings");
     thread::sleep(Duration::from_millis(350));
     let shot_adv = driver

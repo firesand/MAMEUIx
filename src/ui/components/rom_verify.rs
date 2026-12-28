@@ -1,8 +1,9 @@
+use crate::mame::{VerificationSearchPaths, rom_folders};
 use crate::models::{AppConfig, Game, RomStatus, VerificationStatus};
 use crate::ui::redesign::fonts;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -11,28 +12,67 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-/// Build `-rompath` argument value combining `rom_paths`, `extra_rom_dirs`, and
-/// `software_rom_paths` (deduplicated, preserving order) using MAME's `;`
-/// directory separator.
-pub fn build_rompath(config: &AppConfig) -> Option<OsString> {
-    let mut seen = HashSet::new();
-    let mut joined = OsString::new();
-    let mut first = true;
-    for path in config
-        .rom_paths
-        .iter()
-        .chain(config.extra_rom_dirs.iter())
-        .chain(config.software_rom_paths.iter())
-    {
-        if !path.as_os_str().is_empty() && seen.insert(path.clone()) {
-            if !first {
-                joined.push(OsStr::new(";"));
-            }
-            joined.push(path.as_os_str());
-            first = false;
+/// One game to check.
+#[derive(Clone)]
+struct VerifyEntry {
+    name: String,
+    description: String,
+    /// Name of its disk image, which MAME reports without a file extension.
+    chd_name: Option<String>,
+}
+
+impl From<&Game> for VerifyEntry {
+    fn from(game: &Game) -> Self {
+        Self {
+            name: game.name.clone(),
+            description: game.description.clone(),
+            chd_name: game.chd_name.clone(),
         }
     }
-    if first { None } else { Some(joined) }
+}
+
+/// The emulator that checks the sets, and where it looks for them. Taken when a
+/// check starts, so changing the settings meanwhile doesn't affect it.
+struct Checker {
+    path: String,
+    rompath: OsString,
+    /// Only for MAME: rmame knows none of its options.
+    search: Option<VerificationSearchPaths>,
+}
+
+impl Checker {
+    fn new(path: &str, config: &AppConfig) -> Self {
+        let is_mame = !crate::mame::rmame::is_rmame(path);
+        Self {
+            path: path.to_string(),
+            rompath: rom_folders(config),
+            search: is_mame.then(|| VerificationSearchPaths::new(config)),
+        }
+    }
+
+    /// Whether a game has its own folders, so that a check of everything at
+    /// once would look for it in the wrong ones.
+    fn needs_own_run(&self, set: &str) -> bool {
+        let search = self.search.as_ref();
+        search.is_some_and(|s| s.has_own_paths(set))
+    }
+
+    /// Checks one set, or all of them.
+    fn command(&self, set: Option<&str>) -> Command {
+        let mut cmd = match &self.search {
+            None => crate::mame::rmame::check_command(&self.path, &self.rompath, set),
+            Some(search) => {
+                let mut cmd = Command::new(&self.path);
+                // Put overrides last so a malformed trailing path option cannot
+                // consume the verification verb as its value and start emulation.
+                cmd.arg("-verifyroms").args(set);
+                cmd.args(set.map_or_else(|| search.shared(), |set| search.for_game(set)));
+                cmd
+            }
+        };
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd
+    }
 }
 
 /// Global verification manager to track verification status across the application
@@ -496,10 +536,10 @@ impl RomVerifyDialog {
                     }
 
                     if ui.button("Verify Available Only").clicked() {
-                        let available_games: Vec<(String, String)> = games
+                        let available_games: Vec<VerifyEntry> = games
                             .iter()
                             .filter(|g| matches!(g.status, RomStatus::Available))
-                            .map(|g| (g.name.clone(), g.description.clone()))
+                            .map(VerifyEntry::from)
                             .collect();
                         self.start_verification_entries(
                             config,
@@ -853,10 +893,10 @@ impl RomVerifyDialog {
         specific_game: Option<&str>,
     ) {
         if let Some(game_name) = specific_game {
-            let entries: Vec<(String, String)> = games
+            let entries: Vec<VerifyEntry> = games
                 .iter()
                 .filter(|g| g.name == game_name)
-                .map(|g| (g.name.clone(), g.description.clone()))
+                .map(VerifyEntry::from)
                 .collect();
             self.start_verification_entries(
                 config,
@@ -864,10 +904,7 @@ impl RomVerifyDialog {
                 VerifyMode::SingleGame(game_name.to_string()),
             );
         } else {
-            let entries: Vec<(String, String)> = games
-                .iter()
-                .map(|g| (g.name.clone(), g.description.clone()))
-                .collect();
+            let entries: Vec<VerifyEntry> = games.iter().map(VerifyEntry::from).collect();
             self.start_verification_entries(config, entries, VerifyMode::AllStreaming);
         }
     }
@@ -875,7 +912,7 @@ impl RomVerifyDialog {
     fn start_verification_entries(
         &mut self,
         config: &AppConfig,
-        entries: Vec<(String, String)>,
+        entries: Vec<VerifyEntry>,
         mode: VerifyMode,
     ) {
         let Some(mame) = config.mame_executables.get(config.selected_mame_index) else {
@@ -914,14 +951,12 @@ impl RomVerifyDialog {
         self.receiver = Some(rx);
         self.control = Some(control.clone());
 
-        let mame_path = mame.path.clone();
-        let rompath = build_rompath(config);
+        let checker = Arc::new(Checker::new(&mame.path, config));
         let verification_manager = self.verification_manager.clone();
 
         thread::spawn(move || {
             Self::run_verification_worker(
-                mame_path,
-                rompath,
+                checker,
                 entries,
                 mode,
                 control,
@@ -932,9 +967,8 @@ impl RomVerifyDialog {
     }
 
     fn run_verification_worker(
-        mame_path: String,
-        rompath: Option<OsString>,
-        entries: Vec<(String, String)>,
+        checker: Arc<Checker>,
+        entries: Vec<VerifyEntry>,
         mode: VerifyMode,
         control: Arc<VerifyControl>,
         verification_manager: Arc<VerificationManager>,
@@ -942,22 +976,18 @@ impl RomVerifyDialog {
     ) {
         match mode {
             VerifyMode::SingleGame(target_name) => {
-                let (name, desc) = entries
-                    .into_iter()
-                    .find(|(n, _)| n == &target_name)
-                    .unwrap_or_else(|| (target_name.clone(), target_name.clone()));
+                let game = entries.into_iter().find(|e| e.name == target_name);
+                let game = game.unwrap_or_else(|| VerifyEntry {
+                    description: target_name.clone(),
+                    name: target_name,
+                    chd_name: None,
+                });
                 if !control.wait_if_paused_or_stopped() {
-                    let result = Self::verify_single_game_with_control(
-                        &mame_path,
-                        rompath.as_deref(),
-                        &name,
-                        &desc,
-                        &control,
-                    );
+                    let result = Self::verify_single_game_with_control(&checker, &game, &control);
                     if !control.is_stopped() {
-                        verification_manager.update_result(name.clone(), result.clone());
+                        verification_manager.update_result(game.name.clone(), result.clone());
                         let _ = tx.send(VerifyMessage::Result(result));
-                        let _ = tx.send(VerifyMessage::Progress(1.0, name));
+                        let _ = tx.send(VerifyMessage::Progress(1.0, game.name));
                     }
                 }
             }
@@ -966,31 +996,36 @@ impl RomVerifyDialog {
                     let _ = tx.send(VerifyMessage::Complete);
                     return;
                 }
-                if entries.len() == 1 {
-                    let (name, desc) = &entries[0];
-                    if !control.wait_if_paused_or_stopped() {
-                        let result = Self::verify_single_game_with_control(
-                            &mame_path,
-                            rompath.as_deref(),
-                            name,
-                            desc,
-                            &control,
-                        );
-                        if !control.is_stopped() {
-                            verification_manager.update_result(name.clone(), result.clone());
-                            let _ = tx.send(VerifyMessage::Result(result));
-                            let _ = tx.send(VerifyMessage::Progress(1.0, name.clone()));
-                        }
-                    }
-                } else {
-                    Self::verify_all_streaming(
-                        &mame_path,
-                        rompath.as_deref(),
-                        &entries,
+                // One run checks every set, except games with their own folders.
+                let total = entries.len();
+                let (own, shared): (Vec<_>, Vec<_>) = entries
+                    .into_iter()
+                    .partition(|game| total == 1 || checker.needs_own_run(&game.name));
+                if !shared.is_empty()
+                    && let Err(why) = Self::verify_all_streaming(
+                        &checker,
+                        &shared,
+                        total,
                         &control,
                         &verification_manager,
                         &tx,
-                    );
+                    )
+                {
+                    let _ = tx.send(VerifyMessage::Error(why));
+                    return;
+                }
+                for (i, game) in own.iter().enumerate() {
+                    if control.wait_if_paused_or_stopped() {
+                        break;
+                    }
+                    let result = Self::verify_single_game_with_control(&checker, game, &control);
+                    if control.is_stopped() {
+                        break;
+                    }
+                    verification_manager.update_result(game.name.clone(), result.clone());
+                    let _ = tx.send(VerifyMessage::Result(result));
+                    let progress = (shared.len() + i + 1) as f32 / total as f32;
+                    let _ = tx.send(VerifyMessage::Progress(progress, game.name.clone()));
                 }
             }
             VerifyMode::SubsetParallel => {
@@ -1009,8 +1044,7 @@ impl RomVerifyDialog {
 
                 let mut handles = Vec::with_capacity(worker_count);
                 for _ in 0..worker_count {
-                    let mame_path = mame_path.clone();
-                    let rompath = rompath.clone();
+                    let checker = Arc::clone(&checker);
                     let entries = Arc::clone(&entries);
                     let next_idx = Arc::clone(&next_idx);
                     let completed = Arc::clone(&completed);
@@ -1024,26 +1058,21 @@ impl RomVerifyDialog {
                                 break;
                             }
                             let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some((name, desc)) = entries.get(idx) else {
+                            let Some(game) = entries.get(idx) else {
                                 break;
                             };
 
-                            let result = Self::verify_single_game_with_control(
-                                &mame_path,
-                                rompath.as_deref(),
-                                name,
-                                desc,
-                                &control,
-                            );
+                            let result =
+                                Self::verify_single_game_with_control(&checker, game, &control);
                             if control.is_stopped() {
                                 break;
                             }
 
-                            verification_manager.update_result(name.clone(), result.clone());
+                            verification_manager.update_result(game.name.clone(), result.clone());
                             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                             let progress = done as f32 / total as f32;
                             let _ = tx.send(VerifyMessage::Result(result));
-                            let _ = tx.send(VerifyMessage::Progress(progress, name.clone()));
+                            let _ = tx.send(VerifyMessage::Progress(progress, game.name.clone()));
                         }
                     }));
                 }
@@ -1057,26 +1086,20 @@ impl RomVerifyDialog {
         let _ = tx.send(VerifyMessage::Complete);
     }
 
+    /// Checks `entries` in one run of the emulator. `total` counts the games
+    /// checked after it too. An error tells why the run ended early.
     fn verify_all_streaming(
-        mame_path: &str,
-        rompath: Option<&std::ffi::OsStr>,
-        entries: &[(String, String)],
+        checker: &Checker,
+        entries: &[VerifyEntry],
+        total: usize,
         control: &Arc<VerifyControl>,
         verification_manager: &Arc<VerificationManager>,
         tx: &mpsc::Sender<VerifyMessage>,
-    ) {
-        let mut cmd = verify_command(mame_path, rompath, None);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                let _ = tx.send(VerifyMessage::Error(format!(
-                    "Failed to launch MAME for streaming verification: {e}"
-                )));
-                return;
-            }
-        };
+    ) -> Result<(), String> {
+        let mut child = checker
+            .command(None)
+            .spawn()
+            .map_err(|e| format!("Failed to launch MAME for streaming verification: {e}"))?;
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -1107,11 +1130,10 @@ impl RomVerifyDialog {
         });
         drop(line_tx);
 
-        let catalog_map: HashMap<&str, &str> = entries
+        let catalog_map: HashMap<&str, &VerifyEntry> = entries
             .iter()
-            .map(|(name, desc)| (name.as_str(), desc.as_str()))
+            .map(|game| (game.name.as_str(), game))
             .collect();
-        let total = entries.len().max(1);
 
         let mut pending_lines: HashMap<String, Vec<String>> = HashMap::new();
         let mut seen_sets: HashSet<String> = HashSet::new();
@@ -1146,7 +1168,9 @@ impl RomVerifyDialog {
                         stderr_tail.push(trimmed.to_string());
                     }
 
-                    if let Some(result) = parse_rmame_check(trimmed, |set| catalog_map.get(set)) {
+                    if let Some(result) = parse_rmame_check(trimmed, |set| {
+                        catalog_map.get(set).map(|game| game.description.as_str())
+                    }) {
                         total_mame_sets_seen += 1;
                         let set_name = result.game_name.clone();
                         if catalog_map.contains_key(set_name.as_str())
@@ -1167,17 +1191,12 @@ impl RomVerifyDialog {
                         let mut set_lines = pending_lines.remove(&set_name).unwrap_or_default();
                         set_lines.push(trimmed.to_string());
 
-                        if let Some(&desc) = catalog_map.get(set_name.as_str())
+                        if let Some(&game) = catalog_map.get(set_name.as_str())
                             && seen_sets.insert(set_name.clone())
                         {
                             let combined = set_lines.join("\n");
-                            let result = parse_verification_output(
-                                &set_name,
-                                desc,
-                                &combined,
-                                "",
-                                summary_exit,
-                            );
+                            let result =
+                                parse_verification_output(game, &combined, "", summary_exit);
                             pending_manager_batch.push((set_name.clone(), result.clone()));
                             pending_ui_batch.push(result);
 
@@ -1210,7 +1229,7 @@ impl RomVerifyDialog {
         let exit_code = control.unregister_and_wait(&child_handle);
         if control.is_stopped() {
             drop(line_rx);
-            return;
+            return Ok(());
         }
         if let Some(h) = stdout_handle {
             let _ = h.join();
@@ -1225,7 +1244,7 @@ impl RomVerifyDialog {
         // rmame has a line for every set.
         let finished = saw_romsets_summary
             || exit_code == Some(0)
-            || entries.iter().all(|(name, _)| seen_sets.contains(name));
+            || entries.iter().all(|game| seen_sets.contains(&game.name));
         if !finished {
             let mut why = match total_mame_sets_seen {
                 0 => "nothing could be checked".to_string(),
@@ -1234,48 +1253,44 @@ impl RomVerifyDialog {
             if !stderr_tail.is_empty() {
                 why += &format!(" ({})", stderr_tail.join(" | "));
             }
-            let _ = tx.send(VerifyMessage::Error(why));
-            return;
+            return Err(why);
         }
 
         // Any catalog game absent from MAME's streaming output is NotFound.
         let mut missing_manager_batch = Vec::new();
         let mut missing_ui_batch = Vec::new();
-        for (name, desc) in entries {
-            if !seen_sets.contains(name) {
+        for game in entries {
+            if !seen_sets.contains(&game.name) {
                 let result = VerificationResult {
-                    game_name: name.clone(),
-                    description: desc.clone(),
+                    game_name: game.name.clone(),
+                    description: game.description.clone(),
                     status: VerifyStatus::NotFound,
                     missing_files: Vec::new(),
                     incorrect_files: Vec::new(),
                     extra_files: Vec::new(),
                     chd_status: None,
                 };
-                missing_manager_batch.push((name.clone(), result.clone()));
+                missing_manager_batch.push((game.name.clone(), result.clone()));
                 missing_ui_batch.push(result);
             }
         }
         flush_batches(&mut missing_manager_batch, &mut missing_ui_batch);
-        let _ = tx.send(VerifyMessage::Progress(1.0, "Complete".to_string()));
+        let progress = entries.len() as f32 / total as f32;
+        let _ = tx.send(VerifyMessage::Progress(progress, "Complete".to_string()));
+        Ok(())
     }
 
     fn verify_single_game_with_control(
-        mame_path: &str,
-        rompath: Option<&std::ffi::OsStr>,
-        game_name: &str,
-        description: &str,
+        checker: &Checker,
+        game: &VerifyEntry,
         control: &VerifyControl,
     ) -> VerificationResult {
-        let mut cmd = verify_command(mame_path, rompath, Some(game_name));
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let mut child = match cmd.spawn() {
+        let mut child = match checker.command(Some(&game.name)).spawn() {
             Ok(child) => child,
             Err(e) => {
                 return VerificationResult {
-                    game_name: game_name.to_string(),
-                    description: description.to_string(),
+                    game_name: game.name.clone(),
+                    description: game.description.clone(),
                     status: VerifyStatus::Failed,
                     missing_files: vec![format!("Error running verification: {e}")],
                     incorrect_files: vec![],
@@ -1330,13 +1345,7 @@ impl RomVerifyDialog {
             if control.is_stopped() {
                 drop(done_rx);
                 let exit_code = control.unregister_and_wait(&child_handle);
-                return parse_verification_output(
-                    game_name,
-                    description,
-                    &stdout_str,
-                    &stderr_str,
-                    exit_code,
-                );
+                return parse_verification_output(game, &stdout_str, &stderr_str, exit_code);
             }
             match done_rx.recv_timeout(Duration::from_millis(20)) {
                 Ok((is_stderr, buf)) => {
@@ -1361,26 +1370,8 @@ impl RomVerifyDialog {
 
         stdout_str
             .lines()
-            .find_map(|line| parse_rmame_check(line, |_| Some(&description)))
-            .unwrap_or_else(|| {
-                parse_verification_output(
-                    game_name,
-                    description,
-                    &stdout_str,
-                    &stderr_str,
-                    exit_code,
-                )
-            })
-    }
-
-    pub fn parse_verification_output(
-        game_name: &str,
-        description: &str,
-        stdout: &str,
-        stderr: &str,
-        exit_code: Option<i32>,
-    ) -> VerificationResult {
-        parse_verification_output(game_name, description, stdout, stderr, exit_code)
+            .find_map(|line| parse_rmame_check(line, |_| Some(&game.description)))
+            .unwrap_or_else(|| parse_verification_output(game, &stdout_str, &stderr_str, exit_code))
     }
 
     pub fn export_error(&self) -> Option<&str> {
@@ -1528,11 +1519,16 @@ impl RomVerifyDialog {
         <h1>🔍 ROM Verification Report - CLRMamePro Lite</h1>
         <p>Generated on: "#,
         );
-        content.push_str(
-            &chrono::Utc::now()
-                .format("%Y-%m-%d %H:%M:%S UTC")
-                .to_string(),
-        );
+        let now = time::OffsetDateTime::now_utc();
+        content.push_str(&format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            now.year(),
+            u8::from(now.month()),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
+        ));
         content.push_str("</p></div>");
 
         content.push_str(&format!(
@@ -1840,7 +1836,7 @@ impl RomVerifyDialog {
             let (color, label) = match result.status {
                 VerifyStatus::Passed => (RedesignTokens::STATUS_OK, "Passed"),
                 VerifyStatus::Warning => (RedesignTokens::STATUS_WARN, "Warning"),
-                VerifyStatus::Failed => (RedesignTokens::STATUS_MISSING, "Missing ROM"),
+                VerifyStatus::Failed => (RedesignTokens::STATUS_MISSING, "Failed"),
                 VerifyStatus::NotFound => (RedesignTokens::STATUS_NEUTRAL, "Not found"),
             };
             let note = match result.status {
@@ -2102,25 +2098,13 @@ impl RomVerifyDialog {
     }
 }
 
-fn verify_command(path: &str, rompath: Option<&std::ffi::OsStr>, set: Option<&str>) -> Command {
-    if crate::mame::rmame::is_rmame(path) {
-        return crate::mame::rmame::check_command(path, rompath, set);
-    }
-    let mut cmd = Command::new(path);
-    if let Some(folders) = rompath {
-        cmd.arg("-rompath").arg(folders);
-    }
-    cmd.arg("-verifyroms").args(set);
-    cmd
-}
-
 /// One line of `rmame check --json`. MAME never prints a line like it.
 fn parse_rmame_check<'a>(
     line: &str,
-    describe: impl Fn(&str) -> Option<&'a &'a str>,
+    describe: impl Fn(&str) -> Option<&'a str>,
 ) -> Option<VerificationResult> {
     let check: rmame_catalog::Check = serde_json::from_str(line.trim()).ok()?;
-    let description = describe(&check.id).map_or(check.id.as_str(), |s| s);
+    let description = describe(&check.id).unwrap_or(&check.id);
     Some(VerificationResult {
         description: description.to_string(),
         status: match check {
@@ -2136,9 +2120,12 @@ fn parse_rmame_check<'a>(
     })
 }
 
-pub fn parse_verification_output(
-    game_name: &str,
-    description: &str,
+/// Reads what MAME reports about one set.
+///
+/// Only an explicit result for that very set, and a successful run, count as
+/// passed. A warning never hides a missing or bad file.
+fn parse_verification_output(
+    game: &VerifyEntry,
     stdout: &str,
     stderr: &str,
     exit_code: Option<i32>,
@@ -2147,79 +2134,119 @@ pub fn parse_verification_output(
     let mut incorrect_files = Vec::new();
     let mut extra_files = Vec::new();
     let mut chd_status = None;
-    let mut saw_pass = false;
-    let mut saw_no_good_dump = false;
-    let mut saw_not_found_romset = false;
-    let mut saw_hard_fail = false;
+    let mut explicit_result = false;
+    let mut failed = false;
+    let mut warning = false;
+    let mut not_found = false;
 
-    for raw_line in stdout.lines().chain(stderr.lines()) {
-        let line = raw_line.trim();
-        if line.is_empty() {
+    for line in stdout.lines().chain(stderr.lines()).map(str::trim) {
+        // MAME emits a per-set summary, optionally followed by its parent:
+        // `romset pacman [puckman] is good`. A total containing "OK" is
+        // not evidence that the requested set itself passed verification.
+        if let Some(summary) = line.strip_prefix("romset ") {
+            let mut fields = summary.split_whitespace();
+            if fields.next().map(|name| name.trim_matches('"')) == Some(game.name.as_str()) {
+                let mut outcome = fields.collect::<Vec<_>>();
+                if outcome.first().is_some_and(|part| part.starts_with('[')) {
+                    outcome.remove(0);
+                }
+                match outcome.join(" ").trim_end_matches('!') {
+                    "is good" => explicit_result = true,
+                    "is best available" => {
+                        explicit_result = true;
+                        warning = true;
+                    }
+                    "is bad" => {
+                        explicit_result = true;
+                        failed = true;
+                    }
+                    "not found" => {
+                        explicit_result = true;
+                        not_found = true;
+                    }
+                    _ => {}
+                }
+            }
             continue;
         }
-        let lower = line.to_lowercase();
+        // This MAME doesn't know the game.
+        if line
+            .to_ascii_lowercase()
+            .contains("no matching systems found")
+        {
+            not_found = true;
+            continue;
+        }
 
-        if lower.contains("no matching systems found")
-            || (lower.starts_with("romset ") && lower.contains("not found"))
+        // Audit records are prefixed by the set name. Restrict parsing to
+        // this set, and handle optional/undumped media before NOT FOUND.
+        let Some((set_name, record)) = line.split_once(':') else {
+            continue;
+        };
+        if set_name.trim() != game.name {
+            continue;
+        }
+        let record_upper = record.to_ascii_uppercase();
+        if record_upper.contains("NO GOOD DUMP")
+            || record_upper.contains("NEEDS REDUMP")
+            || record_upper.contains("NOT FOUND BUT OPTIONAL")
         {
-            saw_not_found_romset = true;
-        } else if lower.contains("no good dump") {
-            // Check "no good dump" BEFORE "not found" so ROMs without a known
-            // good dump do not become false missing-ROM failures.
-            saw_no_good_dump = true;
-        } else if lower.contains("not found") {
-            if lower.contains(".chd") {
-                chd_status = Some("CHD file not found".to_string());
-                saw_hard_fail = true;
-            } else if let Some(file) = extract_filename(line) {
-                missing_files.push(file);
-                saw_hard_fail = true;
-            } else {
-                saw_hard_fail = true;
+            warning = true;
+        } else if record_upper.contains("NOT FOUND") {
+            failed = true;
+            if let Some(file) = extract_filename(line) {
+                let expected_chd = game.chd_name.as_ref();
+                if file.to_ascii_lowercase().ends_with(".chd")
+                    || expected_chd.is_some_and(|name| file.eq_ignore_ascii_case(name))
+                {
+                    chd_status = Some(format!("CHD file not found: {file}"));
+                } else {
+                    missing_files.push(file);
+                }
             }
-        } else if lower.starts_with("romset ") && lower.contains("is bad") {
-            saw_hard_fail = true;
-        } else if lower.contains("incorrect")
-            || lower.contains("bad dump")
-            || lower.contains("wrong checksum")
-            || lower.contains(" is bad")
+        } else if record_upper.contains("INCORRECT")
+            || record_upper.contains("BAD")
+            || record_upper.contains("WRONG CHECKSUM")
         {
-            saw_hard_fail = true;
-            if let Some(file) = extract_filename(line) {
-                incorrect_files.push(file);
-            }
-        } else if lower.contains("needs redump") {
-            saw_no_good_dump = true;
-        } else if lower.contains("found") && lower.contains("extra") {
-            if let Some(file) = extract_filename(line) {
-                extra_files.push(file);
-            }
-        } else if lower.contains("is good") || lower.contains("is best available") {
-            saw_pass = true;
+            failed = true;
+            incorrect_files.extend(extract_filename(line));
+        } else if record_upper.contains("FOUND") && record_upper.contains("EXTRA") {
+            warning = true;
+            extra_files.extend(extract_filename(line));
         }
     }
 
-    let status = if saw_hard_fail {
+    // Errors must never be downgraded by a later best-available/NO DUMP
+    // record. Missing whole sets have their own status, even when MAME
+    // reports them using a nonzero exit code.
+    let process_succeeded = exit_code == Some(0);
+    let status = if failed {
         VerifyStatus::Failed
-    } else if saw_not_found_romset {
+    } else if not_found {
         VerifyStatus::NotFound
-    } else if saw_pass {
-        if saw_no_good_dump || !extra_files.is_empty() {
-            VerifyStatus::Warning
+    } else if !process_succeeded || !explicit_result {
+        let reason = if process_succeeded {
+            "MAME returned no explicit verification result for this set"
         } else {
-            VerifyStatus::Passed
-        }
-    } else if saw_no_good_dump || !extra_files.is_empty() {
+            "MAME verification process exited unsuccessfully"
+        };
+        let details = format!("{}\n{}", stdout.trim(), stderr.trim());
+        let details = details.trim();
+        missing_files.push(if details.is_empty() {
+            reason.to_string()
+        } else {
+            format!("{reason}: {details}")
+        });
+        VerifyStatus::Failed
+    } else if warning {
         VerifyStatus::Warning
-    } else if exit_code != Some(0) {
-        VerifyStatus::Failed
     } else {
-        VerifyStatus::Failed
+        VerifyStatus::Passed
     };
 
     VerificationResult {
-        game_name: game_name.to_string(),
-        description: description.to_string(),
+        game_name: game.name.clone(),
+        description: game.description.clone(),
         status,
         missing_files,
         incorrect_files,
@@ -2252,37 +2279,12 @@ fn parse_romset_summary_line(line: &str) -> Option<(String, Option<i32>)> {
 }
 
 fn extract_filename(line: &str) -> Option<String> {
-    if let Some((prefix, rest)) = line.split_once(':') {
-        let prefix_trimmed = prefix.trim();
-        if !prefix_trimmed.is_empty() && !prefix_trimmed.contains(char::is_whitespace) {
-            let rest_trimmed = rest.trim();
-            if let Some(quoted) = extract_quoted_segment(rest_trimmed) {
-                return Some(quoted);
-            }
-            if let Some(first_token) = rest_trimmed.split_whitespace().next()
-                && !first_token.is_empty()
-            {
-                return Some(first_token.to_string());
-            }
-        }
-    }
-
-    if let Some(quoted) = extract_quoted_segment(line) {
-        return Some(quoted);
-    }
-
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() > 1 {
-        Some(parts[0].to_string())
-    } else {
-        None
-    }
-}
-
-fn extract_quoted_segment(text: &str) -> Option<String> {
-    let (_, after) = text.split_once('"')?;
-    let (quoted, _) = after.split_once('"')?;
-    Some(quoted.to_string())
+    let (_, record) = line.split_once(':')?;
+    // MAME's audit format is `set : filename (length bytes) - reason`;
+    // disk records omit the length. Preserve spaces within the filename.
+    let record = record.trim();
+    let name = record.split(" - ").next()?.split(" (").next()?.trim();
+    (!name.is_empty()).then(|| name.trim_matches('"').to_string())
 }
 
 fn escape_csv_field(value: &str) -> String {
@@ -2324,35 +2326,14 @@ mod tests {
         }
     }
 
+    fn entry(name: &str, desc: &str) -> VerifyEntry {
+        VerifyEntry::from(&sample_game(name, desc))
+    }
+
     #[cfg(unix)]
     fn write_mock_mame_script(dir: &Path, body: &str) -> PathBuf {
-        use std::io::Write;
         let path = dir.join("mock_mame.sh");
-        let tmp_path = dir.join("mock_mame.sh.tmp");
-        let full = format!("#!/bin/sh\n{body}\n");
-
-        // Write via a child `/bin/sh` process so the Rust test process never opens
-        // the script file with O_WRONLY (preventing ETXTBSY when sibling test
-        // threads fork() concurrently).
-        let mut child = Command::new("/bin/sh")
-            .arg("-c")
-            .arg("cat > \"$1\" && chmod 755 \"$1\" && mv -f \"$1\" \"$2\"")
-            .arg("sh")
-            .arg(&tmp_path)
-            .arg(&path)
-            .stdin(Stdio::piped())
-            .spawn()
-            .expect("spawn /bin/sh to write mock script");
-
-        {
-            let mut stdin = child.stdin.take().expect("mock script writer stdin");
-            stdin
-                .write_all(full.as_bytes())
-                .expect("write mock script to sh stdin");
-        }
-
-        let status = child.wait().expect("wait for mock script writer");
-        assert!(status.success(), "mock script writer failed: {status}");
+        crate::testing::write_executable_script(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
 
@@ -2369,28 +2350,9 @@ mod tests {
     }
 
     #[test]
-    fn build_rompath_combines_and_deduplicates_preserving_order() {
-        let mut config = AppConfig::default();
-        config.rom_paths = vec![PathBuf::from("/roms/a"), PathBuf::from("/roms/b")];
-        config.extra_rom_dirs = vec![
-            PathBuf::from("/roms/b"),
-            PathBuf::from("/chds"),
-            PathBuf::from(""),
-        ];
-        config.software_rom_paths = vec![PathBuf::from("/soft"), PathBuf::from("/roms/a")];
-
-        let joined = build_rompath(&config).expect("non-empty rompath");
-        assert_eq!(joined, OsString::from("/roms/a;/roms/b;/chds;/soft"));
-
-        let empty_cfg = AppConfig::default();
-        assert!(build_rompath(&empty_cfg).is_none());
-    }
-
-    #[test]
     fn parse_verification_output_handles_lowercase_mame_0289_and_exit_codes() {
         let not_found = parse_verification_output(
-            "pacman",
-            "Pac-Man",
+            &entry("pacman", "Pac-Man"),
             "",
             "romset \"pacman\" not found!\n",
             Some(2),
@@ -2398,8 +2360,7 @@ mod tests {
         assert_eq!(not_found.status, VerifyStatus::NotFound);
 
         let unknown = parse_verification_output(
-            "missing",
-            "Missing",
+            &entry("missing", "Missing"),
             "",
             "No matching systems found for 'missing'\n",
             Some(5),
@@ -2407,8 +2368,7 @@ mod tests {
         assert_eq!(unknown.status, VerifyStatus::NotFound);
 
         let bad = parse_verification_output(
-            "puckman",
-            "Puck Man",
+            &entry("puckman", "Puck Man"),
             "puckman     : pm1_prg1.6e (2048 bytes) - INCORRECT LENGTH: 1 bytes\n\
              puckman     : pm1_prg2.6k (2048 bytes) - NOT FOUND\n\
              romset puckman is bad\n",
@@ -2421,8 +2381,7 @@ mod tests {
 
         // NO GOOD DUMP KNOWN + is best available must NOT be Marked Failed
         let best_avail = parse_verification_output(
-            "alfaskop4101",
-            "Alfaskop 4101",
+            &entry("alfaskop4101", "Alfaskop 4101"),
             "alfaskop4101: alfaskop4101.bin (2048 bytes) - NOT FOUND - NO GOOD DUMP KNOWN\n\
              romset alfaskop4101 is best available\n",
             "1 romsets found, 1 were OK.\n",
@@ -2432,8 +2391,7 @@ mod tests {
         assert!(best_avail.missing_files.is_empty());
 
         let good = parse_verification_output(
-            "pacman",
-            "Pac-Man",
+            &entry("pacman", "Pac-Man"),
             "romset pacman is good\n",
             "1 romsets found, 1 were OK.\n",
             Some(0),
@@ -2442,8 +2400,7 @@ mod tests {
 
         // Non-zero exit without explicit pass must NEVER return Passed
         let error_exit = parse_verification_output(
-            "pacman",
-            "Pac-Man",
+            &entry("pacman", "Pac-Man"),
             "",
             "Fatal error: unable to open config\n",
             Some(1),
@@ -2451,8 +2408,7 @@ mod tests {
         assert_eq!(error_exit.status, VerifyStatus::Failed);
 
         let chd_missing = parse_verification_output(
-            "kinst",
-            "Killer Instinct",
+            &entry("kinst", "Killer Instinct"),
             "kinst : kinst.chd - NOT FOUND\nromset kinst is bad\n",
             "",
             Some(2),
@@ -2463,7 +2419,7 @@ mod tests {
 
     #[test]
     fn rmame_check_lines_become_results() {
-        let read = |line: &str| parse_rmame_check(line, |_| Some(&"Ketsui"));
+        let read = |line: &str| parse_rmame_check(line, |_| Some("Ketsui"));
         let good = read(r#"{"id":"ket","ok":true}"#).unwrap();
         assert_eq!(
             (good.status, good.description.as_str()),
@@ -2660,11 +2616,9 @@ mod tests {
 
         let logged = fs::read_to_string(&args_log).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
-        assert_eq!(lines[0], "-rompath");
-        assert!(lines[1].contains("r1"));
-        assert!(lines[1].contains("chds"));
-        assert_eq!(lines[2], "-verifyroms");
-        assert_eq!(lines[3], "pacman");
+        assert_eq!(lines[..3], ["-verifyroms", "pacman", "-rompath"]);
+        assert!(lines[3].contains("r1"));
+        assert!(lines[3].contains("chds"));
         assert_eq!(dialog.verification_results.len(), 1);
         assert_eq!(dialog.verification_results[0].game_name, "pacman");
         assert_eq!(dialog.verification_results[0].status, VerifyStatus::Passed);
@@ -2910,23 +2864,22 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let script = write_mock_mame_script(
             tmp.path(),
-            "last_arg=\"\"\n\
-             for a in \"$@\"; do last_arg=\"$a\"; done\n\
-             if [ \"$last_arg\" = \"-verifyroms\" ]; then\n\
+            "set=\"$2\"\n\
+             if [ \"$set\" = \"-rompath\" ]; then\n\
                  echo \"romset alpha is good\"\n\
                  echo \"romset beta is good\"\n\
                  echo \"2 romsets found, 2 were OK.\" >&2\n\
                  exit 0\n\
-             elif [ \"$last_arg\" = \"gamma\" ]; then\n\
+             elif [ \"$set\" = \"gamma\" ]; then\n\
                  echo \"gamma : g.bin (16 bytes) - INCORRECT LENGTH: 1 bytes\"\n\
                  echo \"romset gamma is bad\"\n\
                  exit 2\n\
-             elif [ \"$last_arg\" = \"beta\" ]; then\n\
+             elif [ \"$set\" = \"beta\" ]; then\n\
                  echo \"beta : b.bin (16 bytes) - NOT FOUND\"\n\
                  echo \"romset beta is bad\"\n\
                  exit 2\n\
              fi\n\
-             echo \"romset \\\"$last_arg\\\" not found!\" >&2\n\
+             echo \"romset \\\"$set\\\" not found!\" >&2\n\
              exit 2",
         );
 
@@ -3187,5 +3140,275 @@ mod tests {
         assert!(dialog.receiver.is_none());
         assert!(dialog.control.is_none());
         assert_eq!(dialog.current_game, "pacman");
+    }
+
+    fn parse(output: &str, process_succeeded: bool) -> VerificationResult {
+        let exit_code = Some(i32::from(!process_succeeded));
+        parse_verification_output(&entry("pacman", "Pac-Man"), output, "", exit_code)
+    }
+
+    fn verify_single_game(executable: &str, config: &AppConfig, name: &str) -> VerificationResult {
+        RomVerifyDialog::verify_single_game_with_control(
+            &Checker::new(executable, config),
+            &entry(name, "Pac-Man"),
+            &VerifyControl::new(),
+        )
+    }
+
+    #[test]
+    fn verification_requires_success_and_an_explicit_result_for_the_requested_set() {
+        assert_eq!(
+            parse(
+                "romset pacman [puckman] is good\n1 romsets found, 1 were OK.\n",
+                true
+            )
+            .status,
+            VerifyStatus::Passed
+        );
+        for (output, success) in [
+            ("", false),
+            ("", true),
+            ("Fatal error: unable to initialize MAME", false),
+            ("1 romsets found, 1 were OK.", true),
+            ("romset puckman is good", true),
+            ("romset pacman is good", false),
+        ] {
+            let result = parse(output, success);
+            assert_eq!(result.status, VerifyStatus::Failed, "{output:?}");
+            assert!(!result.missing_files.is_empty(), "{output:?}");
+        }
+    }
+
+    #[test]
+    fn missing_whole_set_is_not_found() {
+        assert_eq!(
+            parse("romset \"pacman\" not found!\n", false).status,
+            VerifyStatus::NotFound
+        );
+        assert_eq!(
+            parse("romset pacman [puckman] not found\n", false).status,
+            VerifyStatus::NotFound
+        );
+    }
+
+    #[test]
+    fn warnings_never_downgrade_missing_or_bad_media() {
+        let missing = "pacman      : program.bin (4096 bytes) - NOT FOUND\n";
+        let warning = "pacman      : undumped.bin (1024 bytes) - NO GOOD DUMP KNOWN\n";
+        for output in [
+            format!("{missing}{warning}romset pacman [puckman] is bad\n"),
+            format!("{warning}{missing}romset pacman [puckman] is bad\n"),
+            format!("{missing}{warning}romset pacman is best available\n"),
+        ] {
+            let result = parse(&output, false);
+            assert_eq!(result.status, VerifyStatus::Failed);
+            assert_eq!(result.missing_files, vec!["program.bin"]);
+        }
+        let incorrect = parse(
+            "pacman : bad rom.bin (42 bytes) - INCORRECT CHECKSUM:\nEXPECTED: CRC(12345678)\n   FOUND: CRC(87654321)\nromset pacman is bad\n",
+            false,
+        );
+        assert_eq!(incorrect.status, VerifyStatus::Failed);
+        assert_eq!(incorrect.incorrect_files, vec!["bad rom.bin"]);
+        assert_eq!(
+            parse("romset pacman is bad", true).status,
+            VerifyStatus::Failed
+        );
+    }
+
+    #[test]
+    fn optional_and_undumped_media_are_best_available_warnings() {
+        for diagnostic in [
+            "NOT FOUND BUT OPTIONAL",
+            "NOT FOUND - NO GOOD DUMP KNOWN",
+            "NO GOOD DUMP KNOWN",
+            "NEEDS REDUMP",
+        ] {
+            let result = parse(
+                &format!(
+                    "pacman : optional.bin (42 bytes) - {diagnostic}\nromset pacman [puckman] is best available\n"
+                ),
+                true,
+            );
+            assert_eq!(result.status, VerifyStatus::Warning, "{diagnostic}");
+            assert!(result.missing_files.is_empty());
+            assert!(result.incorrect_files.is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_chd_matches_xml_disk_name_without_a_file_extension() {
+        let result = parse_verification_output(
+            &VerifyEntry {
+                chd_name: Some("area51".into()),
+                ..entry("area51", "Area 51")
+            },
+            "area51      : area51 - NOT FOUND\nromset area51 is bad\n",
+            "",
+            Some(1),
+        );
+        assert_eq!(result.status, VerifyStatus::Failed);
+        assert_eq!(
+            result.chd_status.as_deref(),
+            Some("CHD file not found: area51")
+        );
+        assert!(result.missing_files.is_empty());
+        let manager = VerificationManager::new();
+        manager.update_result("area51".into(), result);
+        assert_eq!(manager.get_stats().missing_chd, 1);
+    }
+
+    #[test]
+    #[ignore = "set MAMEUIX_TEST_MAME to an installed MAME executable"]
+    fn native_mame_verification_checks_empty_and_overridden_collections() {
+        let executable = std::env::var("MAMEUIX_TEST_MAME").expect("set MAMEUIX_TEST_MAME");
+        let temp = tempfile::tempdir().unwrap();
+        let empty_roms = temp.path().join("empty");
+        fs::create_dir(&empty_roms).unwrap();
+        let mut config = AppConfig {
+            rom_paths: vec![empty_roms],
+            ..Default::default()
+        };
+        config.default_game_properties.miscellaneous.custom_args = "-noreadconfig".into();
+        for (name, expected) in [
+            ("pong", VerifyStatus::Warning),
+            ("pacman", VerifyStatus::NotFound),
+        ] {
+            let result = verify_single_game(&executable, &config, name);
+            assert_eq!(result.status, expected, "{name}: {result:?}");
+        }
+
+        // An incomplete set only in the custom root must be audited there:
+        // the structured empty root would instead produce NotFound.
+        let custom_roms = temp.path().join("custom");
+        fs::create_dir_all(custom_roms.join("pacman")).unwrap();
+        fs::write(
+            custom_roms.join("pacman/pacman.6e"),
+            b"deliberately invalid fixture",
+        )
+        .unwrap();
+        for alias in ["-rompath", "-rp", "-biospath", "-bp"] {
+            let mut properties = config.default_game_properties.clone();
+            properties.miscellaneous.custom_args = format!(
+                "-norc {alias} {} -bench 60 -plugin ignored -autoboot_script ignored.lua",
+                custom_roms.display()
+            );
+            config.game_properties.insert("pacman".into(), properties);
+            let result = verify_single_game(&executable, &config, "pacman");
+            assert_eq!(result.status, VerifyStatus::Failed, "{alias}: {result:?}");
+            assert!(!result.incorrect_files.is_empty(), "{alias}: {result:?}");
+        }
+
+        // A missing option value must fail the audit, never consume -verifyroms
+        // as a directory and accidentally start the emulator.
+        config
+            .game_properties
+            .get_mut("pacman")
+            .unwrap()
+            .miscellaneous
+            .custom_args = "-norc -rp".into();
+        let result = verify_single_game(&executable, &config, "pacman");
+        assert_eq!(result.status, VerifyStatus::Failed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_verification_uses_configured_paths_and_checks_exit_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("mame-stub");
+        let ini = temp.path().join("ini with spaces");
+        let home = temp.path().join("home");
+        fs::create_dir(&ini).unwrap();
+        fs::create_dir(&home).unwrap();
+        let mut config = AppConfig {
+            rom_paths: vec![temp.path().join("arcade roms")],
+            extra_rom_dirs: vec![temp.path().join("extra roms")],
+            software_rom_paths: vec![temp.path().join("software roms")],
+            ini_path: Some(ini),
+            home_path: Some(home),
+            ..Default::default()
+        };
+        let mut per_game = config.default_game_properties.clone();
+        per_game.miscellaneous.custom_args = "-rp custom -norc -bench 60 -plugin ignored".into();
+        config.game_properties.insert("pacman".into(), per_game);
+        let search_args = VerificationSearchPaths::new(&config).for_game("pacman");
+        for (body, expected) in [
+            (
+                "echo 'romset pacman [puckman] is good'\nexit 0\n",
+                VerifyStatus::Passed,
+            ),
+            ("exit 1\n", VerifyStatus::Failed),
+            (
+                "echo 'romset pacman is good'\nexit 2\n",
+                VerifyStatus::Failed,
+            ),
+            (
+                "echo 'romset \"pacman\" not found!' >&2\nexit 2\n",
+                VerifyStatus::NotFound,
+            ),
+        ] {
+            crate::testing::write_executable_script(
+                &executable,
+                &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\"\n{body}"),
+            );
+            let result = verify_single_game(executable.to_str().unwrap(), &config, "pacman");
+            assert_eq!(result.status, expected, "{body}");
+            let mut expected_args = vec!["-verifyroms".to_string(), "pacman".to_string()];
+            expected_args.extend(
+                search_args
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned()),
+            );
+            let captured = fs::read_to_string(temp.path().join("args")).unwrap();
+            assert_eq!(captured.lines().collect::<Vec<_>>(), expected_args);
+        }
+    }
+
+    /// One run of MAME checks every set, but a game with its own folders is
+    /// looked for there.
+    #[cfg(unix)]
+    #[test]
+    fn checking_everything_uses_the_own_folders_of_a_game() {
+        let tmp = TempDir::new().unwrap();
+        let script = write_mock_mame_script(
+            tmp.path(),
+            "echo \"$@\" >> \"$(dirname \"$0\")/runs\"\n\
+             case \"$2\" in\n\
+             pacman) echo 'romset pacman is good' ;;\n\
+             *) echo 'romset alpha is good'; echo 'romset beta is good'\n\
+                echo 'romset \"pacman\" not found!'; echo '3 romsets found, 2 were OK.' ;;\n\
+             esac",
+        );
+        let mut config = AppConfig {
+            rom_paths: vec!["shared".into()],
+            ..Default::default()
+        };
+        config.mame_executables.push(MameExecutable {
+            path: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let mut own = config.default_game_properties.clone();
+        own.miscellaneous.custom_args = "-rp own".into();
+        config.game_properties.insert("pacman".into(), own);
+        // Properties without other folders need no run of their own.
+        let same = config.default_game_properties.clone();
+        config.game_properties.insert("beta".into(), same);
+
+        let games = ["alpha", "beta", "pacman"].map(|g| sample_game(g, g));
+        let mut dialog = RomVerifyDialog::default();
+        dialog.start_verification_all(&config, &games);
+        assert!(wait_for_completion(&mut dialog, Duration::from_secs(5)));
+
+        assert_eq!(dialog.outcome(), "Complete");
+        assert_eq!(dialog.verified_games, 3);
+        let status = dialog.verification_manager();
+        for game in ["alpha", "beta", "pacman"] {
+            let status = status.get_verification_status(game);
+            assert_eq!(status, VerificationStatus::Verified, "{game}");
+        }
+        let runs = fs::read_to_string(tmp.path().join("runs")).unwrap();
+        let expected = "-verifyroms -rompath shared\n\
+                        -verifyroms pacman -rompath shared -rp own\n";
+        assert_eq!(runs, expected);
     }
 }

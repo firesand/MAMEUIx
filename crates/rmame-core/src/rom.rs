@@ -323,10 +323,12 @@ impl RomSetLoader {
                             // Non-merged sets often contain dozens of unused BIOS
                             // revisions. Skip unrelated files before decompressing them.
                             // Always verify bytes actually read, including renamed chips.
-                            let name = Path::new(entry.name())
+                            // A name that can't be read leaves the checksum to go by.
+                            let path = entry.name().unwrap_or_default();
+                            let name = Path::new(&*path)
                                 .file_name()
                                 .and_then(|s| s.to_str())
-                                .unwrap_or(entry.name());
+                                .unwrap_or(&path);
                             if !meta.roms.iter().any(|r| {
                                 r.name.eq_ignore_ascii_case(name)
                                     || (r.crc32 != 0 && r.crc32 == entry.crc32())
@@ -511,10 +513,11 @@ impl RomSetLoader {
                     if entry.is_file() {
                         let mut buf = Vec::with_capacity(entry.size() as usize);
                         entry.read_to_end(&mut buf)?;
-                        let fname = Path::new(entry.name())
+                        let path = entry.name().unwrap_or_default();
+                        let fname = Path::new(&*path)
                             .file_name()
                             .and_then(|s| s.to_str())
-                            .unwrap_or(entry.name())
+                            .unwrap_or(&path)
                             .to_ascii_lowercase();
                         out.push((fname, buf));
                     }

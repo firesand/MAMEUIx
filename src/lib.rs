@@ -6,5 +6,7 @@ pub mod app;
 pub mod config;
 pub mod mame;
 pub mod models;
+#[cfg(test)]
+mod testing;
 pub mod ui;
 pub mod utils;
