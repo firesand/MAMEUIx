@@ -98,7 +98,7 @@ doubledr	Neo Geo	Double Dragon (Neo-Geo)	1995		snk/neogeo.cpp	good	Input
 dragonsh	Neo Geo	Dragon's Heaven (development board)	1997		snk/neogeo.cpp	preliminary	Partial	Development menu and 2P fight tested. No audio program or working sample dump. Fixed layer marked BAD_DUMP.
 dsmbl	CV1000	Deathsmiles MegaBlack Label (Japan, 2008/10/06 MEGABLACK LABEL VER)	2008		cave/cv1k.cpp	imperfect	Input	Alternate controls changed the picture. Nonzero audio and exact save replay.
 eightman	Neo Geo	Eight Man (NGM-025 ~ NGH-025)	1991		snk/neogeo.cpp	good	Input	
-espgal	PGM	Espgaluda (2003/10/15 Master Ver)	2003		igs/pgm.cpp	imperfect	Input	Simulated companion chip. 7200 consecutive frames matched MAME with and without input. Every button and save replay verified.
+espgal	PGM	Espgaluda (2003/10/15 Master Ver)	2003		igs/pgm.cpp	imperfect	Input	Simulated companion chip. 7200 consecutive frames matched MAME with and without input. Stages 1 and 2 with their bosses matched too, 26000 frames with the ship kept alive. Every button and save replay verified. Stage 3 onwards and two players untested.
 espgal2	CV1000	Espgaluda II (Japan, 2005/11/14.MASTER VER.)	2005		cave/cv1k.cpp	imperfect	Input	Alternate controls changed the picture. Nonzero audio and exact save replay.
 espgal2a	CV1000	Espgaluda II (Japan, 2005/11/14 MASTER VER, newer CV1000-B PCB)	2005	espgal2	cave/cv1k.cpp	imperfect	Input	Alternate controls changed the picture. Nonzero audio and exact save replay.
 espgal2b	CV1000	Espgaluda II (Japan, 2005/11/14 MASTER VER, original CV1000-B PCB)	2005	espgal2	cave/cv1k.cpp	imperfect	Input	Alternate controls changed the picture. Nonzero audio and exact save replay.
@@ -158,7 +158,7 @@ joyjoy	Neo Geo	Puzzled / Joy Joy Kid (NGM-021 ~ NGH-021)	1990		snk/neogeo.cpp	go
 jumbogod	CAVE 68000	Jumbo Godzilla	1995		atlus/cave.cpp	good	Input	Fresh settings are initialized by two automatic power cycles. Physical payouts unverified.
 kabukikl	Neo Geo	Far East of Eden - Kabuki Klash / Tengai Makyou - Shin Den	1995		snk/neogeo.cpp	good	Input	
 karnovr	Neo Geo	Karnov's Revenge / Fighter's History Dynamite	1994		snk/neogeo.cpp	good	Input	
-ket	PGM	Ketsui: Kizuna Jigoku Tachi (2003/01/01. Master Ver.)	2002		igs/pgm.cpp	imperfect	Input	Simulated companion chip. 7200 consecutive frames matched MAME with and without input. Every button and save replay verified.
+ket	PGM	Ketsui: Kizuna Jigoku Tachi (2003/01/01. Master Ver.)	2002		igs/pgm.cpp	imperfect	Input	Simulated companion chip. 7200 consecutive frames matched MAME with and without input. Stages 1 and 2 with their bosses matched too, 26000 frames with the ship kept alive. Every button and save replay verified. Stage 3 onwards and two players untested.
 ket1	PGM	Ketsui: Kizuna Jigoku Tachi (2003/01/01. Master Ver.) (alt ROM fill)	2002	ket	igs/pgm.cpp	imperfect	Input	Simulated companion chip. 1800 consecutive frames matched MAME.
 keta	PGM	Ketsui: Kizuna Jigoku Tachi (2003/01/01 Master Ver.)	2002	ket	igs/pgm.cpp	imperfect	Input	Simulated companion chip. 1800 consecutive frames matched MAME.
 ketarr	PGM	Ketsui: Kizuna Jigoku Tachi (2014/07/16 ARRANGE 1.7 VER) (hack)	2014	ket	igs/pgm.cpp	imperfect	Input	Simulated companion chip. 1800 consecutive frames matched MAME.

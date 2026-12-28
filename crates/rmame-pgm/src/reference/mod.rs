@@ -7,7 +7,7 @@ mod actions;
 use super::{
     PGM_MACHINES, PgmSupport, find_pgm_machine,
     sound::Sound,
-    tests::joystick,
+    tests::{PLAY_FROM, Shield, joystick, stages},
     video::{HEIGHT, Video, WIDTH},
 };
 use rmame_core::{ArcadeInput, Machine, RomSetLoader, crc32_ieee};
@@ -19,9 +19,11 @@ use std::{
     io::{self, BufReader, Read},
     path::PathBuf,
     process::{Command, Stdio},
+    sync::mpsc::sync_channel,
+    thread,
 };
 
-const FRAME_TICKS: u32 = 640 * 264;
+const FRAME_TICKS: u64 = 640 * 264;
 const PIXELS: usize = WIDTH * HEIGHT;
 // The short run samples 800 frames of alternate input after a common cold
 // start. The extended run also covers game over and the return to attract mode.
@@ -29,7 +31,20 @@ struct Plan {
     split: u32,
     frames: u32,
     stride: u32,
+    interrupts: Interrupts,
 }
+
+/// When a finished voice of the sound chip interrupts the sound CPU.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interrupts {
+    /// As MAME does by itself: at its next mix, up to 20 ms late. The Rust
+    /// board imitates the delay, to compare everything else.
+    Late,
+    /// As the Rust player does: when the voice ends. MAME is made to mix once
+    /// per scan line, which a read of the chip's status port forces.
+    OnTime,
+}
+
 impl Plan {
     fn for_set(name: &str) -> Self {
         let split = if name.starts_with("ddpdojblk") {
@@ -42,12 +57,14 @@ impl Plan {
                 split,
                 frames: 7200,
                 stride: 1,
+                interrupts: Interrupts::Late,
             }
         } else {
             Self {
                 split,
                 frames: split + 800,
                 stride: 30,
+                interrupts: Interrupts::Late,
             }
         }
     }
@@ -58,23 +75,30 @@ enum Controls {
     Active,
     Released,
     Stage1(actions::Action),
+    /// Whole stages with their bosses, with the ship kept alive.
+    Stages,
 }
 
 impl Controls {
-    fn input(self, plan: &Plan, n: u32) -> ArcadeInput {
+    fn input(self, plan: &Plan, name: &str, n: u32) -> ArcadeInput {
         match self {
             Self::Active => joystick(n, plan.split, false),
             Self::Released => joystick(n, plan.split, true),
             Self::Stage1(action) => action.input(n),
+            Self::Stages => stages(name, n),
         }
+    }
+
+    fn shield(self, name: &str) -> Option<Shield> {
+        matches!(self, Self::Stages).then(|| Shield::for_set(name).unwrap())
     }
 
     // Encode the logical switches independently of the Rust port layout.
     // The probe returns MAME's physical connector readings for comparison.
-    fn switches(self, plan: &Plan) -> String {
+    fn switches(self, plan: &Plan, name: &str) -> String {
         let mut result = String::with_capacity(plan.frames as usize * 3);
         for n in 1..=plan.frames {
-            let p = self.input(plan, n).p1;
+            let p = self.input(plan, name, n).p1;
             let bits = u16::from(p.coin)
                 | u16::from(p.start) << 1
                 | u16::from(p.buttons[0]) << 2
@@ -91,10 +115,10 @@ impl Controls {
     }
 }
 
-const MAGIC: &[u8] = b"PGM-test-v2\n";
+const MAGIC: &[u8] = b"PGM-test-v3\n";
 
-// A full 7200-frame run carries over 3 GB through the pipe. Only the
-// current image, device state and numerical comparisons need to live on.
+// A run of 20,000 frames carries over 10 GB through the pipe. Only a few
+// images, the device state and numerical comparisons need to live on.
 struct Data<R> {
     reader: BufReader<R>,
     buffer: Vec<u8>,
@@ -113,6 +137,9 @@ impl<R: Read> Data<R> {
     fn long(&mut self) -> u32 {
         u32::from_le_bytes(self.take(4).try_into().unwrap())
     }
+    fn stamp(&mut self) -> u64 {
+        u64::from_le_bytes(self.take(8).try_into().unwrap())
+    }
     fn words(&mut self, dst: &mut [u16]) {
         let bytes = self.take(dst.len() * 2);
         for (d, w) in dst.iter_mut().zip(bytes.as_chunks::<2>().0) {
@@ -127,11 +154,13 @@ struct Report {
     native: Vec<(f64, f64)>,
     rust: Vec<(f64, f64)>,
     writes: Option<usize>,
+    /// Sound chip registers which read back differently.
+    wrong_reads: Vec<String>,
 }
-fn advance(sound: &mut Sound, now: &mut u32, to: u32) {
+fn advance(sound: &mut Sound, now: &mut u64, to: u64) {
     while *now < to {
         let advance = (to - *now).min(160);
-        sound.advance(advance);
+        sound.advance(advance as u32);
         *now += advance;
     }
 }
@@ -156,6 +185,74 @@ fn compare_image(frame: u32, rgba: &[u8], reference: &[u8]) -> (u32, u32, usize,
     (frame, crc32_ieee(rgba), mismatch, total)
 }
 
+/// One picture from MAME. Whole stages also compare the 68000's work RAM,
+/// where a game goes its own way long before the picture shows it.
+struct Shot {
+    frame: u32,
+    image: Vec<u8>,
+    work: Vec<u16>,
+}
+
+/// The independent Rust board next to those pictures.
+#[derive(Default)]
+struct BoardRun {
+    frames: Vec<(u32, u32, usize, u64)>,
+    pcm: Vec<i16>,
+    /// Frame, number of differing words and the first of their addresses.
+    work: Vec<(u32, usize, u32)>,
+}
+
+impl BoardRun {
+    fn play(
+        mut game: crate::PgmMachine,
+        plan: &Plan,
+        name: &str,
+        controls: Controls,
+        shots: impl Iterator<Item = Shot>,
+    ) -> Self {
+        game.bus.sound.bus.chip.hasty = true;
+        if plan.interrupts == Interrupts::Late {
+            // Compare like for like: only MAME delays voice interrupts.
+            game.bus.sound.bus.chip.batch = Some(0);
+        }
+        let shield = controls.shield(name);
+        let mut run = Self::default();
+        let mut done = 0;
+        let mut play_to = |game: &mut crate::PgmMachine, pcm: &mut Vec<i16>, frame| {
+            for n in done..frame {
+                if n >= PLAY_FROM
+                    && let Some(shield) = &shield
+                {
+                    shield.hold(game);
+                }
+                game.run_frame(&controls.input(plan, name, n));
+                game.take_audio_samples(pcm);
+            }
+            done = frame;
+        };
+        for shot in shots {
+            play_to(&mut game, &mut run.pcm, shot.frame);
+            run.frames.push(compare_image(
+                shot.frame,
+                game.framebuffer_rgba(),
+                &shot.image,
+            ));
+            let mut wrong = shot
+                .work
+                .iter()
+                .zip(&game.bus.work)
+                .enumerate()
+                .filter_map(|(n, (a, b))| (a != b).then_some(0x800000 + 2 * n as u32))
+                .peekable();
+            if let Some(&first) = wrong.peek() {
+                run.work.push((shot.frame, wrong.count(), first));
+            }
+        }
+        play_to(&mut game, &mut run.pcm, plan.frames);
+        run
+    }
+}
+
 fn measure(
     plan: &Plan,
     name: &str,
@@ -163,15 +260,69 @@ fn measure(
     loader: &RomSetLoader,
     controls: Controls,
 ) -> Report {
-    let mut game = (crate::support(name) == Some(PgmSupport::Game))
+    let game = (crate::support(name) == Some(PgmSupport::Game))
         .then(|| crate::instantiate_pgm_machine(name, loader).unwrap());
-    if let Some(game) = &mut game {
-        // Compare like for like: only MAME delays voice interrupts.
-        game.bus.sound.bus.chip.batch = Some(0);
-    }
-    let mut board_frames = Vec::new();
-    let mut pcm = Vec::new();
+    // The board runs beside the devices. A few images may wait in between.
+    thread::scope(|scope| {
+        let (shots, queue) = sync_channel::<Shot>(64);
+        let board = game.map(|game| {
+            scope.spawn(move || BoardRun::play(game, plan, name, controls, queue.into_iter()))
+        });
+        let result = measure_devices(plan, name, input, loader, controls, |shot| {
+            // A failure of the board's own thread is reported by its join.
+            let _ = shots.send(shot);
+        });
+        drop(shots);
+        if let Some(board) = board {
+            let board = board
+                .join()
+                .unwrap_or_else(|error| std::panic::resume_unwind(error));
+            if matches!(controls, Controls::Stages) {
+                let frames = board.work.len();
+                let words = board.work.iter().map(|w| w.1).max().unwrap_or(0);
+                println!("RAM\t{name}\t{}\t{frames}\t{words}", plan.frames);
+                for (frame, words, first) in board.work.iter().take(8) {
+                    eprintln!("{name} work RAM {frame}: {words} words from {first:06x}");
+                }
+            }
+            let full = Report {
+                frames: board.frames,
+                native: result.native.clone(),
+                rust: bins(&board.pcm),
+                writes: None,
+                wrong_reads: Vec::new(),
+            };
+            assert_eq!(full.rust.len(), result.rust.len());
+            if matches!(controls, Controls::Stages) {
+                // The test which needs no MAME relies on these pictures.
+                for &(n, crc) in crate::tests::checkpoints(name) {
+                    if let Some(f) = full.frames.iter().find(|f| f.0 == n) {
+                        assert_eq!((f.1, f.2), (crc, 0), "{name} checkpoint {n}");
+                    }
+                }
+            }
+            full.print(
+                plan,
+                name,
+                match controls {
+                    Controls::Released => "released",
+                    Controls::Stages => "stages",
+                    _ => "active",
+                },
+            );
+        }
+        result
+    })
+}
 
+fn measure_devices(
+    plan: &Plan,
+    name: &str,
+    input: impl Read,
+    loader: &RomSetLoader,
+    controls: Controls,
+    mut publish: impl FnMut(Shot),
+) -> Report {
     let meta = find_pgm_machine(name).unwrap();
     let mut roms = loader.load_verified(meta).expect("verify local ROMs");
     let mut video = Video::new(
@@ -180,6 +331,7 @@ fn measure(
         roms.take_region("igs023:sprmask").unwrap(),
     );
     let mut sound = Sound::new(roms.take_region("ics").unwrap());
+    sound.bus.chip.hasty = true;
     drop(roms);
     let mut rgba = vec![0; PIXELS * 4];
     let mut data = Data {
@@ -189,12 +341,16 @@ fn measure(
     assert_eq!(data.take(MAGIC.len()), MAGIC);
     let mut now = 0;
     let mut writes = 0;
-    let (mut reads, mut wrong_reads) = (0, 0);
+    let mut reads = 0;
+    let mut wrong_reads = Vec::new();
     let mut frames = Vec::new();
     let mut native = Vec::new();
     let mut speaker = Vec::new();
+    let mut work = Vec::new();
     let mut frame = 0;
     let mut polls = 0;
+    // One control, or a whole stage. The waveforms are then compared too.
+    let waves = matches!(controls, Controls::Stage1(_) | Controls::Stages);
     loop {
         match data.byte() {
             b'A' => {
@@ -204,7 +360,7 @@ fn measure(
                     .0
                     .iter()
                     .map(|bytes| f32::from_le_bytes(*bytes));
-                if matches!(controls, Controls::Stage1(_)) {
+                if waves {
                     speaker.extend(samples.clone());
                 }
                 native.push(levels(samples.map(f64::from)));
@@ -213,13 +369,13 @@ fn measure(
                 // The field set by Lua takes effect on the following poll.
                 let mut actual = [0; 4];
                 data.words(&mut actual);
-                let expected = crate::bus::switch_ports(&controls.input(plan, polls), name);
+                let expected = crate::bus::switch_ports(&controls.input(plan, name, polls), name);
                 assert_eq!(actual, expected, "{name} input poll {polls}");
                 polls += 1;
             }
             op @ (b'W' | b'R' | b'X') => {
-                let stamp = data.long();
-                assert!(stamp <= plan.frames * FRAME_TICKS + 640);
+                let stamp = data.stamp();
+                assert!(stamp <= u64::from(plan.frames) * FRAME_TICKS + 640);
                 let port = 0x8000 | u16::from(data.byte());
                 let value = data.byte();
                 advance(&mut sound, &mut now, stamp);
@@ -230,7 +386,14 @@ fn measure(
                     }
                     b'R' => {
                         reads += 1;
-                        wrong_reads += usize::from(sound.bus.read_io(port) != value);
+                        let selected = sound.bus.chip.reg;
+                        let ours = sound.bus.read_io(port);
+                        if ours != value {
+                            wrong_reads.push(format!(
+                                "frame {frame} clock {stamp}: port {port:04x} register \
+                                 {selected:02x} is {ours:02x}, in MAME {value:02x}"
+                            ));
+                        }
                     }
                     _ => sound.reset_chip(),
                 }
@@ -247,64 +410,50 @@ fn measure(
                 data.words(&mut video.sprites);
                 video.render(true, &mut rgba);
             }
+            b'M' => {
+                work = vec![0; 65536];
+                data.words(&mut work);
+            }
             b'P' => {
                 let reference = data.take(PIXELS * 4);
                 frames.push(compare_image(frame, &rgba, reference));
-                if let Some(game) = &mut game {
-                    for n in frame - plan.stride..frame {
-                        game.run_frame(&controls.input(plan, n));
-                        game.take_audio_samples(&mut pcm);
-                    }
-                    board_frames.push(compare_image(frame, game.framebuffer_rgba(), reference));
-                }
+                publish(Shot {
+                    frame,
+                    image: reference.to_vec(),
+                    work: std::mem::take(&mut work),
+                });
             }
             b'E' => break,
-            _ => panic!("unexpected MAME output"),
+            // MAME prints companion chip commands it does not know.
+            other => panic!("{name} {frame}: unexpected MAME output {other:#04x}"),
         }
     }
-    advance(&mut sound, &mut now, plan.frames * FRAME_TICKS);
+    advance(&mut sound, &mut now, u64::from(plan.frames) * FRAME_TICKS);
     let rust = bins(&sound.pcm);
     assert_eq!(frames.len() as u32, plan.frames / plan.stride);
     assert_eq!(polls, plan.frames);
-    if let Controls::Stage1(action) = controls {
-        actions::compare_wave(name, action, &speaker, &sound.pcm);
-        println!("PORTS\t{name}\t{action:?}\t{polls}\t{reads}\t{wrong_reads}");
-        assert!(
-            reads > 0 && wrong_reads == 0,
-            "{name} {action:?} sound readback"
+    if waves {
+        let label = match controls {
+            Controls::Stage1(action) => format!("{action:?}"),
+            _ => "stages".into(),
+        };
+        actions::compare_wave(name, &label, plan.split, &speaker, &sound.pcm);
+        println!(
+            "PORTS\t{name}\t{label}\t{polls}\t{reads}\t{}",
+            wrong_reads.len()
         );
+        assert!(reads > 0, "{name} {label} sound readback");
     }
     assert!(
         native.len().abs_diff(rust.len()) < 100,
         "incomplete speaker data"
     );
-    if let Some(mut game) = game {
-        for n in (plan.frames / plan.stride) * plan.stride..plan.frames {
-            game.run_frame(&controls.input(plan, n));
-            game.take_audio_samples(&mut pcm);
-        }
-        let full = Report {
-            frames: board_frames,
-            native: native.clone(),
-            rust: bins(&pcm),
-            writes: None,
-        };
-        assert_eq!(full.rust.len(), rust.len());
-        full.print(
-            plan,
-            name,
-            if matches!(controls, Controls::Released) {
-                "released"
-            } else {
-                "active"
-            },
-        );
-    }
     Report {
         frames,
         native,
         rust,
         writes: Some(writes),
+        wrong_reads,
     }
 }
 
@@ -345,7 +494,7 @@ impl Report {
         let native = windows_20ms(&self.native);
         for &(phase, lo, hi) in &[("all", 0, plan.frames), ("play", plan.split, plan.frames)] {
             // Timestamp each 20 ms interval by its trailing edge.
-            let bin = |n: u32| ((n as u64 * FRAME_TICKS as u64) / 200000) as usize;
+            let bin = |n: u32| (u64::from(n) * FRAME_TICKS / 200000) as usize;
             let range = bin(lo)..bin(hi).min(rust.len()).min(native.len());
             let r = &rust[range.clone()];
             let m = &native[range.clone()];
@@ -373,6 +522,8 @@ impl Report {
                 r.len(),
                 self.writes.unwrap_or_default()
             );
+            let (at, gap) = worst_tenth(r, m);
+            println!("LEVEL\t{kind}\t{name}\t{control}\t{phase}\t{gap:.4}\t{at:.1}");
             if let Some((n, _, _, _)) = self
                 .frames
                 .iter()
@@ -389,7 +540,32 @@ impl Report {
                 "{name} {control} {phase}: ICS2115 level or timing"
             );
         }
+        for read in &self.wrong_reads {
+            eprintln!("{name} {control} {read}");
+        }
+        assert!(self.wrong_reads.is_empty(), "{name} {control} readback");
     }
+}
+
+/// The largest level difference in any 100 ms, and the second it starts at.
+/// A mean over minutes would hide a single missing sound effect. Levels
+/// below -60 dBFS count as silence.
+fn worst_tenth(a: &[(f64, f64)], b: &[(f64, f64)]) -> (f64, f64) {
+    let db = |w: &[(f64, f64)]| 10. * (w.iter().map(|b| b.0).sum::<f64>() / 5.).max(1e-6).log10();
+    let mut worst = (0., 0.);
+    for (n, (x, y)) in a
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<5>().0)
+        .enumerate()
+    {
+        let gap = (db(x) - db(y)).abs();
+        if gap > worst.1 {
+            worst = (n as f64 / 10., gap);
+        }
+    }
+    worst
 }
 
 // No settings or NVRAM from previous games. The stream stays in memory.
@@ -425,7 +601,20 @@ fn capture(
         .env("SDL_VIDEODRIVER", "dummy")
         .env("SDL_AUDIODRIVER", "dummy")
         .env("PGM_TRACE_FRAMES", plan.frames.to_string())
-        .env("PGM_TRACE_INPUT", controls.switches(plan))
+        .env("PGM_TRACE_INPUT", controls.switches(plan, name))
+        .env(
+            "PGM_TRACE_SHIELD",
+            controls.shield(name).map_or(String::new(), |s| {
+                format!("{PLAY_FROM} {} {} {}", s.address, s.value, s.below)
+            }),
+        )
+        .env(
+            "PGM_TRACE_MIX",
+            match plan.interrupts {
+                Interrupts::Late => "",
+                Interrupts::OnTime => "line",
+            },
+        )
         .env("PGM_TRACE_STRIDE", plan.stride.to_string())
         .args([
             name,
@@ -456,7 +645,8 @@ fn capture(
             "-nomaximize",
             "-window",
             "-seconds_to_run",
-            "135",
+            // Leave time to spare. The script ends the run by itself.
+            &(plan.frames / 59 + 13).to_string(),
         ])
         .stdout(Stdio::piped())
         .stderr(fs::File::create(scratch.0.join("mame.log")).unwrap())

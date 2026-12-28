@@ -1,12 +1,15 @@
 //! One credit, one start, then change exactly one control during Stage 1.
 //! MAME runs the games. Rust tests the cabinet, video and sound devices.
-use super::{ArcadeInput, Controls, FRAME_TICKS, Plan, Report, capture, reference_env, stats};
+use super::{
+    ArcadeInput, Controls, FRAME_TICKS, Interrupts, Plan, Report, capture, reference_env, stats,
+};
 use crate::tests::one_credit;
 
 const PLAY: Plan = Plan {
     split: 1300,
     frames: 1800,
     stride: 1,
+    interrupts: Interrupts::Late,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,9 +42,8 @@ impl Action {
 
 // Compare the actual waveforms without shifting, normalizing or filtering.
 // Neither waveform is retained in a report. Both PGM outputs must be mono.
-pub(super) fn compare_wave(name: &str, action: Action, speaker: &[f32], pcm: &[i16]) {
-    let start =
-        (u64::from(PLAY.split) * u64::from(FRAME_TICKS) * 48_000).div_ceil(10_000_000) as usize;
+pub(super) fn compare_wave(name: &str, label: &str, split: u32, speaker: &[f32], pcm: &[i16]) {
+    let start = (u64::from(split) * FRAME_TICKS * 48_000).div_ceil(10_000_000) as usize;
     let frames = pcm.as_chunks::<2>().0;
     let end = speaker.len().min(frames.len());
     let mut energy = 0.;
@@ -59,12 +61,12 @@ pub(super) fn compare_wave(name: &str, action: Action, speaker: &[f32], pcm: &[i
     }
     let ratio = 10. * (energy / error).log10();
     println!(
-        "WAVE\t{name}\t{action:?}\t{}\t{ratio:.4}\t{worst:.6}\t{over_one}",
+        "WAVE\t{name}\t{label}\t{}\t{ratio:.4}\t{worst:.6}\t{over_one}",
         end - start
     );
     assert!(
         end - start > 400_000 && ratio > 60.,
-        "{name} {action:?} waveform SNR {ratio} dB"
+        "{name} {label} waveform SNR {ratio} dB"
     );
 }
 
@@ -88,7 +90,7 @@ fn compare_action(name: &str, action: Action, idle: &Report, result: &Report) {
         "{name} {action:?} first visible response"
     );
 
-    let start = (u64::from(PLAY.split) * u64::from(FRAME_TICKS) / 10_000) as usize;
+    let start = (u64::from(PLAY.split) * FRAME_TICKS / 10_000) as usize;
     let end = [
         result.native.len(),
         result.rust.len(),
@@ -260,4 +262,58 @@ fn clones() {
             &format!("{action:?}"),
         );
     }
+}
+
+/// Whole stages with their bosses. Every image and the sound of every frame,
+/// from power-on through the clear screen and into the following stage.
+fn stages(name: &str, frames: u32) {
+    let (loader, rompath, mame) = reference_env();
+    let frames = std::env::var("RMAME_PGM_FRAMES").map_or(frames, |n| n.parse().unwrap());
+    let interrupts = match std::env::var("RMAME_PGM_PROMPT").as_deref() {
+        Ok("1") => Interrupts::OnTime,
+        _ => Interrupts::Late,
+    };
+    let plan = Plan {
+        frames,
+        interrupts,
+        ..PLAY
+    };
+    capture(&mame, &rompath, name, &plan, Controls::Stages, &loader).print(&plan, name, "stages");
+}
+
+#[test]
+#[ignore = "requires local Ketsui archives and MAME 0.289"]
+fn ket_whole_stages() {
+    stages("ket", 13_000);
+}
+
+#[test]
+#[ignore = "requires local Espgaluda archives and MAME 0.289"]
+fn espgal_whole_stages() {
+    stages("espgal", 12_000);
+}
+
+/// Holding a shot in Ketsui starts and ends voices all the time. Here the Rust
+/// board interrupts its sound CPU when a voice ends, as it does in the player,
+/// and MAME mixes once per scan line, so that it does so too.
+#[test]
+#[ignore = "requires local Ketsui archives and MAME 0.289"]
+fn ket_shots_with_prompt_voice_interrupts() {
+    let (loader, rompath, mame) = reference_env();
+    let (loader, rompath, mame) = (&loader, &rompath, &mame);
+    let plan = &Plan {
+        interrupts: Interrupts::OnTime,
+        ..PLAY
+    };
+    std::thread::scope(|scope| {
+        for action in [Action::A, Action::C] {
+            scope.spawn(move || {
+                capture(mame, rompath, "ket", plan, Controls::Stage1(action), loader).print(
+                    plan,
+                    "ket",
+                    &format!("{action:?} prompt"),
+                );
+            });
+        }
+    });
 }

@@ -128,6 +128,7 @@ impl M68k {
             self.take_exception(bus, 9, None);
             cycles += 34;
         }
+        self.last = (opcode, cycles);
         cycles
     }
 

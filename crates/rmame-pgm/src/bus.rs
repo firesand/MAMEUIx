@@ -134,7 +134,9 @@ impl Bus {
     /// that arrives early can land on the wrong side of a driver tick, which
     /// moves the music by a whole tick while the picture stays the same.
     fn sync_sound(&mut self) {
-        let now = self.cycle / 2;
+        // The processor fetches one word ahead, so the first fetch counted here
+        // is really the last of the instruction and this access is earlier.
+        let now = self.cycle.saturating_sub(4) / 2;
         if now > self.ahead {
             self.sound.advance(now - self.ahead);
             self.ahead = now;
@@ -205,6 +207,8 @@ impl Bus {
 }
 
 impl Bus68k for Bus {
+    const AUTOVECTORS_WAIT_FOR_E: bool = true;
+
     fn steady(&self, addr: u32) -> bool {
         matches!(addr & 0xff_ffff, 0..=0x3f_ffff | 0x80_0000..=0x8f_ffff)
     }

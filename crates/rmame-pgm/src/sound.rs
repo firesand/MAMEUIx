@@ -12,6 +12,9 @@ pub(crate) struct Sound {
     pub bus: Ports,
     pub phase: u32,
     pub overrun: u32,
+    /// Clocks spent on an instruction which is about to access a port. The
+    /// chip gets there first, so that its timers start on the right clock.
+    pub port: u32,
     pub sample_phase: u32,
     pub pcm: Vec<i16>,
 }
@@ -29,6 +32,7 @@ impl Sound {
             },
             phase: 0,
             overrun: 0,
+            port: 0,
             sample_phase: 0,
             pcm: Vec::new(),
         }
@@ -37,6 +41,7 @@ impl Sound {
     pub fn control(&mut self, value: u16) {
         self.running = value == 0x5050;
         self.overrun = 0;
+        self.port = 0;
         if self.running {
             self.cpu.reset();
             self.reset_chip();
@@ -51,6 +56,8 @@ impl Sound {
             phase: old.phase * 1024 / old.period(),
             #[cfg(feature = "mame-reference")]
             batch: old.batch,
+            #[cfg(feature = "mame-reference")]
+            hasty: old.hasty,
             ..Chip::default()
         };
     }
@@ -93,8 +100,19 @@ impl Sound {
         }
         while cycles != 0 {
             if self.overrun == 0 {
-                self.cpu.set_irq_line(self.bus.chip.irq());
-                self.overrun = self.cpu.step(&mut self.bus);
+                if self.port != 0 {
+                    let spent = std::mem::take(&mut self.port);
+                    // The 68000 may have replaced the instruction by now.
+                    let clocks = self.cpu.execute(&mut self.bus);
+                    self.overrun = clocks.saturating_sub(spent);
+                } else {
+                    self.cpu.set_irq_line(self.bus.chip.irq());
+                    if let Some(clocks) = self.cpu.port_access(&mut self.bus) {
+                        (self.port, self.overrun) = (clocks, clocks);
+                    } else {
+                        self.overrun = self.cpu.step(&mut self.bus);
+                    }
+                }
             }
             let used = cycles.min(self.overrun);
             self.bus.chip.advance(used * 4, &self.bus.rom);
@@ -184,6 +202,11 @@ pub(crate) struct Chip {
     /// update or register access. The hardware, and this chip, do not wait.
     #[cfg(feature = "mame-reference")]
     pub batch: Option<u32>,
+    /// Let the Z80 see a timer up to one of its clocks early, like MAME. That
+    /// rounds the end of a timer down by a fraction of a nanosecond and then
+    /// runs the Z80 for whole clocks up to it, which is one too few.
+    #[cfg(feature = "mame-reference")]
+    pub hasty: bool,
     pub phase: u32,
     pub history: [i32; 4],
     pub dac: i32,
@@ -205,6 +228,8 @@ impl Default for Chip {
             voice_irq: false,
             #[cfg(feature = "mame-reference")]
             batch: None,
+            #[cfg(feature = "mame-reference")]
+            hasty: false,
             phase: 0,
             history: [0; 4],
             dac: 0,
@@ -220,7 +245,21 @@ const BATCH_TICKS: u32 = 33_868_800 / 50;
 
 impl Chip {
     fn irq(&self) -> bool {
-        self.pending & self.enabled != 0 || self.voice_irq
+        self.pending() & self.enabled != 0 || self.voice_irq
+    }
+
+    fn pending(&self) -> u8 {
+        #[cfg(feature = "mame-reference")]
+        if self.hasty {
+            return self.pending | self.almost_due();
+        }
+        self.pending
+    }
+
+    #[cfg(feature = "mame-reference")]
+    fn almost_due(&self) -> u8 {
+        let due = |t: &Timer| t.period != 0 && t.phase + 4 >= t.period;
+        u8::from(due(&self.timers[0])) | u8::from(due(&self.timers[1])) << 1
     }
 
     pub fn period(&self) -> u32 {
@@ -322,7 +361,7 @@ impl Chip {
                 .iter()
                 .any(|v| v.reg[0] & 0x8000 != 0);
             return 0x80
-                | u8::from(self.enabled != 0 && self.pending != 0)
+                | u8::from(self.enabled != 0 && self.pending() != 0)
                 | (u8::from(wave_irq) << 1);
         }
         if port == 1 {
@@ -336,7 +375,7 @@ impl Chip {
                 self.pending &= !(1 << n);
                 self.timers[n].preset as u16
             }
-            0x43 | 0x4a => self.pending as u16,
+            0x43 | 0x4a => self.pending() as u16,
             0x4b => 0x80,
             0x4c => 1,
             0x00..=0x12 => self.voices[self.voice as usize].read(self.reg as usize),
@@ -853,6 +892,65 @@ mod tests {
         assert_eq!(sound.bus.chip.phase, 0);
         assert!(sound.pcm.is_empty());
         assert!(!sound.running);
+    }
+
+    /// A Z80 about to write the high half of a timer's period, OUT (C),A.
+    fn starting_a_timer() -> Sound {
+        let mut sound = Sound::new(Vec::new());
+        sound.bus.ram[..3].copy_from_slice(&[0xed, 0x79, 0x76]);
+        sound.control(0x5050);
+        sound.cpu.a = 9;
+        (sound.cpu.b, sound.cpu.c) = (0x80, 2);
+        sound.bus.chip.write(1, 0x40);
+        sound
+    }
+
+    #[test]
+    fn a_timer_starts_at_the_port_cycle_and_not_with_the_instruction() {
+        // Eight clocks of fetches come before the port cycle of OUT (C),A.
+        for clocks in 1..=12 {
+            let mut sound = starting_a_timer();
+            // One clock at a time, or all at once.
+            let mut whole = sound.clone();
+            for _ in 0..clocks {
+                sound.run(1);
+            }
+            whole.run(clocks);
+            for sound in [&sound, &whole] {
+                let timer = &sound.bus.chip.timers[0];
+                assert_eq!(timer.period != 0, clocks > 8, "{clocks}");
+                assert_eq!(timer.phase, clocks.saturating_sub(8) * 4, "{clocks}");
+            }
+        }
+        let mut sound = starting_a_timer();
+        sound.run(12);
+        assert_eq!((sound.cpu.total_cycles, sound.overrun), (12, 0));
+        // A new program can arrive between the fetch and the port cycle.
+        let mut sound = starting_a_timer();
+        sound.run(5);
+        sound.bus.ram[..2].fill(0);
+        sound.run(20);
+        assert_eq!(sound.bus.chip.timers[0].period, 0);
+        assert!(sound.cpu.halted && sound.overrun < 8);
+    }
+
+    #[test]
+    fn a_state_can_be_saved_between_the_fetch_and_the_port_cycle() {
+        let meta = crate::find_pgm_machine("pgm").unwrap();
+        let mut machine = crate::PgmMachine::new(meta, Default::default());
+        machine.bus.sound = starting_a_timer();
+        machine.bus.sound.run(5);
+        assert_eq!((machine.bus.sound.port, machine.bus.sound.overrun), (8, 3));
+        let saved = machine.encode().unwrap();
+        machine.bus.sound.run(100);
+        let expected = machine.encode().unwrap();
+        machine.restore(&saved).unwrap();
+        machine.bus.sound.run(100);
+        assert_eq!(machine.encode().unwrap(), expected);
+        assert_eq!(
+            machine.bus.sound.bus.chip.timers[0].phase,
+            (105 - 8) * 4 % 160
+        );
     }
 
     #[test]

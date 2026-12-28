@@ -1,4 +1,5 @@
--- Test-only peripheral probes. No program, cartridge, work RAM or MCU access.
+-- Test-only peripheral probes. No program, cartridge or MCU access. Runs through
+-- whole stages also copy the work RAM and hold one byte that keeps the ship alive.
 -- Use the native resolution in cabinet orientation.
 if _G.pgm_started then return end
 _G.pgm_started=true
@@ -12,6 +13,9 @@ local frames=tonumber(os.getenv("PGM_TRACE_FRAMES"))
 local stride=tonumber(os.getenv("PGM_TRACE_STRIDE"))
 local inputs=assert(os.getenv("PGM_TRACE_INPUT"))
 assert(#inputs==frames*3)
+local shield={}
+for n in os.getenv("PGM_TRACE_SHIELD"):gmatch("%d+") do shield[#shield+1]=tonumber(n) end
+local mix_every_line=os.getenv("PGM_TRACE_MIX")=="line"
 local ports=m.ioport.ports
 local switches={[17]=1,[7]=2,[60]=4,[61]=8,[62]=16,[63]=32,[50]=64,[49]=128,[47]=256,[48]=512}
 local fields={}
@@ -52,7 +56,7 @@ local function pulse(op,port,value)
         -- preserves it for every oscillator count (10 MHz > 8.4672 MHz).
         local tick=m.time:as_ticks(8467200)
         local pixel=(tick*10000000+8467199)//8467200
-        out:write(op,pack("<I4BB",pixel,port&3,value&255))
+        out:write(op,pack("<I8BB",pixel,port&3,value&255))
     end
 end
 -- Keep the pass-through handlers alive for the entire measurement.
@@ -76,7 +80,15 @@ local function region(address,size)
     out:write(bytes)
 end
 local function reg(offset) return main:read_u16(0xb00000+offset) end
-out:write("PGM-test-v2\n")
+out:write("PGM-test-v3\n")
+-- Reading the status port makes MAME mix up to the present and raise the
+-- interrupt of any voice that has ended. The read itself changes nothing.
+local function mix_each_line()
+    for n=225,263+223 do
+        emu.wait(scr:time_until_pos(n%264,1))
+        ioports:read_u8(0x8000)
+    end
+end
 local last=0
 for frame=1,frames do
     local keys=tonumber(inputs:sub(3*frame-2,3*frame),16)
@@ -89,6 +101,7 @@ for frame=1,frames do
         last=keys
     end
     -- Sprite DMA happens after the current image has been scanned out.
+    if mix_every_line then mix_each_line() end
     emu.wait(scr:time_until_pos(223,440))
     out:write("I",pack("<I2I2I2I2",ports[":P1P2"]:read()&65535,ports[":P3P4"]:read()&65535,
         ports[":Service"]:read()&65535,ports[":DSW"]:read()&65535))
@@ -104,9 +117,16 @@ for frame=1,frames do
     if ctrl&1~=0 then saved_zoom=pack("<"..string.rep("I2",32),table.unpack(zoom)) end
     emu.wait(scr:time_until_pos(224,1))
     if frame%stride==0 then
+        if shield[1] then
+            out:write("M")
+            region(0x800000,0x20000)
+        end
         local pixels=m.video:snapshot_pixels()
         assert(#pixels==448*224*4)
         out:write("P",pixels)
+    end
+    if shield[1] and frame>=shield[1] and main:read_u8(shield[2])<shield[4] then
+        main:write_u8(shield[2],shield[3])
     end
 end
 done=true
