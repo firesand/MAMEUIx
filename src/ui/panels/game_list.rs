@@ -1511,8 +1511,8 @@ impl GameList {
                 }
 
                 // Search filter
-                if !search_lower.is_empty()
-                    && !super::game_list_view::GameListView::matches_search_fallback(
+                search_lower.is_empty()
+                    || super::game_list_view::GameListView::matches_search_fallback(
                         game,
                         &filters.search_text,
                         &search_lower,
@@ -1521,11 +1521,6 @@ impl GameList {
                         compiled_regex.as_ref(),
                         fuzzy_matcher.as_ref(),
                     )
-                {
-                    return false;
-                }
-
-                true
             })
             .map(|(idx, _)| idx)
             .collect()

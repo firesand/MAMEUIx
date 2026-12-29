@@ -1415,8 +1415,8 @@ impl GameListView {
                 }
 
                 // Search filter
-                if !search_lower.is_empty()
-                    && !Self::matches_search_fallback(
+                search_lower.is_empty()
+                    || Self::matches_search_fallback(
                         game,
                         &filters.search_text,
                         &search_lower,
@@ -1425,11 +1425,6 @@ impl GameListView {
                         compiled_regex.as_ref(),
                         fuzzy_matcher.as_ref(),
                     )
-                {
-                    return false;
-                }
-
-                true
             })
             .map(|(idx, _)| idx)
             .collect()
