@@ -39,6 +39,7 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 - Three Advanced MAME Settings options now pass the names MAME accepts: `-exit_after_playback`, `-artwork_crop`, and `-filter` replace `-exit_after`, `-crop`, and `-bilinear`, which MAME rejected as unknown. The artwork crop and filter rows moved to the Artwork and Video Options pages.
 - A ROM check that breaks off now says so and leaves the games it never reached unmarked. It used to report completion and mark them as not found.
 - The tests pass in source archives without Git metadata, as distributions build them.
+- The Debian and RPM packages ask for `libxkbcommon-x11`, and the install guide names it. MAMEUIx stopped at once on an X11 desktop that lacked it.
 
 ## [0.1.8] - 2026-09-05
 

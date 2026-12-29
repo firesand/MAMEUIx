@@ -10,7 +10,7 @@ Vcs-Git: https://github.com/firesand/MAMEUIx.git
 
 Package: mameuix
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}, mame (>= 0.200), libx11-6, libxcb1, libxrandr2, libxinerama1, libxcursor1, libxi6, libxkbcommon0, libwayland-client0
+Depends: ${shlibs:Depends}, ${misc:Depends}, mame (>= 0.200), libx11-6, libxcb1, libxrandr2, libxinerama1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
 Description: Modern GUI frontend for MAME arcade emulator
  MAMEUIx is a modern, fast, and user-friendly graphical interface
  for the MAME arcade emulator. It provides an intuitive way to browse,

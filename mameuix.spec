@@ -27,6 +27,7 @@ Requires:       libXi
 Requires:       libXinerama
 Requires:       libXrandr
 Requires:       libxkbcommon
+Requires:       libxkbcommon-x11
 Requires:       wayland-libs
 
 %description
