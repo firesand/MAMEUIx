@@ -200,28 +200,46 @@ impl DirectoriesDialog {
         });
     }
 
-    // Helper function to render option item matching HTML style
-    fn render_option_item(
+    fn scroll_content<R>(
         ui: &mut egui::Ui,
-        name: &str,
-        description: &str,
-        content: impl FnOnce(&mut egui::Ui),
-    ) {
-        // Use a comfortable row height for label + description + controls
-        let row_height = 72.0;
+        height: f32,
+        content: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        egui::ScrollArea::vertical()
+            .id_salt(ui.id().with("steam_scroll"))
+            .auto_shrink([false, false])
+            .max_height(height.max(48.0))
+            .show(ui, content)
+            .inner
+    }
 
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), row_height),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                ui.label(egui::RichText::new(name).size(14.5).strong());
-                ui.label(SteamUi::subtitle(description));
-                ui.add_space(8.0);
-                content(ui);
-            },
-        );
-
-        ui.add_space(18.0);
+    fn compact_sidebar_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+        let width = ui.available_width().max(100.0);
+        let fill = if selected {
+            SteamUi::ACCENT_DARK
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let text_color = if selected {
+            egui::Color32::WHITE
+        } else {
+            SteamUi::TEXT_SECONDARY
+        };
+        ui.add_sized(
+            [width, 26.0],
+            egui::Button::new(
+                egui::RichText::new(label)
+                    .size(12.5)
+                    .strong()
+                    .color(text_color),
+            )
+            .fill(fill)
+            .stroke(if selected {
+                egui::Stroke::new(1.0_f32, SteamUi::ACCENT)
+            } else {
+                egui::Stroke::NONE
+            }),
+        )
     }
 
     /// Menampilkan dialog konfigurasi directories utama
@@ -244,15 +262,53 @@ impl DirectoriesDialog {
         let previous_style = (*ctx.style()).clone();
         SteamUi::apply(ctx);
 
-        egui::Window::new("Directories & Paths")
-            .default_size([980.0, 760.0])
-            .min_size([860.0, 620.0])
+        let screen_rect = ctx.screen_rect();
+        let avail_rect = ctx.available_rect();
+        // Keep modal dialog within full screen horizontally (covering side panels like
+        // Legacy left/right panes without breaking 1200x800 coordinates) while staying
+        // strictly between top and bottom chrome bars vertically.
+        let dialog_bounds = egui::Rect::from_x_y_ranges(
+            screen_rect.x_range(),
+            avail_rect.top().max(screen_rect.top())..=avail_rect.bottom().min(screen_rect.bottom()),
+        );
+        let tight_width = dialog_bounds.width() <= 1000.0;
+        let tight_height = dialog_bounds.height() <= 540.0;
+        let max_win_width = (dialog_bounds.width() - 32.0).max(320.0);
+        let height_margin = if tight_height { 48.0 } else { 96.0 };
+        let max_win_height = (dialog_bounds.height() - height_margin).max(220.0);
+        let default_win_width = 980.0_f32.min(max_win_width);
+        let default_win_height = 760.0_f32.min(max_win_height);
+        let min_win_width = if tight_width {
+            max_win_width
+        } else {
+            860.0_f32.min(max_win_width)
+        };
+        let min_win_height = if tight_height {
+            max_win_height.min(360.0)
+        } else {
+            560.0_f32.min(max_win_height)
+        };
+
+        let mut window = egui::Window::new("Directories & Paths")
+            .default_size([default_win_width, default_win_height])
+            .min_size([min_win_width, min_win_height])
+            .max_height(max_win_height)
             .frame(SteamUi::window_frame())
             .resizable(true)
-            .open(open)
-            .show(ctx, |ui| {
-                let body_height =
-                    (ui.available_height() - SteamUi::FOOTER_HEIGHT).max(460.0);
+            .open(open);
+        if tight_width || tight_height {
+            window = window.constrain_to(dialog_bounds).max_width(max_win_width);
+        }
+        window.show(ctx, |ui| {
+                let show_dirty_notice = Self::relevant_settings_changed(original, draft)
+                    || Self::owned_settings_changed(original, draft)
+                    || self.dirty;
+                let footer_reserve = if tight_width || tight_height {
+                    SteamUi::FOOTER_HEIGHT + 24.0 + if show_dirty_notice { 62.0 } else { 0.0 }
+                } else {
+                    SteamUi::FOOTER_HEIGHT + 16.0 + if show_dirty_notice { 42.0 } else { 0.0 }
+                };
+                let body_height = (ui.available_height() - footer_reserve).max(96.0);
 
                 // Tab state
                 let mut selected_tab = ui.data_mut(|d| d.get_temp::<usize>(ui.id()).unwrap_or(0));
@@ -261,9 +317,13 @@ impl DirectoriesDialog {
                     egui::vec2(ui.available_width(), body_height),
                     egui::Layout::left_to_right(egui::Align::TOP),
                     |ui| {
-                        SteamUi::sidebar_column(ui, 236.0, body_height, |ui| {
+                        let sidebar_width = if tight_width { 172.0 } else { 236.0 };
+                        SteamUi::sidebar_column(ui, sidebar_width, body_height, |ui| {
+                            if tight_height {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                            }
                             ui.label(SteamUi::section_title("Sections"));
-                            ui.add_space(10.0);
+                            ui.add_space(if tight_height { 4.0 } else { 10.0 });
 
                             let categories = [
                                 ("MAME Paths", 0),
@@ -273,19 +333,32 @@ impl DirectoriesDialog {
                                 ("Internal Folders", 4),
                             ];
 
-                            for (label, idx) in categories {
-                                if SteamUi::sidebar_button(ui, label, selected_tab == idx).clicked()
-                                {
-                                    selected_tab = idx;
-                                }
-                                ui.add_space(6.0);
-                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt("directories_sidebar_scroll")
+                                .max_height(ui.available_height())
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (label, idx) in categories {
+                                        let resp = if tight_height {
+                                            Self::compact_sidebar_button(
+                                                ui,
+                                                label,
+                                                selected_tab == idx,
+                                            )
+                                        } else {
+                                            SteamUi::sidebar_button(ui, label, selected_tab == idx)
+                                        };
+                                        if resp.clicked() {
+                                            selected_tab = idx;
+                                        }
+                                        ui.add_space(if tight_height { 2.0 } else { 6.0 });
+                                    }
+                                });
                         });
 
                         ui.add_space(SteamUi::COLUMN_GAP);
 
                         SteamUi::content_column(ui, body_height, |ui| {
-                            let scroll_height = ui.available_height();
                             match selected_tab {
                                 0 => {
                                     SteamUi::page_header(
@@ -293,7 +366,8 @@ impl DirectoriesDialog {
                                         "MAME Paths",
                                         "Configure MAME executable and ROM directories",
                                     );
-                                    SteamUi::scroll_content(ui, scroll_height, |ui| {
+                                    let scroll_height = ui.available_height();
+                                    Self::scroll_content(ui, scroll_height, |ui| {
                                         Self::render_option_group(
                                             ui,
                                             Some("MAME Executables"),
@@ -307,6 +381,7 @@ impl DirectoriesDialog {
                                                     &mut draft.mame_executables,
                                                     executable_origins,
                                                     "mame_exe",
+                                                    tight_width,
                                                 ) {
                                                     edited_this_frame = true;
                                                 }
@@ -327,6 +402,7 @@ impl DirectoriesDialog {
                                                     "roms",
                                                     &last_directories_snapshot,
                                                     &mut directory_updates,
+                                                    tight_width,
                                                 ) {
                                                     edited_this_frame = true;
                                                 }
@@ -340,7 +416,8 @@ impl DirectoriesDialog {
                                         "Software Lists",
                                         "Configure MAME software-list definitions and media paths",
                                     );
-                                    SteamUi::scroll_content(ui, scroll_height, |ui| {
+                                    let scroll_height = ui.available_height();
+                                    Self::scroll_content(ui, scroll_height, |ui| {
                                         Self::render_option_group(
                                             ui,
                                             Some("Software-list Database"),
@@ -357,6 +434,7 @@ impl DirectoriesDialog {
                                                     &last_directories_snapshot,
                                                     CATEGORY_SOFTWARE_LISTS,
                                                     &mut directory_updates,
+                                                    tight_width,
                                                 ) {
                                                     edited_this_frame = true;
                                                 }
@@ -379,6 +457,7 @@ impl DirectoriesDialog {
                                                     "software_roms",
                                                     &last_directories_snapshot,
                                                     &mut directory_updates,
+                                                    tight_width,
                                                 ) {
                                                     edited_this_frame = true;
                                                 }
@@ -403,6 +482,7 @@ impl DirectoriesDialog {
                                                     &last_directories_snapshot,
                                                     CATEGORY_SOFTWARE_LISTS,
                                                     &mut directory_updates,
+                                                    tight_width,
                                                 ) {
                                                     edited_this_frame = true;
                                                 }
@@ -416,7 +496,8 @@ impl DirectoriesDialog {
                                         "Support Files",
                                         "Artwork, cheats, icons, and other MAME support files",
                                     );
-                                    SteamUi::scroll_content(ui, scroll_height, |ui| {
+                                    let scroll_height = ui.available_height();
+                                    Self::scroll_content(ui, scroll_height, |ui| {
                                         if Self::optional_path_field(
                                             ui,
                                             "Artwork",
@@ -425,6 +506,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_ARTWORK,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -437,6 +519,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_ARTWORK,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -449,6 +532,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_ARTWORK,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -461,6 +545,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_ARTWORK,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -473,6 +558,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_ARTWORK,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -485,6 +571,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_ARTWORK,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -497,6 +584,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_SUPPORT_FILES,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -509,6 +597,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_ARTWORK,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -520,7 +609,8 @@ impl DirectoriesDialog {
                                         "INI & DAT Files",
                                         "Category, history, and other MAME data files",
                                     );
-                                    SteamUi::scroll_content(ui, scroll_height, |ui| {
+                                    let scroll_height = ui.available_height();
+                                    Self::scroll_content(ui, scroll_height, |ui| {
                                         ui.push_id("catver_section", |ui| {
                                             ui.label(
                                                 egui::RichText::new("Category Support").size(16.0).strong(),
@@ -538,6 +628,7 @@ impl DirectoriesDialog {
                                                 &last_directories_snapshot,
                                                 CATEGORY_DAT_FILES,
                                                 &mut directory_updates,
+                                                tight_width,
                                             ) {
                                                 edited_this_frame = true;
                                             }
@@ -554,6 +645,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_DAT_FILES,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -567,6 +659,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_DAT_FILES,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -580,6 +673,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_DAT_FILES,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -593,6 +687,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_DAT_FILES,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -606,6 +701,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_DAT_FILES,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -617,7 +713,8 @@ impl DirectoriesDialog {
                                         "Internal Folders",
                                         "MAME folders for config, saves, and other runtime data",
                                     );
-                                    SteamUi::scroll_content(ui, scroll_height, |ui| {
+                                    let scroll_height = ui.available_height();
+                                    Self::scroll_content(ui, scroll_height, |ui| {
                                         ui.colored_label(
                                             SteamUi::WARNING,
                                             "These folders override MAME defaults for configuration, high scores, save states, etc.",
@@ -631,6 +728,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_INTERNAL_FOLDERS,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -643,6 +741,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_INTERNAL_FOLDERS,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -655,6 +754,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_INTERNAL_FOLDERS,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -667,6 +767,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_INTERNAL_FOLDERS,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -679,6 +780,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_INTERNAL_FOLDERS,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -691,6 +793,7 @@ impl DirectoriesDialog {
                                             &last_directories_snapshot,
                                             CATEGORY_INTERNAL_FOLDERS,
                                             &mut directory_updates,
+                                            tight_width,
                                         ) {
                                             edited_this_frame = true;
                                         }
@@ -708,26 +811,42 @@ impl DirectoriesDialog {
                 ui.separator();
 
                 // Dialog buttons at bottom
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("OK").clicked() {
-                        close_action = Some(CloseAction::Commit);
-                    }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 32.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui.button("OK").clicked() {
+                            close_action = Some(CloseAction::Commit);
+                        }
 
-                    if ui.button("Cancel").clicked() {
-                        close_action = Some(CloseAction::Discard);
-                    }
-                });
+                        if ui.button("Cancel").clicked() {
+                            close_action = Some(CloseAction::Discard);
+                        }
+                    },
+                );
 
                 // Tampilkan catatan jika ada perubahan
                 if Self::relevant_settings_changed(original, draft) {
                     ui.separator();
-                    ui.colored_label(SteamUi::WARNING,
-                                     "Changes detected - games will be reloaded when you click OK");
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Changes detected - games will be reloaded when you click OK",
+                            )
+                            .color(SteamUi::WARNING),
+                        )
+                        .wrap(),
+                    );
                 } else if Self::owned_settings_changed(original, draft) || edited_this_frame {
                     ui.separator();
-                    ui.colored_label(
-                        SteamUi::WARNING,
-                        "Changes detected - settings will be saved when you click OK",
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Changes detected - settings will be saved when you click OK",
+                            )
+                            .color(SteamUi::WARNING),
+                        )
+                        .wrap(),
                     );
                 }
             });
@@ -738,6 +857,9 @@ impl DirectoriesDialog {
         let reload_required = Self::relevant_settings_changed(original, draft);
         let dirty = Self::owned_settings_changed(original, draft);
         self.dirty = dirty;
+        if edited_this_frame {
+            ctx.request_repaint();
+        }
 
         if close_action.is_some() {
             *open = false;
@@ -773,6 +895,7 @@ impl DirectoriesDialog {
         executables: &mut Vec<MameExecutable>,
         executable_origins: &mut Vec<Option<usize>>,
         _id: &str,
+        compact_width: bool,
     ) -> bool {
         let mut modified = false;
 
@@ -790,7 +913,22 @@ impl DirectoriesDialog {
                         // Field nama
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Name:").size(15.0));
-                            if ui.text_edit_singleline(&mut exe.name).changed() {
+                            let clamp_to_available =
+                                compact_width || ui.ctx().screen_rect().width() < 1100.0;
+                            let name_width = if clamp_to_available {
+                                (ui.available_width() - 20.0)
+                                    .clamp(60.0, 280.0)
+                                    .min(ui.available_width().max(40.0))
+                            } else {
+                                ui.style().spacing.text_edit_width
+                            };
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut exe.name)
+                                        .desired_width(name_width),
+                                )
+                                .changed()
+                            {
                                 modified = true;
                             }
                         });
@@ -799,10 +937,19 @@ impl DirectoriesDialog {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Path:").size(15.0));
                             let path_exists = std::path::Path::new(&exe.path).exists();
+                            let clamp_to_available =
+                                compact_width || ui.ctx().screen_rect().width() < 1100.0;
+                            let path_width = if clamp_to_available {
+                                (ui.available_width() - 210.0)
+                                    .clamp(60.0, 350.0)
+                                    .min(ui.available_width().max(40.0))
+                            } else {
+                                350.0
+                            };
 
                             let response = ui.add(
                                 egui::TextEdit::singleline(&mut exe.path)
-                                    .desired_width(350.0)
+                                    .desired_width(path_width)
                                     .text_color(if path_exists {
                                         ui.style().visuals.text_color()
                                     } else {
@@ -942,6 +1089,7 @@ impl DirectoriesDialog {
         id: &str,
         last_directories: &std::collections::HashMap<String, PathBuf>,
         updates: &mut DirectoryUpdates,
+        compact_width: bool,
     ) -> bool {
         let mut modified = false;
         let scroll_id = format!("path_scroll_{}", id);
@@ -963,11 +1111,20 @@ impl DirectoriesDialog {
 
                         // Simpan apakah path kosong sebelum edit
                         let was_empty = path_str.is_empty();
+                        let clamp_to_available =
+                            compact_width || ui.ctx().screen_rect().width() < 1100.0;
+                        let desired_width = if clamp_to_available {
+                            (ui.available_width() - 265.0)
+                                .clamp(60.0, 400.0)
+                                .min(ui.available_width().max(40.0))
+                        } else {
+                            400.0
+                        };
 
                         // Field path yang bisa diedit
                         let response = ui.add(
                             egui::TextEdit::singleline(&mut path_str)
-                                .desired_width(400.0)
+                                .desired_width(desired_width)
                                 .text_color(if path_exists {
                                     ui.style().visuals.text_color()
                                 } else {
@@ -1075,6 +1232,7 @@ impl DirectoriesDialog {
     }
 
     /// Handle optional single path field - returns true if modified
+    #[allow(clippy::too_many_arguments)]
     fn optional_path_field(
         ui: &mut egui::Ui,
         label: &str,
@@ -1083,6 +1241,7 @@ impl DirectoriesDialog {
         last_directories: &std::collections::HashMap<String, PathBuf>,
         category: &str,
         updates: &mut DirectoryUpdates,
+        compact_width: bool,
     ) -> bool {
         let mut modified = false;
 
@@ -1107,11 +1266,20 @@ impl DirectoriesDialog {
                 } else {
                     egui::Color32::RED
                 };
+                let clamp_to_available = compact_width || ui.ctx().screen_rect().width() < 1100.0;
+                let desired_width = if clamp_to_available {
+                    let trailing_reserve = if path.is_some() { 260.0 } else { 115.0 };
+                    (ui.available_width() - trailing_reserve)
+                        .clamp(60.0, 450.0)
+                        .min(ui.available_width().max(40.0))
+                } else {
+                    450.0
+                };
 
                 // Field path yang bisa diedit
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut path_str)
-                        .desired_width(450.0)
+                        .desired_width(desired_width)
                         .text_color(text_color),
                 );
 
@@ -1163,6 +1331,7 @@ impl DirectoriesDialog {
     }
 
     /// Handle optional single file field - returns true if modified
+    #[allow(clippy::too_many_arguments)]
     fn optional_file_field(
         ui: &mut egui::Ui,
         label: &str,
@@ -1172,6 +1341,7 @@ impl DirectoriesDialog {
         last_directories: &std::collections::HashMap<String, PathBuf>,
         category: &str,
         updates: &mut DirectoryUpdates,
+        compact_width: bool,
     ) -> bool {
         let mut modified = false;
 
@@ -1196,11 +1366,20 @@ impl DirectoriesDialog {
                 } else {
                     egui::Color32::RED
                 };
+                let clamp_to_available = compact_width || ui.ctx().screen_rect().width() < 1100.0;
+                let desired_width = if clamp_to_available {
+                    let trailing_reserve = if path.is_some() { 260.0 } else { 115.0 };
+                    (ui.available_width() - trailing_reserve)
+                        .clamp(60.0, 450.0)
+                        .min(ui.available_width().max(40.0))
+                } else {
+                    450.0
+                };
 
                 // Field path yang bisa diedit
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut path_str)
-                        .desired_width(450.0)
+                        .desired_width(desired_width)
                         .text_color(text_color),
                 );
 
@@ -1432,5 +1611,440 @@ mod tests {
         assert!(dialog.draft.is_none());
         assert!(!dialog.dirty);
         assert!(config.rom_paths.is_empty());
+    }
+
+    fn find_text_rect_in_shape(
+        shape: &egui::epaint::Shape,
+        predicate: &dyn Fn(&str) -> bool,
+    ) -> Option<egui::Rect> {
+        match shape {
+            egui::epaint::Shape::Text(t) if predicate(t.galley.text()) => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            egui::epaint::Shape::Vec(children) => children
+                .iter()
+                .find_map(|c| find_text_rect_in_shape(c, predicate)),
+            _ => None,
+        }
+    }
+
+    fn find_text_rect(
+        output: &egui::FullOutput,
+        predicate: &dyn Fn(&str) -> bool,
+    ) -> Option<egui::Rect> {
+        output
+            .shapes
+            .iter()
+            .find_map(|c| find_text_rect_in_shape(&c.shape, predicate))
+    }
+
+    fn find_text_rect_with_clip(
+        output: &egui::FullOutput,
+        predicate: &dyn Fn(&str) -> bool,
+    ) -> Option<(egui::Rect, egui::Rect)> {
+        output
+            .shapes
+            .iter()
+            .find_map(|c| find_text_rect_in_shape(&c.shape, predicate).map(|r| (r, c.clip_rect)))
+    }
+
+    #[test]
+    fn directories_footer_and_dirty_notice_fit_inside_1280x720_and_1200x800_with_legacy_chrome() {
+        for (vw, vh) in [(1280.0_f32, 720.0_f32), (1200.0_f32, 800.0_f32)] {
+            let ctx = egui::Context::default();
+            let mut config = AppConfig::default();
+            let mut dialog = DirectoriesDialog::new();
+            let mut open = true;
+
+            let run_step = |ctx: &egui::Context,
+                            dialog: &mut DirectoriesDialog,
+                            config: &mut AppConfig,
+                            open: &mut bool,
+                            events: Vec<egui::Event>|
+             -> (egui::FullOutput, bool) {
+                let mut changed = false;
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(vw, vh),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::TopBottomPanel::top("test_menu_toolbar")
+                            .exact_height(74.0)
+                            .show(ctx, |_| {});
+                        egui::SidePanel::left("test_left")
+                            .exact_width(280.0)
+                            .show(ctx, |_| {});
+                        egui::SidePanel::right("test_right")
+                            .exact_width(350.0)
+                            .show(ctx, |_| {});
+                        egui::TopBottomPanel::bottom("test_status")
+                            .exact_height(40.0)
+                            .show(ctx, |_| {});
+                        changed = dialog.show(ctx, config, open);
+                    },
+                );
+                (out, changed)
+            };
+
+            let (mut out, _) = run_step(&ctx, &mut dialog, &mut config, &mut open, Vec::new());
+            for _ in 0..2 {
+                (out, _) = run_step(&ctx, &mut dialog, &mut config, &mut open, Vec::new());
+            }
+
+            // Switch to "INI & DAT Files" tab.
+            let ini_tab = find_text_rect(&out, &|s| s == "INI & DAT Files")
+                .expect("INI & DAT Files tab must be rendered")
+                .center();
+            let _ = run_step(
+                &ctx,
+                &mut dialog,
+                &mut config,
+                &mut open,
+                vec![
+                    egui::Event::PointerMoved(ini_tab),
+                    egui::Event::PointerButton {
+                        pos: ini_tab,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: ini_tab,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            for _ in 0..2 {
+                (out, _) = run_step(&ctx, &mut dialog, &mut config, &mut open, Vec::new());
+            }
+
+            let workspace_bottom = vh - 40.0;
+            for label in ["OK", "Cancel"] {
+                let rect = find_text_rect(&out, &|s| s == label).unwrap_or_else(|| {
+                    panic!("clean footer button '{label}' must be rendered at {vw}x{vh}")
+                });
+                assert!(
+                    rect.top() > 74.0 && rect.bottom() < workspace_bottom,
+                    "clean footer button '{label}' ({rect:?}) overflows {vw}x{vh} legacy workspace (74..{workspace_bottom})"
+                );
+            }
+
+            // Click into the "Catver INI" TextEdit (just below the "Game category information (catver.ini or category.ini)" subtitle)
+            // and type a path so "Changes detected" banner appears in the footer.
+            let catver_sub = find_text_rect(&out, &|s| {
+                s == "Game category information (catver.ini or category.ini)"
+            })
+            .expect("Catver INI subtitle must be rendered");
+            let text_pos = egui::pos2(catver_sub.left() + 40.0, catver_sub.bottom() + 20.0);
+            let _ = run_step(
+                &ctx,
+                &mut dialog,
+                &mut config,
+                &mut open,
+                vec![
+                    egui::Event::PointerMoved(text_pos),
+                    egui::Event::PointerButton {
+                        pos: text_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: text_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Text("/tmp/catver.ini".to_string()),
+                ],
+            );
+            for _ in 0..2 {
+                (out, _) = run_step(&ctx, &mut dialog, &mut config, &mut open, Vec::new());
+            }
+
+            let debug_rects: Vec<_> = [
+                "INI & DAT Files",
+                "OK",
+                "Cancel",
+                "Changes detected - games will be reloaded when you click OK",
+            ]
+            .into_iter()
+            .map(|label| {
+                let rect = find_text_rect(&out, &|s| s == label)
+                    .unwrap_or_else(|| panic!("control '{label}' must be rendered at {vw}x{vh}"));
+                (label, rect)
+            })
+            .collect();
+            for &(label, rect) in &debug_rects {
+                assert!(
+                    rect.top() > 74.0 && rect.bottom() < workspace_bottom,
+                    "control '{label}' ({rect:?}) overflows {vw}x{vh} legacy workspace (74..{workspace_bottom}); all={debug_rects:?}"
+                );
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= vw,
+                    "control '{label}' ({rect:?}) overflows {vw}x{vh} horizontally; all={debug_rects:?}"
+                );
+            }
+
+            // Clicking OK commits the change and closes the dialog.
+            let ok_pos = find_text_rect(&out, &|s| s == "OK")
+                .expect("OK button must be rendered")
+                .center();
+            let (_, changed) = run_step(
+                &ctx,
+                &mut dialog,
+                &mut config,
+                &mut open,
+                vec![
+                    egui::Event::PointerMoved(ok_pos),
+                    egui::Event::PointerButton {
+                        pos: ok_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: ok_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert!(!open, "OK must close DirectoriesDialog at {vw}x{vh}");
+            assert!(changed, "OK must report reload required at {vw}x{vh}");
+            assert_eq!(
+                config.catver_ini_path,
+                Some(PathBuf::from("/tmp/catver.ini"))
+            );
+        }
+    }
+
+    #[test]
+    fn directories_all_tabs_fit_viewports_clean_and_dirty() {
+        let tabs = [
+            "MAME Paths",
+            "Software Lists",
+            "Support Files",
+            "INI & DAT Files",
+            "Internal Folders",
+        ];
+
+        for (vw, vh) in [
+            (1280.0_f32, 720.0_f32),
+            (1200.0_f32, 800.0_f32),
+            (1024.0_f32, 700.0_f32),
+            (1024.0_f32, 655.0_f32),
+            (1024.0_f32, 600.0_f32),
+            (1000.0_f32, 655.0_f32),
+            (1000.0_f32, 600.0_f32),
+            (980.0_f32, 600.0_f32),
+            (960.0_f32, 655.0_f32),
+            (950.0_f32, 600.0_f32),
+            (901.0_f32, 655.0_f32),
+            (901.0_f32, 600.0_f32),
+            (900.0_f32, 600.0_f32),
+            (800.0_f32, 600.0_f32),
+            (800.0_f32, 580.0_f32),
+            (720.0_f32, 540.0_f32),
+        ] {
+            for side_panels in [true, false] {
+                for populated in [false, true] {
+                    for dirty in [false, true] {
+                        let ctx = egui::Context::default();
+                        let mut config = AppConfig::default();
+                        if populated {
+                            config.mame_executables.push(executable("/mock/mame"));
+                            config.rom_paths.push(PathBuf::from("/mock/roms"));
+                            config.hash_path = Some(PathBuf::from("/mock/hash"));
+                            config
+                                .software_rom_paths
+                                .push(PathBuf::from("/mock/software_roms"));
+                            config.sw_path = Some(PathBuf::from("/mock/sw"));
+                            config.artwork_path = Some(PathBuf::from("/mock/artwork"));
+                            config.snap_path = Some(PathBuf::from("/mock/snap"));
+                            config.catver_ini_path = Some(PathBuf::from("/mock/catver.ini"));
+                            config.history_path = Some(PathBuf::from("/mock/history.xml"));
+                            config.cfg_path = Some(PathBuf::from("/mock/cfg"));
+                        }
+                        let mut dialog = DirectoriesDialog::new();
+                        dialog.begin_session(&config);
+                        if dirty && let Some(draft) = dialog.draft.as_mut() {
+                            draft.catver_ini_path = Some(PathBuf::from("/mock/catver_edited.ini"));
+                            draft.mame_executables.push(executable("/mock/mame_new"));
+                        }
+                        let mut open = true;
+
+                        let run_step = |ctx: &egui::Context,
+                                        dialog: &mut DirectoriesDialog,
+                                        config: &mut AppConfig,
+                                        open: &mut bool,
+                                        events: Vec<egui::Event>|
+                         -> (egui::FullOutput, bool) {
+                            let mut changed = false;
+                            let out = ctx.run(
+                                egui::RawInput {
+                                    screen_rect: Some(egui::Rect::from_min_size(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::vec2(vw, vh),
+                                    )),
+                                    events,
+                                    ..Default::default()
+                                },
+                                |ctx| {
+                                    egui::TopBottomPanel::top("test_menu_toolbar")
+                                        .exact_height(74.0)
+                                        .show(ctx, |_| {});
+                                    if side_panels {
+                                        egui::SidePanel::left("test_left")
+                                            .exact_width(280.0)
+                                            .show(ctx, |_| {});
+                                        egui::SidePanel::right("test_right")
+                                            .exact_width(350.0)
+                                            .show(ctx, |_| {});
+                                    }
+                                    egui::TopBottomPanel::bottom("test_status")
+                                        .exact_height(40.0)
+                                        .show(ctx, |_| {});
+                                    changed = dialog.show(ctx, config, open);
+                                },
+                            );
+                            (out, changed)
+                        };
+
+                        let (mut out, _) =
+                            run_step(&ctx, &mut dialog, &mut config, &mut open, Vec::new());
+                        for _ in 0..2 {
+                            (out, _) =
+                                run_step(&ctx, &mut dialog, &mut config, &mut open, Vec::new());
+                        }
+
+                        let workspace_bottom = vh - 40.0;
+                        for tab_label in tabs {
+                            let tab_pos = find_text_rect(&out, &|s| s == tab_label)
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "sidebar tab '{tab_label}' must be rendered at {vw}x{vh} (side_panels={side_panels}, populated={populated}, dirty={dirty})"
+                                    )
+                                })
+                                .center();
+                            let _ = run_step(
+                                &ctx,
+                                &mut dialog,
+                                &mut config,
+                                &mut open,
+                                vec![
+                                    egui::Event::PointerMoved(tab_pos),
+                                    egui::Event::PointerButton {
+                                        pos: tab_pos,
+                                        button: egui::PointerButton::Primary,
+                                        pressed: true,
+                                        modifiers: egui::Modifiers::NONE,
+                                    },
+                                    egui::Event::PointerButton {
+                                        pos: tab_pos,
+                                        button: egui::PointerButton::Primary,
+                                        pressed: false,
+                                        modifiers: egui::Modifiers::NONE,
+                                    },
+                                ],
+                            );
+                            for _ in 0..2 {
+                                (out, _) =
+                                    run_step(&ctx, &mut dialog, &mut config, &mut open, Vec::new());
+                            }
+
+                            for label in ["OK", "Cancel"] {
+                                let (rect, clip_rect) = find_text_rect_with_clip(&out, &|s| s == label)
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "button '{label}' must be rendered on tab '{tab_label}' at {vw}x{vh} (side_panels={side_panels}, populated={populated}, dirty={dirty})"
+                                        )
+                                    });
+                                assert!(
+                                    rect.top() >= 74.0 && rect.bottom() <= workspace_bottom,
+                                    "button '{label}' ({rect:?}) overflows vertically on tab '{tab_label}' at {vw}x{vh} (74..{workspace_bottom}, side_panels={side_panels}, populated={populated}, dirty={dirty})"
+                                );
+                                assert!(
+                                    rect.left() >= 0.0 && rect.right() <= vw,
+                                    "button '{label}' ({rect:?}) overflows horizontally on tab '{tab_label}' at {vw}x{vh} (0..{vw}, side_panels={side_panels}, populated={populated}, dirty={dirty})"
+                                );
+                                assert!(
+                                    rect.left() >= clip_rect.left() - 0.5
+                                        && rect.right() <= clip_rect.right() + 0.5
+                                        && rect.top() >= clip_rect.top() - 0.5
+                                        && rect.bottom() <= clip_rect.bottom() + 0.5,
+                                    "button '{label}' ({rect:?}) clipped by {clip_rect:?} on tab '{tab_label}' at {vw}x{vh} (side_panels={side_panels}, populated={populated}, dirty={dirty})"
+                                );
+                            }
+
+                            if dirty {
+                                let notice =
+                                    "Changes detected - games will be reloaded when you click OK";
+                                let rect = find_text_rect(&out, &|s| s == notice).unwrap_or_else(|| {
+                                    panic!(
+                                        "dirty notice must be rendered on tab '{tab_label}' at {vw}x{vh} (side_panels={side_panels}, populated={populated})"
+                                    )
+                                });
+                                assert!(
+                                    rect.top() >= 74.0 && rect.bottom() <= workspace_bottom,
+                                    "dirty notice ({rect:?}) overflows vertically on tab '{tab_label}' at {vw}x{vh} (74..{workspace_bottom}, side_panels={side_panels}, populated={populated})"
+                                );
+                                assert!(
+                                    rect.left() >= 0.0 && rect.right() <= vw,
+                                    "dirty notice ({rect:?}) overflows horizontally on tab '{tab_label}' at {vw}x{vh} (0..{vw}, side_panels={side_panels}, populated={populated})"
+                                );
+                            }
+                        }
+
+                        if dirty {
+                            let ok_pos = find_text_rect(&out, &|s| s == "OK")
+                                .expect("OK button must be rendered for commit")
+                                .center();
+                            let (_, changed) = run_step(
+                                &ctx,
+                                &mut dialog,
+                                &mut config,
+                                &mut open,
+                                vec![
+                                    egui::Event::PointerMoved(ok_pos),
+                                    egui::Event::PointerButton {
+                                        pos: ok_pos,
+                                        button: egui::PointerButton::Primary,
+                                        pressed: true,
+                                        modifiers: egui::Modifiers::NONE,
+                                    },
+                                    egui::Event::PointerButton {
+                                        pos: ok_pos,
+                                        button: egui::PointerButton::Primary,
+                                        pressed: false,
+                                        modifiers: egui::Modifiers::NONE,
+                                    },
+                                ],
+                            );
+                            assert!(
+                                !open,
+                                "OK click must close dialog at {vw}x{vh} (side_panels={side_panels}, populated={populated})"
+                            );
+                            assert!(
+                                changed,
+                                "OK click must report reload at {vw}x{vh} (side_panels={side_panels}, populated={populated})"
+                            );
+                            assert_eq!(
+                                config.catver_ini_path,
+                                Some(PathBuf::from("/mock/catver_edited.ini"))
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

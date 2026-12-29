@@ -1,0 +1,5 @@
+[package]
+name = "rmame-m68k"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust Motorola MC68000 CPU emulator for CPS-1, CPS-2, and Neo Geo"

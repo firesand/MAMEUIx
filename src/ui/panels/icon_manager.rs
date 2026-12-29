@@ -1,6 +1,6 @@
 // src/ui/icon_manager.rs
 // Icon management module - handles loading, caching, and displaying game icons
-// THREAD POOL VERSION: Uses rayon thread pool for parallel icon loading
+// THREAD POOL VERSION: Uses rayon thread pool for parallel non-blocking icon loading
 
 use super::icon_performance_monitor::IconPerformanceMonitor;
 use crate::models::{AppConfig, IconInfo};
@@ -11,11 +11,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+/// No icon file is larger than this. Reading one is given up.
+pub const MAX_ICON_BYTES: usize = 16 * 1024 * 1024;
+
 // Icon loading result from background thread
 #[derive(Debug)]
 pub struct IconLoadResult {
-    generation: u64,
     rom_name: String,
+    generation: u64,
     icon_data: Option<Vec<u8>>,
     width: u32,
     height: u32,
@@ -30,7 +33,10 @@ pub struct IconManager {
 
     // Thread pool based loading
     pub icon_load_queue: Arc<Mutex<VecDeque<String>>>,
+    /// Metadata ONLY for loaded icons currently stored in `rom_icons`
     pub icon_info: HashMap<String, IconInfo>,
+    /// ROM names known to have no available icon (never retried, never pollute LRU)
+    pub missing_icons: HashSet<String>,
     pub last_icon_cleanup: Instant,
 
     // Thread pool results
@@ -45,12 +51,16 @@ pub struct IconManager {
     // Thread pool state
     pub thread_pool_initialized: bool,
     thread_pool: Option<rayon::ThreadPool>,
+
+    // Async state tracking
+    /// Icons being read, with the generation they were asked for in.
     in_flight: HashSet<(u64, String)>,
     generation: u64,
+    /// The icons folder and icon size that the cache was filled with.
     load_settings: Option<(Option<PathBuf>, u32)>,
-    // Where the icons are: `<game>.ico` files in a folder, or the `icons.zip`
-    // of the MAME EXTRAs. Shared by the loading threads, which open the pack
-    // once.
+    /// Where the icons are: `<game>.ico` files in a folder, or the `icons.zip`
+    /// of the MAME EXTRAs. Shared by the loading threads, which open the pack
+    /// once.
     icon_source: Option<Arc<PackedFolder>>,
 
     // Performance monitoring
@@ -66,12 +76,16 @@ impl IconManager {
             default_icon_texture: None,
             icon_load_queue: Arc::new(Mutex::new(VecDeque::new())),
             icon_info: HashMap::new(),
+            missing_icons: HashSet::new(),
             last_icon_cleanup: Instant::now(),
             icon_results_rx: Some(rx),
             icon_results_tx: Some(tx),
             max_cached_icons: config.max_cached_icons,
-            icon_lifetime: 300,                           // 5 minutes default
-            max_concurrent_loads: num_cpus::get().min(8), // Use CPU cores, max 8
+            icon_lifetime: 300, // 5 minutes default
+            max_concurrent_loads: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8), // Use CPU cores, max 8
             thread_pool_initialized: false,
             thread_pool: None,
             in_flight: HashSet::new(),
@@ -84,7 +98,8 @@ impl IconManager {
 
     /// Initialize the default icon texture
     pub fn init_default_icon(&mut self, ctx: &egui::Context, icon_size: u32) {
-        let size = icon_size as usize;
+        let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
+        let size = icon_size.clamp(1, max_side) as usize;
         let pixels = vec![80u8; size * size * 4];
 
         let color_image = egui::ColorImage::from_rgba_unmultiplied([size, size], &pixels);
@@ -97,10 +112,8 @@ impl IconManager {
     pub fn queue_icon_load(&mut self, rom_name: String, enable_lazy_icons: bool) {
         if enable_lazy_icons
             && !self.rom_icons.contains_key(&rom_name)
-            && !self.icon_info.contains_key(&rom_name)
-            && !self
-                .in_flight
-                .contains(&(self.generation, rom_name.clone()))
+            && !self.missing_icons.contains(&rom_name)
+            && !self.is_in_flight(&rom_name)
         {
             // Check if already in queue
             if let Ok(mut queue) = self.icon_load_queue.lock()
@@ -111,36 +124,58 @@ impl IconManager {
         }
     }
 
-    /// Whether loading this icon was tried and it does not exist.
-    pub fn is_known_missing(&self, rom_name: &str) -> bool {
-        self.icon_info
-            .get(rom_name)
-            .is_some_and(|info| !info.loaded)
+    /// Check whether an icon is already known to be missing
+    pub fn is_icon_missing(&self, rom_name: &str) -> bool {
+        self.missing_icons.contains(rom_name)
     }
 
     /// Whether this icon is being read now.
-    pub fn is_in_flight(&self, rom_name: &str) -> bool {
+    fn is_in_flight(&self, rom_name: &str) -> bool {
         self.in_flight
             .contains(&(self.generation, rom_name.to_string()))
     }
 
-    /// Load icon from file system (thread-safe version)
-    fn load_icon_from_file_threaded(
-        generation: u64,
+    /// Check whether an icon is queued or currently loading in the background
+    pub fn is_icon_pending(&self, rom_name: &str) -> bool {
+        if self.is_in_flight(rom_name) {
+            return true;
+        }
+        if let Ok(queue) = self.icon_load_queue.lock() {
+            return queue.iter().any(|name| name == rom_name);
+        }
+        false
+    }
+
+    /// Update `last_accessed` timestamp for a loaded icon
+    pub fn touch_icon(&mut self, rom_name: &str) {
+        if let Some(info) = self.icon_info.get_mut(rom_name) {
+            info.last_accessed = Instant::now();
+        } else if self.rom_icons.contains_key(rom_name) {
+            self.icon_info.insert(
+                rom_name.to_string(),
+                IconInfo {
+                    path: rom_name.to_string(),
+                    loaded: true,
+                    last_accessed: Instant::now(),
+                },
+            );
+        }
+    }
+
+    /// Decode raw ICO bytes into resized RGBA8 image data
+    fn decode_ico_bytes(
         rom_name: String,
-        source: &PackedFolder,
+        ico_bytes: Option<Vec<u8>>,
         icon_size: u32,
+        generation: u64,
+        start_time: Instant,
     ) -> IconLoadResult {
-        let start_time = Instant::now();
-        // A loose .ico file in the folder, or the entry of that name in the pack.
-        if let Some(ico_data) = source.read(&format!("{rom_name}.ico"))
+        let icon_size = icon_size.max(1);
+        if let Some(ico_data) = ico_bytes
             && let Ok(image) =
                 image::load_from_memory_with_format(&ico_data, image::ImageFormat::Ico)
         {
-            // Convert to RGBA8
             let rgba_image = image.to_rgba8();
-
-            // Resize to configured icon size if needed
             let resized = if rgba_image.width() != icon_size || rgba_image.height() != icon_size {
                 image::imageops::resize(
                     &rgba_image,
@@ -156,38 +191,36 @@ impl IconManager {
             let height = resized.height();
             let pixels = resized.into_raw();
 
-            let load_time = start_time.elapsed();
             return IconLoadResult {
-                generation,
                 rom_name,
+                generation,
                 icon_data: Some(pixels),
                 width,
                 height,
-                load_time: Some(load_time),
+                load_time: Some(start_time.elapsed()),
                 success: true,
             };
         }
 
-        // Return empty result if loading failed
-        let load_time = start_time.elapsed();
         IconLoadResult {
-            generation,
             rom_name,
+            generation,
             icon_data: None,
             width: 0,
             height: 0,
-            load_time: Some(load_time),
+            load_time: Some(start_time.elapsed()),
             success: false,
         }
     }
 
-    /// Process the icon loading queue with thread pool
+    /// Process the icon loading queue with thread pool (non-blocking)
     pub fn process_icon_queue(
         &mut self,
         ctx: &egui::Context,
         config: &AppConfig,
         current_fps: f32,
     ) {
+        // Icons from another folder, or of another size, are of no use.
         let settings = (config.icons_path.clone(), config.icon_size);
         if self
             .load_settings
@@ -195,10 +228,10 @@ impl IconManager {
             .is_some_and(|old| old != &settings)
         {
             self.clear_cache();
-            // The old location's pack is closed once its last reader is done.
-            self.icon_source = None;
         }
         self.load_settings = Some(settings);
+
+        // Process any results already delivered by background threads
         self.process_icon_results(ctx);
 
         if !config.show_rom_icons || config.icons_path.is_none() {
@@ -221,20 +254,19 @@ impl IconManager {
             8
         };
 
-        // Collect icons to load from queue
+        // Collect icons to load from queue. What waits stays in the queue, so a
+        // slow drive never has more reads to finish than there are threads.
+        let free_threads = self
+            .max_concurrent_loads
+            .saturating_sub(self.in_flight.len());
+        let max_per_frame = max_per_frame.min(free_threads);
         let mut icons_to_load = Vec::new();
         if let Ok(mut queue) = self.icon_load_queue.lock() {
-            let capacity = self
-                .max_concurrent_loads
-                .saturating_sub(self.in_flight.len());
-            for _ in 0..max_per_frame.min(capacity) {
+            while icons_to_load.len() < max_per_frame {
                 if let Some(rom_name) = queue.pop_front() {
-                    // Skip if already loaded
                     if !self.rom_icons.contains_key(&rom_name)
-                        && !self.icon_info.contains_key(&rom_name)
-                        && !self
-                            .in_flight
-                            .contains(&(self.generation, rom_name.clone()))
+                        && !self.missing_icons.contains(&rom_name)
+                        && !self.is_in_flight(&rom_name)
                     {
                         icons_to_load.push(rom_name);
                     }
@@ -244,13 +276,10 @@ impl IconManager {
             }
         }
 
-        // Process icons in parallel using rayon thread pool
+        // Spawn non-blocking background batch if there are icons to load
         if !icons_to_load.is_empty() {
-            self.process_icons_parallel(icons_to_load, config, ctx);
+            self.process_icons_parallel(ctx, icons_to_load, config);
         }
-
-        // Process results from background threads
-        self.process_icon_results(ctx);
     }
 
     /// Initialize the thread pool for icon loading
@@ -262,58 +291,58 @@ impl IconManager {
         {
             Ok(pool) => {
                 self.thread_pool = Some(pool);
-                println!(
+                log::debug!(
                     "Icon loading thread pool initialized with {} threads",
                     self.max_concurrent_loads
                 );
             }
             Err(err) => {
-                eprintln!("Failed to initialize icon loading thread pool: {err}");
+                log::warn!("Failed to initialize icon loading thread pool: {err}");
             }
         }
 
         self.thread_pool_initialized = true;
     }
 
-    /// Process icons in parallel using rayon
+    /// Spawn icons to load asynchronously on the rayon thread pool
     fn process_icons_parallel(
         &mut self,
+        ctx: &egui::Context,
         icons_to_load: Vec<String>,
         config: &AppConfig,
-        ctx: &egui::Context,
     ) {
-        // Get icons path
-        let icons_path = if let Some(path) = &config.icons_path {
-            path.clone()
-        } else {
-            return; // No icons path configured
-        };
-
-        let icon_size = config.icon_size;
-        let source = Arc::clone(
-            self.icon_source
-                .get_or_insert_with(|| Arc::new(PackedFolder::new(icons_path, "icons"))),
-        );
-        let tx = if let Some(tx) = &self.icon_results_tx {
-            tx.clone()
-        } else {
+        let Some(icons_path) = config.icons_path.clone() else {
             return;
         };
 
+        let Some(tx) = self.icon_results_tx.as_ref().cloned() else {
+            return;
+        };
+
+        let source = Arc::clone(
+            self.icon_source
+                .get_or_insert_with(|| Arc::new(PackedFolder::new(icons_path, &["icons"]))),
+        );
+        let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
+        let icon_size = config.icon_size.clamp(1, max_side);
+        let generation = self.generation;
+
         for rom_name in icons_to_load {
-            let key = (self.generation, rom_name.clone());
-            if self.in_flight.len() >= self.max_concurrent_loads
-                || !self.in_flight.insert(key.clone())
-            {
+            let key = (generation, rom_name.clone());
+            if !self.in_flight.insert(key.clone()) {
                 continue;
             }
-            let generation = self.generation;
             let source = Arc::clone(&source);
             let tx = tx.clone();
             let ctx = ctx.clone();
             let load_icon = move || {
+                let start_time = Instant::now();
+                // A loose .ico file in the folder, or the entry in the pack.
+                let ico_bytes = source
+                    .read(&format!("{rom_name}.ico"))
+                    .filter(|bytes| bytes.len() <= MAX_ICON_BYTES);
                 let result =
-                    Self::load_icon_from_file_threaded(generation, rom_name, &source, icon_size);
+                    Self::decode_ico_bytes(rom_name, ico_bytes, icon_size, generation, start_time);
                 if tx.send(result).is_ok() {
                     ctx.request_repaint();
                 }
@@ -325,21 +354,22 @@ impl IconManager {
                 .spawn(load_icon)
             {
                 self.in_flight.remove(&key);
-                eprintln!("Failed to start icon loader: {err}");
+                log::warn!("Failed to start icon loader: {err}");
             }
         }
     }
 
     /// Process results from background icon loading threads
     fn process_icon_results(&mut self, ctx: &egui::Context) {
+        let max_side = ctx.input(|i| i.max_texture_side).max(1);
         if let Some(ref rx) = self.icon_results_rx {
-            // Process all available results
             while let Ok(result) = rx.try_recv() {
                 self.in_flight
                     .remove(&(result.generation, result.rom_name.clone()));
                 if result.generation != self.generation {
                     continue;
                 }
+
                 // Record performance metrics
                 if let Some(load_time) = result.load_time {
                     self.performance_monitor
@@ -347,18 +377,37 @@ impl IconManager {
                 }
 
                 if let Some(icon_data) = result.icon_data {
-                    // Create egui ColorImage from loaded data
-                    let size = [result.width as usize, result.height as usize];
-                    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &icon_data);
+                    let w = result.width as usize;
+                    let h = result.height as usize;
+                    let expected_len = w.checked_mul(h).and_then(|n| n.checked_mul(4));
+                    if w == 0
+                        || h == 0
+                        || w > max_side
+                        || h > max_side
+                        || expected_len != Some(icon_data.len())
+                    {
+                        log::warn!(
+                            "Rejecting invalid/oversized icon '{}' ({}x{}, {} bytes; max_texture_side={})",
+                            result.rom_name,
+                            result.width,
+                            result.height,
+                            icon_data.len(),
+                            max_side
+                        );
+                        self.icon_info.remove(&result.rom_name);
+                        self.missing_icons.insert(result.rom_name);
+                        continue;
+                    }
 
-                    // Create texture
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied([w, h], &icon_data);
+
                     let texture = ctx.load_texture(
                         format!("icon_{}", result.rom_name),
                         color_image,
                         egui::TextureOptions::default(),
                     );
 
-                    // Store in cache
+                    self.missing_icons.remove(&result.rom_name);
                     self.rom_icons.insert(result.rom_name.clone(), texture);
                     self.icon_info.insert(
                         result.rom_name.clone(),
@@ -369,79 +418,92 @@ impl IconManager {
                         },
                     );
                 } else {
-                    // Mark as failed to avoid retrying
-                    self.icon_info.insert(
-                        result.rom_name.clone(),
-                        IconInfo {
-                            path: result.rom_name,
-                            loaded: false,
-                            last_accessed: Instant::now(),
-                        },
-                    );
+                    // Separate missing icons from loaded icon_info so LRU eviction never wastes slots
+                    self.icon_info.remove(&result.rom_name);
+                    self.missing_icons.insert(result.rom_name);
                 }
             }
         }
+
+        self.evict_lru_if_needed();
     }
 
-    /// Get an icon for a ROM, with fallback to default
-    pub fn get_rom_icon(&mut self, rom_name: &str) -> Option<egui::TextureHandle> {
-        // Update last accessed time
-        if let Some(info) = self.icon_info.get_mut(rom_name) {
-            info.last_accessed = Instant::now();
+    fn evict_lru_if_needed(&mut self) {
+        if self.rom_icons.len() <= self.max_cached_icons {
+            return;
         }
 
-        // Return cached icon or default
+        let now = Instant::now();
+        let mut loaded_ages: Vec<(String, Instant)> = self
+            .rom_icons
+            .keys()
+            .map(|name| {
+                let ts = self
+                    .icon_info
+                    .get(name)
+                    .map(|info| info.last_accessed)
+                    .unwrap_or(now);
+                (name.clone(), ts)
+            })
+            .collect();
+
+        loaded_ages.sort_by_key(|(_, ts)| *ts);
+
+        let to_remove_count = self.rom_icons.len() - self.max_cached_icons;
+        for (rom_name, _) in loaded_ages.iter().take(to_remove_count) {
+            self.rom_icons.remove(rom_name);
+            self.icon_info.remove(rom_name);
+        }
+    }
+
+    /// Get an icon for a ROM, updating its LRU timestamp, with fallback to default
+    pub fn get_rom_icon(&mut self, rom_name: &str) -> Option<egui::TextureHandle> {
+        self.touch_icon(rom_name);
+
         self.rom_icons
             .get(rom_name)
             .cloned()
             .or_else(|| self.default_icon_texture.clone())
     }
 
-    /// Clean up old icons to free memory
+    /// Clean up old loaded icons to free memory (missing_icons are preserved separately)
     pub fn cleanup_old_icons(&mut self) {
         let now = Instant::now();
-        let mut to_remove = Vec::new();
 
-        // Find icons that are too old
-        for (rom_name, info) in &self.icon_info {
-            if now.duration_since(info.last_accessed).as_secs() > self.icon_lifetime {
-                to_remove.push(rom_name.clone());
-            }
-        }
+        // Keep icon_info strictly synchronized with loaded textures in rom_icons
+        self.icon_info
+            .retain(|name, _| self.rom_icons.contains_key(name));
 
-        // Remove old icons
-        for rom_name in to_remove {
+        let expired: Vec<String> = self
+            .rom_icons
+            .keys()
+            .filter(|name| {
+                self.icon_info.get(*name).is_some_and(|info| {
+                    now.duration_since(info.last_accessed).as_secs() > self.icon_lifetime
+                })
+            })
+            .cloned()
+            .collect();
+
+        for rom_name in expired {
             self.rom_icons.remove(&rom_name);
             self.icon_info.remove(&rom_name);
         }
 
-        // If we still have too many icons, remove the least recently used
-        if self.rom_icons.len() > self.max_cached_icons {
-            let mut icon_ages: Vec<_> = self
-                .icon_info
-                .iter()
-                .map(|(name, info)| (name.clone(), info.last_accessed))
-                .collect();
-
-            icon_ages.sort_by_key(|a| a.1);
-
-            let to_remove_count = self.rom_icons.len() - self.max_cached_icons;
-            for (rom_name, _) in icon_ages.iter().take(to_remove_count) {
-                self.rom_icons.remove(rom_name);
-                self.icon_info.remove(rom_name);
-            }
-        }
-
+        self.evict_lru_if_needed();
         self.last_icon_cleanup = now;
     }
 
     /// Clear all cached icons
     pub fn clear_cache(&mut self) {
-        // Old workers still count toward the concurrency limit until they finish,
-        // but their results must not repopulate a cache for different settings.
+        // Old loads still count toward the limit until they finish, but their
+        // results are not used.
         self.generation = self.generation.wrapping_add(1);
         self.rom_icons.clear();
         self.icon_info.clear();
+        self.missing_icons.clear();
+        // A pack in use is closed once its last reader is done.
+        self.icon_source = None;
         if let Ok(mut queue) = self.icon_load_queue.lock() {
             queue.clear();
         }
@@ -451,6 +513,7 @@ impl IconManager {
     pub fn remove_from_cache(&mut self, rom_name: &str) {
         self.rom_icons.remove(rom_name);
         self.icon_info.remove(rom_name);
+        self.missing_icons.remove(rom_name);
     }
 
     /// Get cache statistics
@@ -489,6 +552,364 @@ impl IconManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{ImageBuffer, ImageFormat, Rgba};
+    use std::fs::File;
+    use std::io::Write;
+    use tempfile::TempDir;
+    use zip::write::SimpleFileOptions;
+
+    fn make_ico_bytes(color: [u8; 4]) -> Vec<u8> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(16, 16, |_, _| Rgba(color));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, ImageFormat::Ico)
+            .expect("encode ico");
+        cursor.into_inner()
+    }
+
+    fn make_dummy_texture(ctx: &egui::Context, name: &str) -> egui::TextureHandle {
+        let image = egui::ColorImage::from_rgba_unmultiplied([2, 2], &[255; 16]);
+        ctx.load_texture(name, image, egui::TextureOptions::default())
+    }
+
+    /// Keep the window running until every icon is loaded or known missing.
+    fn load_all(manager: &mut IconManager, config: &AppConfig, games: &[&str]) {
+        let ctx = egui::Context::default();
+        for game in games {
+            manager.queue_icon_load(game.to_string(), true);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while games.iter().any(|game| manager.is_icon_pending(game)) && Instant::now() < deadline {
+            manager.process_icon_queue(&ctx, config, 60.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn pool_spawn_is_nonblocking_and_loads_loose_and_zip_icons() {
+        let dir = TempDir::new().unwrap();
+        let loose_bytes = make_ico_bytes([255, 0, 0, 255]);
+        std::fs::write(dir.path().join("pacman.ico"), &loose_bytes).unwrap();
+
+        let zip_path = dir.path().join("icons.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("icons/Galaga.ico", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&make_ico_bytes([0, 255, 0, 255])).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let config = AppConfig {
+            show_rom_icons: true,
+            icons_path: Some(dir.path().to_path_buf()),
+            icon_size: 24,
+            ..Default::default()
+        };
+
+        let mut manager = IconManager::new(&config);
+        let ctx = egui::Context::default();
+
+        manager.queue_icon_load("pacman".to_string(), true);
+        manager.queue_icon_load("galaga".to_string(), true);
+        manager.queue_icon_load("nonexistent_rom".to_string(), true);
+
+        // First call spawns background workers and returns without blocking
+        manager.process_icon_queue(&ctx, &config, 60.0);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            manager.process_icon_queue(&ctx, &config, 60.0);
+            if manager.rom_icons.contains_key("pacman")
+                && manager.rom_icons.contains_key("galaga")
+                && manager.is_icon_missing("nonexistent_rom")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(manager.rom_icons.contains_key("pacman"));
+        assert!(manager.rom_icons.contains_key("galaga"));
+        assert!(manager.is_icon_missing("nonexistent_rom"));
+        assert!(!manager.is_icon_pending("nonexistent_rom"));
+        assert!(!manager.icon_info.contains_key("nonexistent_rom"));
+
+        // Re-queuing missing icon is a no-op
+        manager.queue_icon_load("nonexistent_rom".to_string(), true);
+        assert_eq!(manager.get_cache_stats().1, 0);
+    }
+
+    #[test]
+    fn missing_icons_are_separated_and_lru_evicts_least_recently_accessed_loaded_icons() {
+        let config = AppConfig {
+            max_cached_icons: 2,
+            ..Default::default()
+        };
+        let mut manager = IconManager::new(&config);
+        let ctx = egui::Context::default();
+
+        // Populate missing icons with older timestamps in spirit
+        manager.missing_icons.insert("missing_1".to_string());
+        manager.missing_icons.insert("missing_2".to_string());
+
+        let base = Instant::now();
+        manager
+            .rom_icons
+            .insert("a".to_string(), make_dummy_texture(&ctx, "a"));
+        manager.icon_info.insert(
+            "a".to_string(),
+            IconInfo {
+                path: "a".to_string(),
+                loaded: true,
+                last_accessed: base - Duration::from_secs(20),
+            },
+        );
+        manager
+            .rom_icons
+            .insert("b".to_string(), make_dummy_texture(&ctx, "b"));
+        manager.icon_info.insert(
+            "b".to_string(),
+            IconInfo {
+                path: "b".to_string(),
+                loaded: true,
+                last_accessed: base - Duration::from_secs(10),
+            },
+        );
+
+        // Touch "a" via get_rom_icon so "b" becomes the least-recently-used loaded icon
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(manager.get_rom_icon("a").is_some());
+
+        // Insert "c" (3 loaded > max_cached_icons=2)
+        manager
+            .rom_icons
+            .insert("c".to_string(), make_dummy_texture(&ctx, "c"));
+        manager.icon_info.insert(
+            "c".to_string(),
+            IconInfo {
+                path: "c".to_string(),
+                loaded: true,
+                last_accessed: Instant::now(),
+            },
+        );
+
+        manager.cleanup_old_icons();
+
+        assert_eq!(manager.rom_icons.len(), 2);
+        assert!(manager.rom_icons.contains_key("a"));
+        assert!(manager.rom_icons.contains_key("c"));
+        assert!(!manager.rom_icons.contains_key("b"));
+        assert!(manager.is_icon_missing("missing_1"));
+        assert!(manager.is_icon_missing("missing_2"));
+    }
+
+    #[test]
+    fn icons_zip_index_resolves_direct_zip_path_and_nested_entries() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("custom_icons.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("sub/folder/MSPACMAN.ICO", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&make_ico_bytes([0, 0, 255, 255])).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let config = AppConfig {
+            icons_path: Some(zip_path),
+            ..Default::default()
+        };
+        let mut manager = IconManager::new(&config);
+        load_all(&mut manager, &config, &["mspacman"]);
+        assert!(manager.rom_icons.contains_key("mspacman"));
+    }
+
+    #[test]
+    fn stale_generation_result_is_discarded_without_clearing_newer_in_flight() {
+        let config = AppConfig::default();
+        let mut manager = IconManager::new(&config);
+        let ctx = egui::Context::default();
+
+        // Advance generation (simulating clear_cache() while a generation-0 load is still running)
+        manager.clear_cache();
+        assert_eq!(manager.generation, 1);
+
+        // Simulate an active generation-1 load in flight for both a hit and a miss key
+        manager.in_flight.insert((1, "pacman".to_string()));
+        manager.in_flight.insert((1, "galaga".to_string()));
+        assert!(manager.is_icon_pending("pacman"));
+        assert!(manager.is_icon_pending("galaga"));
+
+        // Deliver stale generation-0 results (both loaded pixel data and a miss)
+        let tx = manager.icon_results_tx.as_ref().unwrap().clone();
+        tx.send(IconLoadResult {
+            rom_name: "pacman".to_string(),
+            generation: 0,
+            icon_data: Some(vec![255; 16]),
+            width: 2,
+            height: 2,
+            load_time: Some(Duration::from_millis(1)),
+            success: true,
+        })
+        .unwrap();
+        tx.send(IconLoadResult {
+            rom_name: "galaga".to_string(),
+            generation: 0,
+            icon_data: None,
+            width: 0,
+            height: 0,
+            load_time: Some(Duration::from_millis(1)),
+            success: false,
+        })
+        .unwrap();
+
+        manager.process_icon_results(&ctx);
+
+        // Stale generation-0 results must be discarded without clearing active generation-1 in_flight
+        assert!(manager.is_icon_pending("pacman"));
+        assert!(manager.is_icon_pending("galaga"));
+        assert!(!manager.rom_icons.contains_key("pacman"));
+        assert!(!manager.is_icon_missing("galaga"));
+
+        // When the matching generation-1 result arrives, in_flight clears and texture is stored
+        tx.send(IconLoadResult {
+            rom_name: "pacman".to_string(),
+            generation: 1,
+            icon_data: Some(vec![255; 16]),
+            width: 2,
+            height: 2,
+            load_time: Some(Duration::from_millis(1)),
+            success: true,
+        })
+        .unwrap();
+        manager.process_icon_results(&ctx);
+
+        assert!(!manager.is_icon_pending("pacman"));
+        assert!(manager.rom_icons.contains_key("pacman"));
+        assert!(manager.is_icon_pending("galaga"));
+    }
+
+    #[test]
+    fn oversized_icons_zip_entry_is_rejected_and_marked_missing() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("icons.zip");
+        let valid_ico = make_ico_bytes([255, 200, 0, 255]);
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .large_file(true);
+            writer.start_file("pacman.ico", opts).unwrap();
+            writer.write_all(&valid_ico).unwrap();
+            let zeros = vec![0u8; 1024 * 1024];
+            let mut written = valid_ico.len() as u64;
+            let target = MAX_ICON_BYTES as u64 + 1024;
+            while written < target {
+                let chunk = ((target - written) as usize).min(zeros.len());
+                writer.write_all(&zeros[..chunk]).unwrap();
+                written += chunk as u64;
+            }
+            writer.finish().unwrap();
+        }
+
+        let config = AppConfig {
+            show_rom_icons: true,
+            icons_path: Some(dir.path().to_path_buf()),
+            icon_size: 24,
+            ..Default::default()
+        };
+
+        let mut manager = IconManager::new(&config);
+        let ctx = egui::Context::default();
+        manager.queue_icon_load("pacman".to_string(), true);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            manager.process_icon_queue(&ctx, &config, 60.0);
+            if manager.is_icon_missing("pacman") && !manager.is_icon_pending("pacman") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(!manager.rom_icons.contains_key("pacman"));
+        assert!(manager.is_icon_missing("pacman"));
+        assert!(!manager.is_icon_pending("pacman"));
+    }
+
+    #[test]
+    fn oversized_icon_result_dimensions_do_not_panic_and_mark_missing() {
+        let config = AppConfig::default();
+        let mut manager = IconManager::new(&config);
+        let ctx = egui::Context::default();
+        let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
+
+        manager.in_flight.insert((0, "oversized".to_string()));
+        let tx = manager.icon_results_tx.as_ref().unwrap().clone();
+        tx.send(IconLoadResult {
+            rom_name: "oversized".to_string(),
+            generation: 0,
+            icon_data: Some(vec![255; (max_side as usize + 1) * 4]),
+            width: max_side + 1,
+            height: 1,
+            load_time: Some(Duration::from_millis(1)),
+            success: true,
+        })
+        .unwrap();
+
+        manager.process_icon_results(&ctx);
+
+        assert!(!manager.is_icon_pending("oversized"));
+        assert!(!manager.rom_icons.contains_key("oversized"));
+        assert!(manager.is_icon_missing("oversized"));
+    }
+
+    #[test]
+    fn icons_zip_index_handles_non_ascii_non_ico_entries_without_panic() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("icons.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            // 9 bytes ("日本語"): len - 4 == 5 falls inside '本' (bytes 3..6)
+            writer
+                .start_file("日本語", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"not an icon").unwrap();
+            // Basename "🦀ab" (6 bytes): len - 4 == 2 falls inside '🦀' (bytes 0..4)
+            writer
+                .start_file("dir/🦀ab", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"still not an icon").unwrap();
+            writer
+                .start_file("valid_🦀.ico", SimpleFileOptions::default())
+                .unwrap();
+            writer
+                .write_all(&make_ico_bytes([10, 200, 90, 255]))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        let config = AppConfig {
+            show_rom_icons: true,
+            icons_path: Some(dir.path().to_path_buf()),
+            icon_size: 24,
+            ..Default::default()
+        };
+
+        let mut manager = IconManager::new(&config);
+        load_all(&mut manager, &config, &["valid_🦀", "missing_rom"]);
+
+        assert!(manager.rom_icons.contains_key("valid_🦀"));
+        assert!(manager.is_icon_missing("missing_rom"));
+        assert!(!manager.is_icon_pending("missing_rom"));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -536,13 +957,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(manager.in_flight.is_empty());
-        assert!(!manager.icon_info["slow"].loaded);
+        assert!(manager.is_icon_missing("slow"));
     }
 
     #[test]
     fn icons_are_read_from_the_pack_in_the_configured_folder() {
-        use std::io::Write;
-
         let mut icon = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(16, 16)
             .write_to(&mut icon, image::ImageFormat::Ico)
@@ -561,25 +980,17 @@ mod tests {
             icons_path: Some(extras.path().to_path_buf()),
             ..Default::default()
         };
-        let ctx = egui::Context::default();
         let mut manager = IconManager::new(&config);
-        manager.queue_icon_load("pacman".into(), true);
-        manager.queue_icon_load("galaga".into(), true);
-        manager.process_icon_queue(&ctx, &config, 60.0);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while manager.icon_info.len() < 2 && Instant::now() < deadline {
-            manager.process_icon_results(&ctx);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        load_all(&mut manager, &config, &["pacman", "galaga"]);
 
         assert_eq!(
             manager.rom_icons["pacman"].size(),
             [config.icon_size as usize; 2]
         );
-        assert!(!manager.is_known_missing("pacman"));
+        assert!(!manager.is_icon_missing("pacman"));
         // Most packs lack an icon for some machines; that is remembered.
-        assert!(manager.is_known_missing("galaga"));
-        assert!(!manager.is_in_flight("galaga"));
+        assert!(manager.is_icon_missing("galaga"));
+        assert!(!manager.is_icon_pending("galaga"));
     }
 
     #[test]
@@ -606,5 +1017,33 @@ mod tests {
         assert!(manager.rom_icons.is_empty());
         assert!(manager.icon_info.is_empty());
         assert!(manager.in_flight.is_empty());
+    }
+
+    #[test]
+    fn another_icon_size_or_folder_loads_the_icons_again() {
+        let small = TempDir::new().unwrap();
+        std::fs::write(small.path().join("pacman.ico"), make_ico_bytes([9; 4])).unwrap();
+        let mut config = AppConfig {
+            icons_path: Some(small.path().to_path_buf()),
+            icon_size: 24,
+            ..Default::default()
+        };
+        let mut manager = IconManager::new(&config);
+        load_all(&mut manager, &config, &["pacman", "galaga"]);
+        assert_eq!(manager.rom_icons["pacman"].size(), [24; 2]);
+        assert!(manager.is_icon_missing("galaga"));
+
+        config.icon_size = 48;
+        manager.process_icon_queue(&egui::Context::default(), &config, 60.0);
+        load_all(&mut manager, &config, &["pacman"]);
+        assert_eq!(manager.rom_icons["pacman"].size(), [48; 2]);
+
+        let other = TempDir::new().unwrap();
+        std::fs::write(other.path().join("galaga.ico"), make_ico_bytes([9; 4])).unwrap();
+        config.icons_path = Some(other.path().to_path_buf());
+        manager.process_icon_queue(&egui::Context::default(), &config, 60.0);
+        load_all(&mut manager, &config, &["pacman", "galaga"]);
+        assert!(manager.is_icon_missing("pacman"));
+        assert!(manager.rom_icons.contains_key("galaga"));
     }
 }

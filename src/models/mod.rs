@@ -41,7 +41,6 @@ pub enum LoadingMessage {
 // GameIndex for managing game data efficiently
 #[derive(Debug, Clone)]
 pub struct GameIndex {
-    pub games: Vec<crate::models::Game>,
     pub favorites: HashSet<String>,
     pub available_games: Vec<usize>,
     pub missing_games: Vec<usize>,
@@ -50,14 +49,15 @@ pub struct GameIndex {
     pub clone_games: Vec<usize>,
     pub working_games: Vec<usize>,
     pub chd_games: Vec<usize>,
+    pub name_to_index: HashMap<String, usize>,
+    pub parent_to_clones: HashMap<String, Vec<usize>>,
     pub search_cache: HashMap<String, Vec<usize>>,
     pub max_cache_size: usize,
 }
 
 impl GameIndex {
-    pub fn build(games: Vec<crate::models::Game>, favorites: HashSet<String>) -> Self {
+    pub fn build_from_slice(games: &[crate::models::Game], favorites: HashSet<String>) -> Self {
         let mut index = Self {
-            games,
             favorites,
             available_games: Vec::new(),
             missing_games: Vec::new(),
@@ -66,15 +66,28 @@ impl GameIndex {
             clone_games: Vec::new(),
             working_games: Vec::new(),
             chd_games: Vec::new(),
+            name_to_index: HashMap::with_capacity(games.len()),
+            parent_to_clones: HashMap::new(),
             search_cache: HashMap::new(),
             max_cache_size: 100,
         };
-        index.build_indices();
+        index.build_indices_from(games);
         index
     }
 
-    fn build_indices(&mut self) {
-        for (i, game) in self.games.iter().enumerate() {
+    fn build_indices_from(&mut self, games: &[crate::models::Game]) {
+        for (i, game) in games.iter().enumerate() {
+            self.name_to_index.insert(game.name.clone(), i);
+
+            if let Some(ref parent) = game.parent
+                && !parent.is_empty()
+            {
+                self.parent_to_clones
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(i);
+            }
+
             // Available games
             if matches!(game.status, RomStatus::Available) {
                 self.available_games.push(i);
@@ -110,34 +123,35 @@ impl GameIndex {
     }
 
     pub fn has_clones(&self, game_name: &str) -> bool {
-        self.games
-            .iter()
-            .any(|g| g.parent.as_deref() == Some(game_name))
+        self.parent_to_clones
+            .get(game_name)
+            .is_some_and(|clones| !clones.is_empty())
     }
 
     pub fn get_clones(&self, game_name: &str) -> Vec<usize> {
-        self.games
-            .iter()
-            .enumerate()
-            .filter_map(|(i, g)| {
-                if g.parent.as_deref() == Some(game_name) {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.parent_to_clones
+            .get(game_name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn get_clone_indices(&self, game_name: &str) -> &[usize] {
+        self.parent_to_clones
+            .get(game_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn clone_count(&self, game_name: &str) -> usize {
+        self.parent_to_clones.get(game_name).map_or(0, Vec::len)
+    }
+
+    pub fn get_game_index(&self, game_name: &str) -> Option<usize> {
+        self.name_to_index.get(game_name).copied()
     }
 
     pub fn get_cached_search(&self, search_text: &str) -> Option<Vec<usize>> {
         self.search_cache.get(search_text).cloned()
-    }
-
-    pub fn get_sorted(&self, _column: &str, _ascending: bool) -> Option<Vec<usize>> {
-        // Simple implementation - return all games sorted by name
-        let mut indices: Vec<usize> = (0..self.games.len()).collect();
-        indices.sort_by(|&a, &b| self.games[a].name.cmp(&self.games[b].name));
-        Some(indices)
     }
 
     pub fn cache_search(&mut self, search_text: String, results: Vec<usize>) {
@@ -158,11 +172,12 @@ impl GameIndex {
     pub fn update_favorites(&mut self, _games: &[Game], favorites: &HashSet<String>) {
         self.favorites = favorites.clone();
         self.favorite_games.clear();
-        for (i, game) in self.games.iter().enumerate() {
-            if self.favorites.contains(&game.name) {
-                self.favorite_games.push(i);
+        for fav in &self.favorites {
+            if let Some(&idx) = self.name_to_index.get(fav) {
+                self.favorite_games.push(idx);
             }
         }
+        self.favorite_games.sort_unstable();
     }
 }
 
@@ -383,7 +398,7 @@ impl Default for Preferences {
             visible_columns: VisibleColumns::default(),
             clone_color: [0.7, 0.7, 1.0],
             performance: PerformanceSettings::default(),
-            use_dock_layout: true,
+            use_dock_layout: false,
             enable_toast_notifications: true,
             ui_shell: UiShellMode::default(),
             ui_scale: 1.0,
@@ -441,6 +456,8 @@ pub enum SortColumn {
     Year,
     Status,
     Category,
+    Set,
+    PlayCount,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -448,4 +465,83 @@ pub enum SortDirection {
     #[default]
     Ascending,
     Descending,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_game(name: &str, parent: Option<&str>) -> Game {
+        Game {
+            name: name.to_string(),
+            description: name.to_string(),
+            parent: parent.map(ToOwned::to_owned),
+            is_clone: parent.is_some(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn game_index_builds_o1_name_and_clone_lookups() {
+        let games = vec![
+            sample_game("puckman", None),
+            sample_game("pacman", Some("puckman")),
+            sample_game("pacmanjp", Some("puckman")),
+            sample_game("galaga", None),
+        ];
+        let mut favs = HashSet::new();
+        favs.insert("pacman".to_string());
+
+        let mut index = GameIndex::build_from_slice(&games, favs);
+
+        assert_eq!(index.get_game_index("puckman"), Some(0));
+        assert_eq!(index.get_game_index("pacman"), Some(1));
+        assert_eq!(index.get_game_index("missing"), None);
+
+        assert!(index.has_clones("puckman"));
+        assert!(!index.has_clones("galaga"));
+        assert!(!index.has_clones("pacman"));
+
+        assert_eq!(index.clone_count("puckman"), 2);
+        assert_eq!(index.clone_count("galaga"), 0);
+        assert_eq!(index.get_clones("puckman"), vec![1, 2]);
+        assert_eq!(index.get_clone_indices("puckman"), &[1, 2]);
+        assert!(index.get_clone_indices("galaga").is_empty());
+
+        assert_eq!(index.favorite_games, vec![1]);
+
+        let mut new_favs = HashSet::new();
+        new_favs.insert("galaga".to_string());
+        new_favs.insert("puckman".to_string());
+        new_favs.insert("nonexistent".to_string());
+        index.update_favorites(&[], &new_favs);
+        assert_eq!(index.favorite_games, vec![0, 3]);
+    }
+
+    #[test]
+    fn game_index_build_from_slice_tracks_status_and_hierarchy_indices() {
+        let mut g1 = sample_game("puckman", None);
+        g1.status = RomStatus::Available;
+        g1.driver_status = "good".to_string();
+        g1.requires_chd = true;
+        let mut g2 = sample_game("pacman", Some("puckman"));
+        g2.status = RomStatus::Missing;
+        let games = vec![g1, g2];
+
+        let mut favs = HashSet::new();
+        favs.insert("pacman".to_string());
+
+        let slice_idx = GameIndex::build_from_slice(&games, favs);
+
+        assert_eq!(slice_idx.name_to_index.get("puckman"), Some(&0));
+        assert_eq!(slice_idx.name_to_index.get("pacman"), Some(&1));
+        assert_eq!(slice_idx.parent_to_clones.get("puckman"), Some(&vec![1]));
+        assert_eq!(slice_idx.available_games, vec![0]);
+        assert_eq!(slice_idx.missing_games, vec![1]);
+        assert_eq!(slice_idx.favorite_games, vec![1]);
+        assert_eq!(slice_idx.parent_games, vec![0]);
+        assert_eq!(slice_idx.clone_games, vec![1]);
+        assert_eq!(slice_idx.working_games, vec![0]);
+        assert_eq!(slice_idx.chd_games, vec![0]);
+    }
 }

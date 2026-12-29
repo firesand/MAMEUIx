@@ -1,3 +1,19 @@
+[workspace]
+members = [
+    ".",
+    "crates/rmame-core",
+    "crates/rmame-catalog",
+    "crates/rmame-m68k",
+    "crates/rmame-z80",
+    "crates/rmame-sound",
+    "crates/rmame-cps",
+    "crates/rmame-neogeo",
+    "crates/rmame-cave",
+    "crates/rmame-linux",
+    "crates/rmame-cv1000",
+    "crates/rmame-pgm",
+]
+
 [package]
 name = "mameuix"
 version = "0.1.8"
@@ -19,6 +35,7 @@ egui_dock = "0.17"
 egui-toast = "0.18"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.141"
+rmame-catalog = { path = "crates/rmame-catalog" }
 toml = "0.9.2"
 walkdir = "2.5"
 dirs = "6.0"
@@ -26,17 +43,15 @@ anyhow = "1.0.98"
 image = { version = "0.25.6", features = ["png", "jpeg", "ico"] }
 rfd = "0.15.4"
 rayon = "1.10"
-num_cpus = "1.17"
 zip = "9.0.5"
 time = { version = "0.3", features = ["formatting"] }
 quick-xml = "0.41"
 webbrowser = "1.2.2"
 fuzzy-matcher = "0.3.7"
-# Upstream lru >=0.18.2 security fix; replace with a release once available.
-tantivy = { git = "https://github.com/quickwit-oss/tantivy", rev = "5ca39332002c2c87fb5d2abc707cf527b3319d42" }
 regex = "1.11"
-lazy_static = "1.5"
 thiserror = "2.0"
+log = "0.4.27"
+env_logger = "0.11"
 
 [dev-dependencies]
 tempfile = "3.20"

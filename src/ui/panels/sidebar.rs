@@ -81,6 +81,7 @@ impl Sidebar {
                         .wrap_mode(egui::TextWrapMode::Truncate)
                         .selected_text(match filter_settings.search_mode {
                             SearchMode::GameTitle => "🎯 Game Title",
+                            SearchMode::TitleOrRom => "🎯 Title / ROM",
                             SearchMode::Manufacturer => "🏭 Manufacturer",
                             SearchMode::RomFileName => "📁 ROM File Name",
                             SearchMode::Year => "📅 Year",
@@ -98,6 +99,11 @@ impl Sidebar {
                                 &mut filter_settings.search_mode,
                                 SearchMode::GameTitle,
                                 "🎯 Game Title",
+                            );
+                            ui.selectable_value(
+                                &mut filter_settings.search_mode,
+                                SearchMode::TitleOrRom,
+                                "🎯 Title / ROM",
                             );
                             ui.selectable_value(
                                 &mut filter_settings.search_mode,
@@ -546,6 +552,12 @@ impl Sidebar {
         }
 
         ui.add_space(4.0);
+    }
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

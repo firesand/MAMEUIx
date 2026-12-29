@@ -8,20 +8,55 @@
 //! Everything here touches the disk and belongs on a background thread: on a
 //! busy drive, opening a pack can take seconds.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use zip::ZipArchive;
 
 /// Largest entry read from a pack. Artwork is a few megabytes at most; the
 /// limit keeps a damaged or hostile archive from exhausting memory.
-const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One zip archive that is read entry by entry and never extracted.
 pub struct ZipPack {
     archive: Mutex<ZipArchive<BufReader<File>>>,
+    names: OnceLock<PackNames>,
+}
+
+/// Where to find a file that is not at the top of the pack under its exact
+/// name: some packs keep everything in a folder, or write names in capitals.
+/// Names are in lower case here.
+#[derive(Default)]
+struct PackNames {
+    /// File name without its folder -> entry. The first of a name counts.
+    files: HashMap<String, usize>,
+    /// Name of the innermost folder -> the names and entries in it.
+    folders: HashMap<String, Vec<(String, usize)>>,
+}
+
+impl PackNames {
+    fn of(archive: &ZipArchive<BufReader<File>>) -> Self {
+        let mut names = Self::default();
+        // An entry whose name cannot be decoded cannot match a game.
+        let decoded = archive.file_names().enumerate();
+        for (index, name) in decoded.filter_map(|(index, name)| Some((index, name.ok()?))) {
+            let name = name.replace('\\', "/").to_lowercase();
+            let (folder, file) = name.rsplit_once('/').unwrap_or(("", &name));
+            if file.is_empty() {
+                continue;
+            }
+            if !folder.is_empty() {
+                let folder = folder.rsplit('/').next().unwrap_or(folder);
+                let files = names.folders.entry(folder.to_string()).or_default();
+                files.push((file.to_string(), index));
+            }
+            names.files.entry(file.to_string()).or_insert(index);
+        }
+        names
+    }
 }
 
 impl ZipPack {
@@ -29,25 +64,54 @@ impl ZipPack {
         let archive = ZipArchive::new(BufReader::new(File::open(path)?))?;
         Ok(Self {
             archive: Mutex::new(archive),
+            names: OnceLock::new(),
         })
     }
 
-    /// The contents of the entry named exactly `name`, if there is one.
-    pub fn read(&self, name: &str) -> Option<Vec<u8>> {
-        let mut archive = self.archive.lock().unwrap_or_else(PoisonError::into_inner);
-        let index = archive.index_for_name(name)?;
-        let entry = archive.by_index(index).ok()?;
-        if entry.size() > MAX_ENTRY_BYTES {
-            return None;
-        }
-        // The declared size is not trusted: the read itself is capped.
-        let mut bytes = Vec::new();
-        entry
-            .take(MAX_ENTRY_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (bytes.len() as u64 <= MAX_ENTRY_BYTES).then_some(bytes)
+    fn lock(&self) -> MutexGuard<'_, ZipArchive<BufReader<File>>> {
+        self.archive.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The contents of the entry named `name`, if there is one. One at the top
+    /// of the pack is preferred to one in a folder, or in another case.
+    pub fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let mut archive = self.lock();
+        // Asked by bytes: a miss of `index_for_name` decodes every name.
+        let index = archive.index_for_name_raw(name.as_bytes()).or_else(|| {
+            let names = self.names.get_or_init(|| PackNames::of(&archive));
+            names.files.get(&name.to_lowercase()).copied()
+        })?;
+        read_capped(archive.by_index(index).ok()?)
+    }
+
+    /// The names of the files in the folder `folder`, in lower case, and a way
+    /// to read each.
+    pub fn folder(&self, folder: &str) -> &[(String, usize)] {
+        let names = self.names.get_or_init(|| PackNames::of(&self.lock()));
+        names
+            .folders
+            .get(&folder.to_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The contents of an entry that [`folder`](Self::folder) gave.
+    pub fn read_entry(&self, index: usize) -> Option<Vec<u8>> {
+        read_capped(self.lock().by_index(index).ok()?)
+    }
+}
+
+/// Read an entry of an archive, unless it is larger than any picture is.
+pub fn read_capped<R: Read>(entry: zip::read::ZipFile<'_, R>) -> Option<Vec<u8>> {
+    if entry.size() > MAX_ENTRY_BYTES {
+        return None;
+    }
+    // The declared size is not trusted: the read itself is capped.
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_ENTRY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_ENTRY_BYTES).then_some(bytes)
 }
 
 /// A configured location for one kind of file: a folder of loose files, a
@@ -60,23 +124,29 @@ impl ZipPack {
 /// - the folder it would be extracted to, `.../snap`, beside `snap.zip`.
 pub struct PackedFolder {
     path: PathBuf,
-    pack_name: &'static str,
+    pack_names: &'static [&'static str],
     pack: OnceLock<Option<(PathBuf, ZipPack)>>,
 }
 
 impl PackedFolder {
-    /// `pack_name` is the conventional name of the pack without `.zip`.
-    pub fn new(path: PathBuf, pack_name: &'static str) -> Self {
+    /// `pack_names` are the usual names of the pack without `.zip`, the most
+    /// usual one first.
+    pub fn new(path: PathBuf, pack_names: &'static [&'static str]) -> Self {
         Self {
             path,
-            pack_name,
+            pack_names,
             pack: OnceLock::new(),
         }
     }
 
-    /// The pack in use, if this location has one. The first call opens it.
+    /// The path of the pack in use, if this location has one.
     pub fn pack_path(&self) -> Option<&Path> {
-        self.pack().map(|(path, _)| path.as_path())
+        self.opened().map(|(path, _)| path.as_path())
+    }
+
+    /// The pack in use, if this location has one. The first call opens it.
+    pub fn pack(&self) -> Option<&ZipPack> {
+        self.opened().map(|(_, pack)| pack)
     }
 
     /// Read `file_name` from the folder if it is there as a loose file,
@@ -87,17 +157,17 @@ impl PackedFolder {
         {
             return Some(bytes);
         }
-        self.pack()?.1.read(file_name)
+        self.pack()?.read(file_name)
     }
 
-    fn pack(&self) -> Option<&(PathBuf, ZipPack)> {
+    fn opened(&self) -> Option<&(PathBuf, ZipPack)> {
         self.pack
             .get_or_init(|| {
                 let path = self.find_pack()?;
                 match ZipPack::open(&path) {
                     Ok(pack) => Some((path, pack)),
                     Err(error) => {
-                        eprintln!("Could not open {}: {error}", path.display());
+                        log::warn!("Could not open {}: {error}", path.display());
                         None
                     }
                 }
@@ -110,8 +180,9 @@ impl PackedFolder {
             return Some(self.path.clone());
         }
         if self.path.is_dir() {
-            let inside = self.path.join(format!("{}.zip", self.pack_name));
-            return inside.is_file().then_some(inside);
+            let inside = |name| self.path.join(format!("{name}.zip"));
+            let mut packs = self.pack_names.iter().map(inside);
+            return packs.find(|pack| pack.is_file());
         }
         let mut beside = OsString::from(self.path.as_os_str());
         beside.push(".zip");
@@ -156,6 +227,43 @@ mod tests {
     }
 
     #[test]
+    fn names_in_folders_and_in_capitals_are_found_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("snap.zip");
+        write_pack(
+            &path,
+            &[
+                ("old/PACMAN.PNG", b"old"),
+                ("pacman.png", b"top"),
+                ("snap\\galaga.png", b"backslash"),
+                ("snap/ket/0000.png", b"first"),
+                ("snap/ket/0001.png", b"second"),
+                ("日本語", b"no picture"),
+            ],
+        );
+        let pack = ZipPack::open(&path).unwrap();
+        assert_eq!(pack.read("pacman.png").as_deref(), Some(&b"top"[..]));
+        assert_eq!(pack.read("Galaga.png").as_deref(), Some(&b"backslash"[..]));
+        assert_eq!(pack.read("snap"), None);
+        let ket = pack.folder("KET");
+        let names: Vec<_> = ket.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["0000.png", "0001.png"]);
+        assert_eq!(pack.read_entry(ket[1].1).as_deref(), Some(&b"second"[..]));
+        assert!(pack.folder("dkong").is_empty());
+    }
+
+    #[test]
+    fn an_entry_too_large_for_a_picture_is_not_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("snap.zip");
+        let large = vec![0; MAX_ENTRY_BYTES as usize + 1];
+        write_pack(&path, &[("large.png", &large), ("small.png", b"small")]);
+        let pack = ZipPack::open(&path).unwrap();
+        assert_eq!(pack.read("large.png"), None);
+        assert_eq!(pack.read("small.png").as_deref(), Some(&b"small"[..]));
+    }
+
+    #[test]
     fn a_pack_is_found_by_its_file_its_folder_or_its_extraction_folder() {
         let temp = tempfile::tempdir().unwrap();
         let pack_path = temp.path().join("snap.zip");
@@ -166,7 +274,7 @@ mod tests {
             temp.path().to_path_buf(),
             temp.path().join("snap"),
         ] {
-            let folder = PackedFolder::new(location.clone(), "snap");
+            let folder = PackedFolder::new(location.clone(), &["snap"]);
             assert_eq!(
                 folder.pack_path(),
                 Some(pack_path.as_path()),
@@ -181,7 +289,7 @@ mod tests {
         }
 
         // Another kind of artwork in the same folder has no pack there.
-        let titles = PackedFolder::new(temp.path().to_path_buf(), "titles");
+        let titles = PackedFolder::new(temp.path().to_path_buf(), &["titles"]);
         assert_eq!(titles.pack_path(), None);
         assert_eq!(titles.read("pacman.png"), None);
     }
@@ -194,7 +302,7 @@ mod tests {
             &[("pacman.ico", b"packed"), ("galaga.ico", b"packed")],
         );
         std::fs::write(temp.path().join("pacman.ico"), b"loose").unwrap();
-        let folder = PackedFolder::new(temp.path().to_path_buf(), "icons");
+        let folder = PackedFolder::new(temp.path().to_path_buf(), &["icons"]);
         assert_eq!(folder.read("pacman.ico").as_deref(), Some(&b"loose"[..]));
         assert_eq!(folder.read("galaga.ico").as_deref(), Some(&b"packed"[..]));
     }
@@ -204,7 +312,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("snap.zip");
         std::fs::write(&path, b"not a zip archive").unwrap();
-        let folder = PackedFolder::new(path, "snap");
+        let folder = PackedFolder::new(path, &["snap"]);
         assert_eq!(folder.pack_path(), None);
         assert_eq!(folder.read("pacman.png"), None);
     }
@@ -215,14 +323,15 @@ mod tests {
         let extras =
             PathBuf::from(std::env::var("MAMEUIX_TEST_EXTRAS").expect("set MAMEUIX_TEST_EXTRAS"));
         // flyers.zip is the large one that needs the ZIP64 format.
-        for (pack_name, entry) in [
-            ("snap", "pacman.png"),
-            ("titles", "pacman.png"),
-            ("flyers", "pacman.png"),
-            ("icons", "005.ico"),
+        for (pack_names, entry) in [
+            (&["snap"], "pacman.png"),
+            (&["titles"], "pacman.png"),
+            (&["flyers"], "pacman.png"),
+            (&["icons"], "005.ico"),
         ] {
+            let pack_name = pack_names[0];
             let started = std::time::Instant::now();
-            let folder = PackedFolder::new(extras.clone(), pack_name);
+            let folder = PackedFolder::new(extras.clone(), pack_names);
             assert!(folder.pack_path().is_some(), "{pack_name}");
             let opened = started.elapsed();
             let bytes = folder

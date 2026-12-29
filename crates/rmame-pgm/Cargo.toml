@@ -1,0 +1,14 @@
+[package]
+name = "rmame-pgm"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust IGS PolyGame Master motherboard driver"
+
+[dependencies]
+rmame-core = { path = "../rmame-core" }
+rmame-m68k = { path = "../rmame-m68k" }
+rmame-z80 = { path = "../rmame-z80" }
+
+[features]
+# Opt-in test harness. Neither the driver nor the Linux player launches MAME.
+mame-reference = []

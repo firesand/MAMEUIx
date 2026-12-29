@@ -62,7 +62,10 @@ build() {
 check() {
     cd "MAMEUIx-$pkgver"
     _cargo_env
-    cargo test --frozen --release --bin mameuix
+    local targets=(--bin mameuix)
+    # After v0.1.8 the application, and with it the tests, moved to a library.
+    [[ ! -f src/lib.rs ]] || targets+=(--lib)
+    cargo test --frozen --release "${targets[@]}"
 }
 
 package() {

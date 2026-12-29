@@ -1,8 +1,10 @@
 //! Session state for the redesign shell — kept separate from legacy UI state.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
-use crate::models::RomStatus;
+use crate::mame::BgfxChainInfo;
+use crate::models::{FilterSettings, RomStatus, SortColumn, SortDirection};
 use crate::ui::panels::artwork_loader::ArtworkLoader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,6 +24,14 @@ pub enum RedesignNavTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetailTab {
+    #[default]
+    Overview,
+    Hardware,
+    SoftwareLists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RedesignCollection {
     #[default]
     AllGames,
@@ -29,17 +39,19 @@ pub enum RedesignCollection {
     Favorites,
     Missing,
     Issues,
+    RecentlyPlayed,
+    MostPlayed,
 }
 
 impl RedesignCollection {
     /// Match the ROM states represented by this collection.
     ///
-    /// Favorites are selected by the shared filter engine rather than ROM state.
-    /// Missing sets are deliberately excluded from Issues so the two collections
-    /// remain useful, disjoint views.
+    /// Favorites, RecentlyPlayed, and MostPlayed are filtered by config metadata
+    /// rather than ROM verification state. Missing sets are deliberately excluded
+    /// from Issues so the two collections remain useful, disjoint views.
     pub fn matches_status(self, status: RomStatus) -> bool {
         match self {
-            Self::AllGames | Self::Favorites => true,
+            Self::AllGames | Self::Favorites | Self::RecentlyPlayed | Self::MostPlayed => true,
             Self::Available => matches!(status, RomStatus::Available),
             Self::Missing => matches!(status, RomStatus::Missing),
             Self::Issues => matches!(
@@ -98,12 +110,19 @@ impl YearDecade {
 pub struct RedesignState {
     pub screen: RedesignScreen,
     pub detail_game_index: Option<usize>,
+    pub detail_tab: DetailTab,
+    pub software_search_buf: String,
+    pub selected_software: Option<(String, String)>,
     pub collection: RedesignCollection,
     pub selected_manufacturer: Option<String>,
+    pub selected_category: Option<String>,
     pub year_decade: Option<YearDecade>,
     pub chd_only: bool,
     pub manufacturer_open: bool,
+    pub category_open: bool,
     pub year_open: bool,
+    pub manufacturer_search_buf: String,
+    pub category_search_buf: String,
     /// The library sidebar becomes an on-demand drawer on narrow windows.
     pub narrow_sidebar_open: bool,
     pub expanded_parents: HashSet<String>,
@@ -114,17 +133,30 @@ pub struct RedesignState {
     /// Cached flattened row indices for the game table (rebuilt when filters change).
     pub table_rows: Vec<TableRow>,
     pub table_rows_dirty: bool,
+    /// Currently selected row index in `table_rows` for keyboard navigation.
+    pub selected_row: Option<usize>,
+    pub scroll_to_selected_row: bool,
+    /// Active table sort column & direction (synced with AppConfig).
+    pub sort_column: SortColumn,
+    pub sort_direction: SortDirection,
+    /// Whether the user explicitly clicked a column header for the current collection.
+    pub user_sort_override: bool,
     /// Cached sidebar stats (rebuilt when game list changes).
     pub sidebar_stats: SidebarStats,
     pub sidebar_stats_dirty: bool,
     /// Local search buffer — debounced before applying to filter_settings.
     pub search_text_buf: String,
     search_buf_initialized: bool,
+    filters_initialized: bool,
     pub search_debounce_deadline: Option<f64>,
     /// Avoid re-syncing filter_settings when nothing changed.
     filter_fingerprint: FilterFingerprint,
     /// Texture cache for artwork rendered by the redesign shell.
     pub artwork_loader: ArtworkLoader,
+    /// Cached BGFX chains discovered from disk for Settings -> Shaders.
+    pub discovered_bgfx_chains: Vec<BgfxChainInfo>,
+    pub bgfx_cache_key: Option<(Option<PathBuf>, Option<String>)>,
+    pub mame_validation_error: Option<String>,
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -132,8 +164,11 @@ struct FilterFingerprint {
     collection: RedesignCollection,
     chd_only: bool,
     manufacturer: Option<String>,
+    category: Option<String>,
     year_decade: Option<YearDecade>,
     search_text: String,
+    sort_column: SortColumn,
+    sort_direction: SortDirection,
 }
 
 #[derive(Default, Clone)]
@@ -143,8 +178,11 @@ pub struct SidebarStats {
     pub favorites: usize,
     pub missing: usize,
     pub issues: usize,
+    pub recently_played: usize,
+    pub most_played: usize,
     pub chd_count: usize,
     pub manufacturers: Vec<(String, usize)>,
+    pub categories: Vec<(String, usize)>,
     pub decades: Vec<YearDecade>,
     pub games_len: usize,
     pub hide_romless_systems: bool,
@@ -156,17 +194,49 @@ pub enum TableRow {
     Clone { index: usize },
 }
 
+impl TableRow {
+    pub fn game_index(&self) -> usize {
+        match *self {
+            Self::Parent { index, .. } | Self::Clone { index } => index,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardNavKey {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Enter,
+    Space,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryNavOutcome {
+    SelectionMoved { row: usize, game_index: usize },
+    LaunchGame(usize),
+    OpenDetail(usize),
+}
+
 impl Default for RedesignState {
     fn default() -> Self {
         Self {
             screen: RedesignScreen::default(),
             detail_game_index: None,
+            detail_tab: DetailTab::default(),
+            software_search_buf: String::new(),
+            selected_software: None,
             collection: RedesignCollection::default(),
             selected_manufacturer: None,
+            selected_category: None,
             year_decade: None,
             chd_only: false,
             manufacturer_open: false,
+            category_open: false,
             year_open: false,
+            manufacturer_search_buf: String::new(),
+            category_search_buf: String::new(),
             narrow_sidebar_open: false,
             expanded_parents: HashSet::new(),
             settings_section: SettingsSection::default(),
@@ -174,13 +244,22 @@ impl Default for RedesignState {
             style_applied: false,
             table_rows: Vec::new(),
             table_rows_dirty: true,
+            selected_row: None,
+            scroll_to_selected_row: false,
+            sort_column: SortColumn::Name,
+            sort_direction: SortDirection::Ascending,
+            user_sort_override: false,
             sidebar_stats: SidebarStats::default(),
             sidebar_stats_dirty: true,
             search_text_buf: String::new(),
             search_buf_initialized: false,
+            filters_initialized: false,
             search_debounce_deadline: None,
             filter_fingerprint: FilterFingerprint::default(),
             artwork_loader: ArtworkLoader::new(),
+            discovered_bgfx_chains: Vec::new(),
+            bgfx_cache_key: None,
+            mame_validation_error: None,
         }
     }
 }
@@ -196,11 +275,23 @@ impl RedesignState {
 
     pub fn open_detail(&mut self, game_index: usize) {
         self.detail_game_index = Some(game_index);
+        self.detail_tab = DetailTab::Overview;
+        self.software_search_buf.clear();
+        self.selected_software = None;
         self.screen = RedesignScreen::Detail;
     }
 
     pub fn back_to_library(&mut self) {
         self.screen = RedesignScreen::Library;
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.detail_game_index = None;
+        self.selected_row = None;
+        self.selected_software = None;
+        if self.screen == RedesignScreen::Detail {
+            self.back_to_library();
+        }
     }
 
     pub fn navigate_to(&mut self, tab: RedesignNavTab) {
@@ -226,6 +317,47 @@ impl RedesignState {
         }
     }
 
+    pub fn ensure_filters_initialized(
+        &mut self,
+        fs: &FilterSettings,
+        sort_column: SortColumn,
+        sort_direction: SortDirection,
+    ) {
+        if self.filters_initialized {
+            return;
+        }
+        self.filters_initialized = true;
+        self.sort_column = sort_column;
+        self.sort_direction = sort_direction;
+        self.chd_only = fs.other_filters.show_chd_games;
+        self.selected_manufacturer = fs
+            .selected_manufacturers
+            .iter()
+            .next()
+            .cloned()
+            .or_else(|| (!fs.manufacturer.is_empty()).then(|| fs.manufacturer.clone()));
+        self.selected_category = fs.catver_category.clone();
+        self.year_decade = fs
+            .year_from
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .and_then(YearDecade::from_year);
+        self.collection = if fs.other_filters.show_favorites || fs.show_favorites_only {
+            RedesignCollection::Favorites
+        } else if !fs.availability_filters.show_unavailable
+            && fs.availability_filters.show_available
+        {
+            RedesignCollection::Available
+        } else if !fs.availability_filters.show_available
+            && fs.availability_filters.show_unavailable
+        {
+            RedesignCollection::Missing
+        } else {
+            RedesignCollection::AllGames
+        };
+    }
+
     pub fn request_search_focus(&mut self) {
         self.search_focus_requested = true;
     }
@@ -242,21 +374,122 @@ impl RedesignState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn mark_filters_synced(
         &mut self,
         collection: RedesignCollection,
         chd_only: bool,
         manufacturer: &Option<String>,
+        category: &Option<String>,
         year_decade: Option<YearDecade>,
         search_text: &str,
+        sort_column: SortColumn,
+        sort_direction: SortDirection,
     ) {
         self.filter_fingerprint = FilterFingerprint {
             collection,
             chd_only,
             manufacturer: manufacturer.clone(),
+            category: category.clone(),
             year_decade,
             search_text: search_text.to_string(),
+            sort_column,
+            sort_direction,
         };
+    }
+
+    pub fn sync_selected_row_with_game(&mut self, selected_game: Option<usize>) {
+        self.selected_row = selected_game.and_then(|game_idx| {
+            self.table_rows
+                .iter()
+                .position(|row| row.game_index() == game_idx)
+        });
+    }
+
+    pub fn invalidate_bgfx_cache(&mut self) {
+        self.bgfx_cache_key = None;
+    }
+
+    pub fn apply_library_keyboard_nav(
+        &mut self,
+        key: KeyboardNavKey,
+        fallback_selected_game: Option<usize>,
+    ) -> Option<LibraryNavOutcome> {
+        const PAGE_STEP: usize = 20;
+
+        if self.table_rows.is_empty() {
+            return None;
+        }
+
+        let len = self.table_rows.len();
+        let current_row = self.selected_row.or_else(|| {
+            fallback_selected_game.and_then(|game_idx| {
+                self.table_rows
+                    .iter()
+                    .position(|row| row.game_index() == game_idx)
+            })
+        });
+
+        match key {
+            KeyboardNavKey::Up => {
+                let next_row = match current_row {
+                    Some(r) => r.saturating_sub(1),
+                    None => 0,
+                };
+                self.selected_row = Some(next_row);
+                self.scroll_to_selected_row = true;
+                Some(LibraryNavOutcome::SelectionMoved {
+                    row: next_row,
+                    game_index: self.table_rows[next_row].game_index(),
+                })
+            }
+            KeyboardNavKey::Down => {
+                let next_row = match current_row {
+                    Some(r) => (r + 1).min(len - 1),
+                    None => 0,
+                };
+                self.selected_row = Some(next_row);
+                self.scroll_to_selected_row = true;
+                Some(LibraryNavOutcome::SelectionMoved {
+                    row: next_row,
+                    game_index: self.table_rows[next_row].game_index(),
+                })
+            }
+            KeyboardNavKey::PageUp => {
+                let next_row = match current_row {
+                    Some(r) => r.saturating_sub(PAGE_STEP),
+                    None => 0,
+                };
+                self.selected_row = Some(next_row);
+                self.scroll_to_selected_row = true;
+                Some(LibraryNavOutcome::SelectionMoved {
+                    row: next_row,
+                    game_index: self.table_rows[next_row].game_index(),
+                })
+            }
+            KeyboardNavKey::PageDown => {
+                let next_row = match current_row {
+                    Some(r) => (r + PAGE_STEP).min(len - 1),
+                    None => PAGE_STEP.min(len - 1),
+                };
+                self.selected_row = Some(next_row);
+                self.scroll_to_selected_row = true;
+                Some(LibraryNavOutcome::SelectionMoved {
+                    row: next_row,
+                    game_index: self.table_rows[next_row].game_index(),
+                })
+            }
+            KeyboardNavKey::Enter => {
+                let row = current_row?;
+                let game_index = self.table_rows.get(row)?.game_index();
+                Some(LibraryNavOutcome::LaunchGame(game_index))
+            }
+            KeyboardNavKey::Space => {
+                let row = current_row?;
+                let game_index = self.table_rows.get(row)?.game_index();
+                Some(LibraryNavOutcome::OpenDetail(game_index))
+            }
+        }
     }
 }
 

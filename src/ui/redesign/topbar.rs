@@ -249,7 +249,12 @@ fn nav_tab_id(ui: &egui::Ui, tab: RedesignNavTab) -> egui::Id {
 }
 
 /// Quick escape hatch back to legacy UI from the redesign settings page.
-pub fn legacy_shell_switcher(ui: &mut egui::Ui, ui_shell: &mut UiShellMode, on_change: &mut bool) {
+pub fn legacy_shell_switcher(
+    ui: &mut egui::Ui,
+    active_shell: UiShellMode,
+    persisted_shell: &mut UiShellMode,
+    on_change: &mut bool,
+) {
     ui.add_space(8.0);
     ui.label(
         egui::RichText::new("UI shell")
@@ -261,8 +266,11 @@ pub fn legacy_shell_switcher(ui: &mut egui::Ui, ui_shell: &mut UiShellMode, on_c
         UiShellMode::LegacyClassic,
         UiShellMode::RedesignPreview,
     ] {
-        if ui.radio(*ui_shell == mode, mode.display_name()).clicked() {
-            *ui_shell = mode;
+        if ui
+            .radio(active_shell == mode, mode.display_name())
+            .clicked()
+        {
+            *persisted_shell = mode;
             *on_change = true;
         }
         ui.label(
@@ -307,5 +315,36 @@ mod tests {
             (minimum_extra..=maximum_extra).contains(&actual_extra),
             "letter spacing added {actual_extra}, expected {minimum_extra}..={maximum_extra}"
         );
+    }
+
+    #[test]
+    fn legacy_shell_switcher_updates_persisted_mode_across_all_shells() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let mut persisted = UiShellMode::RedesignPreview;
+        let mut changed = false;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                legacy_shell_switcher(
+                    ui,
+                    UiShellMode::RedesignPreview,
+                    &mut persisted,
+                    &mut changed,
+                );
+            });
+        });
+        assert!(!changed);
+        assert_eq!(persisted, UiShellMode::RedesignPreview);
+
+        // Verify all three UiShellMode options have distinct names and descriptions.
+        for mode in [
+            UiShellMode::LegacyDock,
+            UiShellMode::LegacyClassic,
+            UiShellMode::RedesignPreview,
+        ] {
+            assert!(!mode.display_name().is_empty());
+            assert!(!mode.description().is_empty());
+        }
     }
 }

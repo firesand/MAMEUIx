@@ -1,0 +1,36 @@
+#!/bin/sh
+# Builds rmame, watches it run a few of your games without a window, and builds
+# it again around what it saw. The games run the same, 10 to 40 % faster.
+# Usage: crates/rmame-linux/tuned-build [SET ...]
+set -eu
+cd "$(dirname -- "$0")/../.."
+work=$PWD/target/tuned
+[ "$#" != 0 ] || set -- sf2 mslug ket ddonpach ibara
+
+# The tool that reads the recordings comes with LLVM, or from
+# "rustup component add llvm-tools".
+tool=$(ls "$(rustc --print sysroot)"/lib/rustlib/*/bin/llvm-profdata 2>/dev/null | head -n 1)
+[ -n "$tool" ] || tool=$(command -v llvm-profdata) || {
+    echo "llvm-profdata is missing. Install LLVM or run: rustup component add llvm-tools" >&2
+    exit 1
+}
+build() {
+    RUSTFLAGS="$1" CARGO_TARGET_DIR="$2" cargo build --release --locked -p rmame-linux --bin rmame
+}
+
+rm -rf "$work/seen"
+build "-C profile-generate=$work/seen" "$work/watch"
+played=0
+for set in "$@"; do
+    echo "Watching $set"
+    if "$work/watch/release/rmame" "$set" --frames 2400 >/dev/null; then played=$((played + 1)); fi
+done
+[ "$played" != 0 ] || {
+    echo "None of these games could run. Name some you have, or see: rmame set roms FOLDER" >&2
+    exit 1
+}
+"$tool" merge -o "$work/seen.profdata" "$work/seen"
+build "-C profile-use=$work/seen.profdata" "$work/build"
+mkdir -p target/release
+install -m755 "$work/build/release/rmame" target/release/rmame
+echo "Ready: target/release/rmame, tuned on $played games"

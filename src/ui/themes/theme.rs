@@ -152,15 +152,7 @@ impl ThemeHelper {
     /// Styling untuk play game button dengan warna hijau
     pub fn play_game_button(ui: &mut egui::Ui, theme: &UiTheme, text: &str) -> egui::Response {
         let button = egui::Button::new(text).fill(theme.play_button_color);
-
-        let response = ui.add(button);
-
-        // Change color on hover
-        if response.hovered() {
-            ui.colored_label(theme.play_button_hover_color, text);
-        }
-
-        response
+        ui.add(button)
     }
 
     /// Styling untuk gamepad icon dengan warna merah
@@ -196,14 +188,7 @@ impl ThemeHelper {
             theme.secondary_accent_color
         };
 
-        let response = ui.colored_label(color, "★");
-
-        // Change color on hover
-        if response.hovered() {
-            ui.colored_label(theme.favorite_star_hover_color, "★");
-        }
-
-        response
+        ui.colored_label(color, "★")
     }
 
     /// Styling untuk status text dengan warna yang sesuai

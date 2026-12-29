@@ -72,19 +72,19 @@ impl GameIndexManager {
 
     /// Build game index for fast lookup - CRITICAL for performance!
     pub fn build_game_index(&mut self, games: &[Game], favorites: &HashSet<String>) {
-        println!("Building optimized game index for {} games...", games.len());
+        log::debug!("Building optimized game index for {} games...", games.len());
         let start = Instant::now();
 
-        self.game_index = Some(GameIndex::build(games.to_vec(), favorites.clone()));
+        self.game_index = Some(GameIndex::build_from_slice(games, favorites.clone()));
 
         let elapsed = start.elapsed();
-        println!("Game index built in {:.2}s", elapsed.as_secs_f32());
+        log::debug!("Game index built in {:.2}s", elapsed.as_secs_f32());
 
         // Initialize enhanced search engine with games data
         if let Some(ref mut search_engine) = self.enhanced_search
             && let Err(e) = search_engine.initialize_fulltext_index(games)
         {
-            eprintln!("Warning: Failed to initialize full-text search: {}", e);
+            log::warn!("Failed to initialize full-text search: {}", e);
         }
 
         // Force filter update with new index
@@ -97,7 +97,7 @@ impl GameIndexManager {
         games: &[Game],
         _selected_filter: FilterCategory, // Deprecated parameter, kept for compatibility
         filter_settings: &FilterSettings,
-        _hidden_categories: &HashSet<String>,
+        hidden_categories: &HashSet<String>,
         hardware_filter: Option<&HardwareFilter>,
     ) {
         if !self.filter_cache_dirty
@@ -121,6 +121,7 @@ impl GameIndexManager {
             games,
             filter_settings,
             &favorites,
+            hidden_categories,
             hardware_filter,
         );
 
@@ -128,8 +129,11 @@ impl GameIndexManager {
         // the complete filter state: a query cached for one manufacturer or
         // decade must never replace the result for another selection.
         if !filter_settings.search_text.is_empty() {
-            let search_key =
-                Self::filtered_search_cache_key(filter_settings, self.search_all_fields);
+            let search_key = Self::filtered_search_cache_key(
+                filter_settings,
+                hidden_categories,
+                self.search_all_fields,
+            );
 
             if let Some(ref index) = self.game_index {
                 if let Some(cached) = index.get_cached_search(&search_key) {
@@ -167,22 +171,32 @@ impl GameIndexManager {
 
         let elapsed = start.elapsed();
         if elapsed.as_millis() > 50 {
-            println!(
-                "Warning: Filter update took {}ms for {} results",
+            log::warn!(
+                "Filter update took {}ms for {} results",
                 elapsed.as_millis(),
                 self.filtered_games_cache.len()
             );
         }
     }
 
-    fn filtered_search_cache_key(filters: &FilterSettings, all_fields: bool) -> String {
+    fn filtered_search_cache_key(
+        filters: &FilterSettings,
+        hidden_categories: &HashSet<String>,
+        all_fields: bool,
+    ) -> String {
         let mut manufacturers: Vec<_> = filters.selected_manufacturers.iter().collect();
         manufacturers.sort_unstable();
+        let mut hidden: Vec<_> = if filters.apply_hidden_categories {
+            hidden_categories.iter().collect()
+        } else {
+            Vec::new()
+        };
+        hidden.sort_unstable();
 
         // Prefix keeps these final-result entries separate from the legacy list
         // widgets, which still cache plain text queries in the same GameIndex.
         format!(
-            "__manager_v2__|q={:?}|mode={:?}|all_fields={all_fields}|availability={}:{}|status={}:{}|other={}:{}:{}|mfr={:?}|year={:?}:{:?}|hardware={:?}:{:?}:{:?}|hide_romless={}",
+            "__manager_v4__|q={:?}|mode={:?}|all_fields={all_fields}|availability={}:{}|status={}:{}|other={}:{}:{}|mfr={:?}|year={:?}:{:?}|hardware={:?}:{:?}:{:?}|catver={:?}|apply_hidden={}|hidden={:?}|hide_romless={}",
             filters.search_text,
             filters.search_mode,
             filters.availability_filters.show_available,
@@ -198,6 +212,9 @@ impl GameIndexManager {
             filters.cpu_filter,
             filters.device_filter,
             filters.sound_filter,
+            filters.catver_category,
+            filters.apply_hidden_categories,
+            hidden,
             filters.hide_romless_systems,
         )
     }
@@ -208,6 +225,7 @@ impl GameIndexManager {
         games: &[Game],
         filters: &FilterSettings,
         favorites: &HashSet<String>,
+        hidden_categories: &HashSet<String>,
         hardware_filter: Option<&HardwareFilter>,
     ) {
         let hardware_fields_active = !filters.cpu_filter.is_empty()
@@ -243,18 +261,12 @@ impl GameIndexManager {
                     }
                 };
 
-                // OTHERS check (OR within category)
+                // OTHERS check (AND across active predicates)
                 let others_match = {
                     let others = &filters.other_filters;
-                    // If no filters selected, show all
-                    if !others.show_favorites && !others.show_parents_only && !others.show_chd_games
-                    {
-                        true
-                    } else {
-                        (others.show_favorites && favorites.contains(&game.name))
-                            || (others.show_parents_only && !game.is_clone)
-                            || (others.show_chd_games && game.requires_chd)
-                    }
+                    (!others.show_favorites || favorites.contains(&game.name))
+                        && (!others.show_parents_only || !game.is_clone)
+                        && (!others.show_chd_games || game.requires_chd)
                 };
 
                 let hardware_match = if !hardware_fields_active {
@@ -270,12 +282,22 @@ impl GameIndexManager {
                     false
                 };
 
+                let catver_match = filters
+                    .catver_category
+                    .as_ref()
+                    .is_none_or(|cat| &game.category == cat);
+
+                let hidden_match =
+                    !filters.apply_hidden_categories || !hidden_categories.contains(&game.category);
+
                 // AND logic between categories
                 filters.rom_requirement_matches(game.requires_roms)
                     && availability_match
                     && status_match
                     && others_match
                     && hardware_match
+                    && catver_match
+                    && hidden_match
                     && filters.manufacturer_matches(&game.manufacturer)
                     && filters.year_matches(&game.year)
             } else {
@@ -291,15 +313,33 @@ impl GameIndexManager {
         hardware_filter: Option<&HardwareFilter>,
     ) -> bool {
         match search_mode {
-            SearchMode::Cpu => hardware_filter
-                .map(|hw| hw.game_uses_cpu(&game.name, search_lower))
-                .unwrap_or(false),
-            SearchMode::Device => hardware_filter
-                .map(|hw| hw.game_uses_device(&game.name, search_lower))
-                .unwrap_or(false),
-            SearchMode::Sound => hardware_filter
-                .map(|hw| hw.game_uses_sound(&game.name, search_lower))
-                .unwrap_or(false),
+            SearchMode::Cpu => {
+                hardware_filter.is_some_and(|hw| hw.game_uses_cpu(&game.name, search_lower))
+                    || game.cpus.iter().any(|c| {
+                        c.name.to_lowercase().contains(search_lower)
+                            || c.tag.to_lowercase().contains(search_lower)
+                    })
+            }
+            SearchMode::Device => {
+                hardware_filter.is_some_and(|hw| hw.game_uses_device(&game.name, search_lower))
+                    || game.controls.to_lowercase().contains(search_lower)
+                    || game.driver.to_lowercase().contains(search_lower)
+                    || game.displays.iter().any(|d| {
+                        d.display_type.to_lowercase().contains(search_lower)
+                            || d.tag.to_lowercase().contains(search_lower)
+                    })
+                    || game
+                        .software_lists
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(search_lower))
+            }
+            SearchMode::Sound => {
+                hardware_filter.is_some_and(|hw| hw.game_uses_sound(&game.name, search_lower))
+                    || game.audio_chips.iter().any(|c| {
+                        c.name.to_lowercase().contains(search_lower)
+                            || c.tag.to_lowercase().contains(search_lower)
+                    })
+            }
             _ => false,
         }
     }
@@ -312,40 +352,28 @@ impl GameIndexManager {
         search_mode: &SearchMode,
         hardware_filter: Option<&HardwareFilter>,
     ) {
-        // Keep enhanced search semantics even after ROM requirements or other
-        // facets narrow the library. Each engine filters before its result cap.
-        if matches!(
-            search_mode,
-            SearchMode::FuzzySearch | SearchMode::FullText | SearchMode::Regex
-        ) {
-            if let Some(ref mut search_engine) = self.enhanced_search {
-                match search_engine.enhanced_search_candidates(
+        let all_fields = self.search_all_fields
+            && matches!(search_mode, SearchMode::GameTitle | SearchMode::TitleOrRom);
+
+        // The engine searches the current candidates only, so a limit on its
+        // results never drops a game that the other filters let through.
+        if let Some(ref mut search_engine) = self.enhanced_search {
+            self.filtered_games_cache = if all_fields {
+                search_engine.search_every_field(games, &self.filtered_games_cache, search_text)
+            } else {
+                search_engine.search_candidates(
                     games,
-                    &self.filtered_games_cache,
+                    Some(&self.filtered_games_cache),
                     search_text,
                     search_mode,
-                ) {
-                    Ok(results) => {
-                        let result_set: HashSet<usize> = results.into_iter().collect();
-                        self.filtered_games_cache
-                            .retain(|idx| result_set.contains(idx));
-                    }
-                    Err(error) => {
-                        // Invalid patterns/queries must not silently turn into
-                        // literal title searches with different matching rules.
-                        eprintln!("Enhanced search failed: {error}");
-                        self.filtered_games_cache.clear();
-                    }
-                }
-            } else {
-                self.filtered_games_cache.clear();
-            }
+                    hardware_filter,
+                )
+            };
             return;
         }
 
-        // Field-specific modes retain exact substring matching within their field.
+        // Fallback: basic search without the engine
         let search_lower = search_text.to_lowercase();
-        let all_fields = self.search_all_fields;
         let matches = |idx: &usize| {
             games.get(*idx).is_some_and(|game| {
                 Self::text_search_match(
@@ -381,20 +409,14 @@ impl GameIndexManager {
         hardware_filter: Option<&HardwareFilter>,
     ) -> bool {
         match search_mode {
-            // Every word must be found, each in any of the fields, so that
-            // "cave 1997" finds what Cave released in 1997.
-            SearchMode::GameTitle if all_fields => {
-                let fields = [
-                    game.description.to_lowercase(),
-                    game.name.to_lowercase(),
-                    game.manufacturer.to_lowercase(),
-                    game.year.to_lowercase(),
-                ];
-                search_lower
-                    .split_whitespace()
-                    .all(|word| fields.iter().any(|field| field.contains(word)))
-            }
+            SearchMode::GameTitle if all_fields => search_lower
+                .split_whitespace()
+                .all(|word| EnhancedSearchEngine::any_field_contains(game, word)),
             SearchMode::GameTitle => game.description.to_lowercase().contains(search_lower),
+            SearchMode::TitleOrRom => {
+                game.description.to_lowercase().contains(search_lower)
+                    || game.name.to_lowercase().contains(search_lower)
+            }
             SearchMode::Manufacturer => game.manufacturer.to_lowercase().contains(search_lower),
             SearchMode::RomFileName => game.name.to_lowercase().contains(search_lower),
             SearchMode::Year => game.year.to_lowercase().contains(search_lower),
@@ -563,6 +585,12 @@ impl GameIndexManager {
     }
 }
 
+impl Default for GameIndexManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Game index statistics
 #[derive(Debug, Clone)]
 pub struct GameIndexStats {
@@ -594,17 +622,17 @@ mod tests {
             is_device: false,
             is_bios: false,
             controls: String::new(),
-            requires_roms: true,
             requires_chd: false,
             chd_name: None,
             verification_status: None,
+            ..Default::default()
         }
     }
 
     fn manager_with_index(games: &[Game]) -> GameIndexManager {
         let mut manager = GameIndexManager::new();
         manager.enhanced_search = None;
-        manager.game_index = Some(GameIndex::build(games.to_vec(), HashSet::new()));
+        manager.game_index = Some(GameIndex::build_from_slice(games, HashSet::new()));
         manager
     }
 
@@ -616,142 +644,6 @@ mod tests {
             &HashSet::new(),
             None,
         );
-    }
-
-    #[test]
-    fn a_single_search_box_finds_by_manufacturer_year_and_set_name() {
-        let games = vec![
-            game("ddonpach", "DoDonPachi", "Cave", "1997"),
-            game("esprade", "ESP Ra.De.", "Cave", "1998"),
-            game("cavelon", "Cavelon", "Jetsoft", "1983"),
-            game("sf2", "Street Fighter II", "Capcom", "1991"),
-        ];
-        let mut manager = manager_with_index(&games);
-        let mut filters = FilterSettings {
-            search_text: "cave".into(),
-            ..FilterSettings::default()
-        };
-
-        // The Game Title mode of the legacy shells keeps to the title.
-        update(&mut manager, &games, &filters);
-        assert_eq!(manager.get_filtered_games(), [2]);
-
-        // The same stored filters behind a single search box.
-        assert!(manager.set_search_all_fields(true));
-        update(&mut manager, &games, &filters);
-        assert_eq!(manager.get_filtered_games(), [0, 1, 2]);
-
-        // Every word must be found, each in any field.
-        for (query, expected) in [
-            ("CAVE 1997", vec![0]),
-            ("1991", vec![3]),
-            ("esprade", vec![1]),
-            ("fighter capcom", vec![3]),
-            ("cave capcom", vec![]),
-        ] {
-            filters.search_text = query.into();
-            manager.mark_cache_dirty();
-            update(&mut manager, &games, &filters);
-            assert_eq!(manager.get_filtered_games(), expected, "{query}");
-        }
-
-        // Switching back refreshes the results of an unchanged query.
-        filters.search_text = "cave".into();
-        manager.mark_cache_dirty();
-        update(&mut manager, &games, &filters);
-        assert_eq!(manager.get_filtered_games(), [0, 1, 2]);
-        assert!(manager.set_search_all_fields(false));
-        update(&mut manager, &games, &filters);
-        assert_eq!(manager.get_filtered_games(), [2]);
-        assert!(!manager.set_search_all_fields(false));
-    }
-
-    #[test]
-    fn an_all_fields_search_stays_within_the_other_filters() {
-        let mut games = vec![
-            game("ddonpach", "DoDonPachi", "Cave", "1997"),
-            game("esprade", "ESP Ra.De.", "Cave", "1998"),
-            game("cavelon", "Cavelon", "Jetsoft", "1983"),
-            game("cavesys", "Cave System Board", "Cave", "1997"),
-        ];
-        games[3].requires_roms = false;
-        let mut manager = manager_with_index(&games);
-        manager.set_search_all_fields(true);
-        let mut filters = FilterSettings {
-            search_text: "cave".into(),
-            ..FilterSettings::default()
-        };
-
-        // Systems that need no ROMs stay hidden while that filter is on.
-        update(&mut manager, &games, &filters);
-        assert_eq!(manager.get_filtered_games(), [0, 1, 2]);
-        filters.hide_romless_systems = false;
-        update(&mut manager, &games, &filters);
-        assert_eq!(manager.get_filtered_games(), [0, 1, 2, 3]);
-
-        // A decade and a manufacturer narrow the search further.
-        filters.year_from = "1990".into();
-        filters.year_to = "1997".into();
-        manager.mark_cache_dirty();
-        update(&mut manager, &games, &filters);
-        assert_eq!(manager.get_filtered_games(), [0, 3]);
-        filters.year_from.clear();
-        filters.year_to.clear();
-        filters.selected_manufacturers.insert("Jetsoft".into());
-        manager.mark_cache_dirty();
-        update(&mut manager, &games, &filters);
-        assert_eq!(manager.get_filtered_games(), [2]);
-    }
-
-    #[test]
-    fn romless_toggle_invalidates_same_query_results_in_both_directions() {
-        let mut games = vec![
-            game("arcade", "ROM Arcade", "Maker", "1980"),
-            game("system", "ROM-less System", "Maker", "1980"),
-            game("bios", "ROM BIOS", "Maker", "1980"),
-        ];
-        games[1].requires_roms = false;
-        games[2].is_bios = true;
-        games[2].is_device = true;
-        let mut manager = manager_with_index(&games);
-        let mut filters = FilterSettings {
-            search_text: "ROM".into(),
-            ..FilterSettings::default()
-        };
-        for (hide, expected) in [
-            (true, vec![0, 2]),
-            (false, vec![0, 1, 2]),
-            (true, vec![0, 2]),
-        ] {
-            filters.hide_romless_systems = hide;
-            // Do not manually invalidate: the exclusion itself is part of cache state.
-            update(&mut manager, &games, &filters);
-            assert_eq!(manager.get_filtered_games(), expected, "hide={hide}");
-        }
-    }
-
-    #[test]
-    fn favorites_and_parent_filter_cannot_restore_romless_systems() {
-        let mut games = vec![
-            game("arcade", "Arcade", "Maker", "1980"),
-            game("system", "System", "Maker", "1980"),
-        ];
-        games[1].requires_roms = false;
-        let mut manager = manager_with_index(&games);
-        manager
-            .game_index
-            .as_mut()
-            .unwrap()
-            .favorites
-            .insert("system".into());
-        let mut filters = FilterSettings::default();
-        filters.other_filters.show_favorites = true;
-        filters.other_filters.show_parents_only = true;
-        update(&mut manager, &games, &filters);
-        assert_eq!(manager.get_filtered_games(), &[0]);
-        filters.hide_romless_systems = false;
-        update(&mut manager, &games, &filters);
-        assert_eq!(manager.get_filtered_games(), &[0, 1]);
     }
 
     #[test]
@@ -835,7 +727,7 @@ mod tests {
         games.push(game("target", "zzzz Street zzzz", "Capcom", "1987"));
 
         let mut manager = GameIndexManager::new();
-        manager.game_index = Some(GameIndex::build(games.clone(), HashSet::new()));
+        manager.game_index = Some(GameIndex::build_from_slice(&games, HashSet::new()));
         let mut filters = FilterSettings {
             search_text: "Street".to_string(),
             ..FilterSettings::default()
@@ -845,6 +737,348 @@ mod tests {
         update(&mut manager, &games, &filters);
 
         assert_eq!(manager.get_filtered_games(), &[target_index]);
+    }
+
+    #[test]
+    fn build_game_index_uses_slice_without_duplicating_games() {
+        let games = vec![game("pacman", "Pac-Man", "Namco", "1980")];
+        let mut manager = GameIndexManager::new();
+        manager.build_game_index(&games, &HashSet::new());
+
+        let index = manager.game_index.as_ref().expect("index built");
+        assert_eq!(index.parent_games, vec![0]);
+        assert_eq!(index.get_game_index("pacman"), Some(0));
+    }
+
+    #[test]
+    fn others_filters_are_anded_together() {
+        let mut fav_only = game("fav_only", "Fav Only", "Namco", "1980");
+        fav_only.requires_chd = false;
+        let mut chd_only = game("chd_only", "CHD Only", "Namco", "1995");
+        chd_only.requires_chd = true;
+        let mut fav_and_chd_clone = game("fav_chd_clone", "Fav CHD Clone", "Namco", "1996");
+        fav_and_chd_clone.requires_chd = true;
+        fav_and_chd_clone.is_clone = true;
+        let mut fav_chd_parent = game("fav_chd_parent", "Fav CHD Parent", "Namco", "1996");
+        fav_chd_parent.requires_chd = true;
+
+        let games = vec![fav_only, chd_only, fav_and_chd_clone, fav_chd_parent];
+        let mut favs = HashSet::new();
+        favs.insert("fav_only".to_string());
+        favs.insert("fav_chd_clone".to_string());
+        favs.insert("fav_chd_parent".to_string());
+
+        let mut manager = GameIndexManager::new();
+        manager.build_game_index(&games, &favs);
+
+        let mut filters = FilterSettings::default();
+        filters.other_filters.show_favorites = true;
+        filters.other_filters.show_chd_games = true;
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), &[2, 3]);
+
+        filters.other_filters.show_parents_only = true;
+        manager.mark_cache_dirty();
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), &[3]);
+    }
+
+    #[test]
+    fn hidden_categories_and_catver_category_filter_and_cache_key_isolation() {
+        let mut g1 = game("g1", "Maze Classic", "Namco", "1980");
+        g1.category = "Maze".to_string();
+        let mut g2 = game("g2", "Quiz Mature", "Capcom", "1990");
+        g2.category = "Quiz".to_string();
+        let mut g3 = game("g3", "Maze Deluxe", "Namco", "1982");
+        g3.category = "Maze".to_string();
+
+        let games = vec![g1, g2, g3];
+        let mut manager = GameIndexManager::new();
+        manager.build_game_index(&games, &HashSet::new());
+
+        let mut hidden = HashSet::new();
+        hidden.insert("Quiz".to_string());
+
+        let mut filters = FilterSettings {
+            search_text: "Classic".to_string(),
+            apply_hidden_categories: true,
+            ..FilterSettings::default()
+        };
+
+        manager.update_filtered_games_cache(&games, FilterCategory::All, &filters, &hidden, None);
+        assert_eq!(manager.get_filtered_games(), &[0]);
+
+        // Disabling apply_hidden_categories must not hit stale hidden-category cache
+        filters.search_text = "Quiz".to_string();
+        manager.mark_cache_dirty();
+        manager.update_filtered_games_cache(&games, FilterCategory::All, &filters, &hidden, None);
+        assert!(manager.get_filtered_games().is_empty());
+
+        filters.apply_hidden_categories = false;
+        manager.mark_cache_dirty();
+        manager.update_filtered_games_cache(&games, FilterCategory::All, &filters, &hidden, None);
+        assert_eq!(manager.get_filtered_games(), &[1]);
+
+        // catver_category filters and stays isolated in cache keys
+        filters.search_text = "Maze".to_string();
+        filters.catver_category = Some("Maze".to_string());
+        manager.mark_cache_dirty();
+        manager.update_filtered_games_cache(&games, FilterCategory::All, &filters, &hidden, None);
+        assert_eq!(manager.get_filtered_games(), &[0, 2]);
+
+        filters.catver_category = Some("Quiz".to_string());
+        manager.mark_cache_dirty();
+        manager.update_filtered_games_cache(&games, FilterCategory::All, &filters, &hidden, None);
+        assert!(manager.get_filtered_games().is_empty());
+    }
+
+    #[test]
+    fn scoped_search_and_hardware_filter_over_narrowed_candidates_without_500_doc_cap() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        let mut games: Vec<Game> = (0..650)
+            .map(|i| {
+                let mut g = game(
+                    &format!("arc{i:03}"),
+                    &format!("Arcade Runner {i:03}"),
+                    if i % 2 == 0 { "Capcom" } else { "Namco" },
+                    "1988",
+                );
+                if i == 640 {
+                    g.cpus.push(ChipInfo {
+                        chip_type: "cpu".to_string(),
+                        tag: "maincpu".to_string(),
+                        name: "Zilog Z80".to_string(),
+                        clock: Some(4_000_000),
+                    });
+                    g.audio_chips.push(ChipInfo {
+                        chip_type: "audio".to_string(),
+                        tag: "ym2151".to_string(),
+                        name: "Yamaha YM2151".to_string(),
+                        clock: Some(3_579_545),
+                    });
+                    g.displays.push(DisplayInfo {
+                        tag: "screen".to_string(),
+                        display_type: "vector".to_string(),
+                        ..Default::default()
+                    });
+                }
+                g
+            })
+            .collect();
+
+        // Add one game matched via HardwareFilter INI
+        games.push(game("ini_z80", "INI Z80 Game", "Capcom", "1988"));
+        let mut cpu_ini = NamedTempFile::new().unwrap();
+        writeln!(cpu_ini, "[Zilog Z80]\nini_z80").unwrap();
+        let hw = HardwareFilter::load_from_ini_files(Some(cpu_ini.path()), None, None).unwrap();
+
+        let mut manager = GameIndexManager::new();
+        manager.build_game_index(&games, &HashSet::new());
+
+        // > 500 matches in FullText must not truncate at 500
+        let mut filters = FilterSettings {
+            search_text: "Arcade".to_string(),
+            search_mode: SearchMode::FullText,
+            ..FilterSettings::default()
+        };
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games().len(), 650);
+
+        // Narrowed by manufacturer + Regex mode (and invalid partial regex must not panic)
+        filters.selected_manufacturers.insert("Capcom".to_string());
+        filters.search_mode = SearchMode::Regex;
+        filters.search_text = r"^Arcade Runner 640$".to_string();
+        manager.mark_cache_dirty();
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), &[640]);
+
+        filters.search_text = "[unclosed".to_string();
+        manager.mark_cache_dirty();
+        update(&mut manager, &games, &filters);
+        assert!(manager.get_filtered_games().is_empty());
+
+        // FuzzySearch over narrowed candidates
+        filters.search_mode = SearchMode::FuzzySearch;
+        filters.search_text = "INIZ80".to_string();
+        manager.mark_cache_dirty();
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), &[650]);
+
+        // Cpu/Sound/Device search over narrowed candidates with HardwareFilter + -listxml chips
+        filters.search_mode = SearchMode::Cpu;
+        filters.search_text = "z80".to_string();
+        manager.mark_cache_dirty();
+        manager.update_filtered_games_cache(
+            &games,
+            FilterCategory::All,
+            &filters,
+            &HashSet::new(),
+            Some(&hw),
+        );
+        assert_eq!(manager.get_filtered_games(), &[640, 650]);
+
+        filters.search_mode = SearchMode::Sound;
+        filters.search_text = "ym2151".to_string();
+        manager.mark_cache_dirty();
+        manager.update_filtered_games_cache(
+            &games,
+            FilterCategory::All,
+            &filters,
+            &HashSet::new(),
+            Some(&hw),
+        );
+        assert_eq!(manager.get_filtered_games(), &[640]);
+
+        filters.search_mode = SearchMode::Device;
+        filters.search_text = "vector".to_string();
+        manager.mark_cache_dirty();
+        manager.update_filtered_games_cache(
+            &games,
+            FilterCategory::All,
+            &filters,
+            &HashSet::new(),
+            Some(&hw),
+        );
+        assert_eq!(manager.get_filtered_games(), &[640]);
+    }
+    #[test]
+    fn a_single_search_box_finds_by_manufacturer_year_and_set_name() {
+        let games = vec![
+            game("ddonpach", "DoDonPachi", "Cave", "1997"),
+            game("esprade", "ESP Ra.De.", "Cave", "1998"),
+            game("cavelon", "Cavelon", "Jetsoft", "1983"),
+            game("sf2", "Street Fighter II", "Capcom", "1991"),
+        ];
+        for engine in [
+            None,
+            Some(EnhancedSearchEngine::new(SearchConfig::default())),
+        ] {
+            let mut manager = manager_with_index(&games);
+            manager.enhanced_search = engine;
+            let mut filters = FilterSettings {
+                search_text: "cave".into(),
+                ..FilterSettings::default()
+            };
+
+            // The Game Title mode of the legacy shells keeps to the title.
+            update(&mut manager, &games, &filters);
+            assert_eq!(manager.get_filtered_games(), [2]);
+
+            // The same stored filters behind a single search box.
+            assert!(manager.set_search_all_fields(true));
+            update(&mut manager, &games, &filters);
+            assert_eq!(manager.get_filtered_games(), [0, 1, 2]);
+
+            // Every word must be found, each in any field.
+            for (query, expected) in [
+                ("CAVE 1997", vec![0]),
+                ("1991", vec![3]),
+                ("esprade", vec![1]),
+                ("fighter capcom", vec![3]),
+                ("cave capcom", vec![]),
+            ] {
+                filters.search_text = query.into();
+                manager.mark_cache_dirty();
+                update(&mut manager, &games, &filters);
+                assert_eq!(manager.get_filtered_games(), expected, "{query}");
+            }
+
+            // Switching back refreshes the results of an unchanged query.
+            filters.search_text = "cave".into();
+            manager.mark_cache_dirty();
+            update(&mut manager, &games, &filters);
+            assert_eq!(manager.get_filtered_games(), [0, 1, 2]);
+            assert!(manager.set_search_all_fields(false));
+            update(&mut manager, &games, &filters);
+            assert_eq!(manager.get_filtered_games(), [2]);
+            assert!(!manager.set_search_all_fields(false));
+        }
+    }
+
+    #[test]
+    fn an_all_fields_search_stays_within_the_other_filters() {
+        let mut games = vec![
+            game("ddonpach", "DoDonPachi", "Cave", "1997"),
+            game("esprade", "ESP Ra.De.", "Cave", "1998"),
+            game("cavelon", "Cavelon", "Jetsoft", "1983"),
+            game("cavesys", "Cave System Board", "Cave", "1997"),
+        ];
+        games[3].requires_roms = false;
+        let mut manager = manager_with_index(&games);
+        manager.set_search_all_fields(true);
+        let mut filters = FilterSettings {
+            search_text: "cave".into(),
+            ..FilterSettings::default()
+        };
+
+        // Systems that need no ROMs stay hidden while that filter is on.
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [0, 1, 2]);
+        filters.hide_romless_systems = false;
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [0, 1, 2, 3]);
+
+        // A decade and a manufacturer narrow the search further.
+        filters.year_from = "1990".into();
+        filters.year_to = "1997".into();
+        manager.mark_cache_dirty();
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [0, 3]);
+        filters.year_from.clear();
+        filters.year_to.clear();
+        filters.selected_manufacturers.insert("Jetsoft".into());
+        manager.mark_cache_dirty();
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), [2]);
+    }
+
+    #[test]
+    fn romless_toggle_invalidates_same_query_results_in_both_directions() {
+        let mut games = vec![
+            game("arcade", "ROM Arcade", "Maker", "1980"),
+            game("system", "ROM-less System", "Maker", "1980"),
+            game("bios", "ROM BIOS", "Maker", "1980"),
+        ];
+        games[1].requires_roms = false;
+        games[2].is_bios = true;
+        games[2].is_device = true;
+        let mut manager = manager_with_index(&games);
+        let mut filters = FilterSettings {
+            search_text: "ROM".into(),
+            ..FilterSettings::default()
+        };
+        for (hide, expected) in [
+            (true, vec![0, 2]),
+            (false, vec![0, 1, 2]),
+            (true, vec![0, 2]),
+        ] {
+            filters.hide_romless_systems = hide;
+            // Do not manually invalidate: the exclusion itself is part of cache state.
+            update(&mut manager, &games, &filters);
+            assert_eq!(manager.get_filtered_games(), expected, "hide={hide}");
+        }
+    }
+
+    #[test]
+    fn favorites_and_parent_filter_cannot_restore_romless_systems() {
+        let mut games = vec![
+            game("arcade", "Arcade", "Maker", "1980"),
+            game("system", "System", "Maker", "1980"),
+        ];
+        games[1].requires_roms = false;
+        let mut manager = manager_with_index(&games);
+        let favorites = &mut manager.game_index.as_mut().unwrap().favorites;
+        favorites.extend(["arcade".into(), "system".into()]);
+        let mut filters = FilterSettings::default();
+        filters.other_filters.show_favorites = true;
+        filters.other_filters.show_parents_only = true;
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), &[0]);
+        filters.hide_romless_systems = false;
+        update(&mut manager, &games, &filters);
+        assert_eq!(manager.get_filtered_games(), &[0, 1]);
     }
 
     #[test]
@@ -952,7 +1186,8 @@ mod tests {
         let games = vec![game("bracket", "A title with [ bracket", "Maker", "1990")];
         let mut manager = GameIndexManager::new();
         manager.build_game_index(&games, &HashSet::new());
-        for mode in [SearchMode::Regex, SearchMode::FullText] {
+        // Full text looks for plain words, where a bracket is an ordinary sign.
+        for (mode, found) in [(SearchMode::Regex, vec![]), (SearchMode::FullText, vec![0])] {
             let filters = FilterSettings {
                 search_mode: mode.clone(),
                 search_text: "[".into(),
@@ -960,7 +1195,7 @@ mod tests {
             };
             manager.mark_cache_dirty();
             update(&mut manager, &games, &filters);
-            assert!(manager.get_filtered_games().is_empty(), "{mode:?}");
+            assert_eq!(manager.get_filtered_games(), found, "{mode:?}");
         }
     }
 
@@ -1018,7 +1253,6 @@ mod tests {
             HardwareFilter::load_from_ini_files(Some(&cpu), Some(&device), Some(&sound)).unwrap();
         let mut misleading = game("wrong_fields", "Unrelated", "Sega", "1987");
         misleading.driver = "Z80".into();
-        misleading.controls = "V9938".into();
         misleading.category = "YM2151".into();
         let games = vec![
             game("hardware_game", "Hardware game", "Sega", "1987"),

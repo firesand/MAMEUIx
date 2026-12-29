@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config cmake \
+            build-essential pkg-config \
             libx11-dev libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev \
             libxcb-shape0-dev \
@@ -36,7 +36,11 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             libssl-dev \
-            libasound2-dev
+            libasound2-dev libudev-dev
+          # A test opens the MAMEUIx window on a virtual screen. These are
+          # loaded only then, so no -dev package above brings them all in.
+          sudo apt-get install -y \
+            libxkbcommon-x11-0 libegl1 libgl1 libgl1-mesa-dri
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -45,7 +49,10 @@ jobs:
         run: cargo check --locked
 
       - name: cargo test
-        run: cargo test --bin mameuix --locked
+        run: cargo test --locked
+
+      - name: Test the Rust arcade cores and Linux player without external ROMs
+        run: cargo test --locked -p 'rmame-*'
 
       - name: Installer regressions (isolated commands)
         run: python3 tests/installer-regressions.py
@@ -80,7 +87,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config cmake \
+            build-essential pkg-config \
             libx11-dev libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev \
             libxcb-shape0-dev \

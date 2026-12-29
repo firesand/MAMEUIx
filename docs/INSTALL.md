@@ -67,7 +67,7 @@ sudo apt install build-essential curl pkg-config cmake git mame \
     libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
     libxcb-shape0-dev libxcb-xfixes0-dev libxrandr-dev \
     libxinerama-dev libxcursor-dev libxi-dev libxkbcommon-dev \
-    libwayland-dev
+    libxkbcommon-x11-0 libwayland-dev
 ```
 
 ### Fedora and related distributions
@@ -75,7 +75,8 @@ sudo apt install build-essential curl pkg-config cmake git mame \
 ```bash
 sudo dnf install gcc gcc-c++ curl pkgconf-pkg-config cmake git mame \
     libxcb-devel libxkbcommon-devel libX11-devel libXcursor-devel \
-    libXi-devel libXinerama-devel libXrandr-devel wayland-devel
+    libXi-devel libXinerama-devel libXrandr-devel wayland-devel \
+    libxkbcommon-x11
 ```
 
 ### Arch Linux and related distributions

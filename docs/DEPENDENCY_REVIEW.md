@@ -45,6 +45,17 @@ to fixed releases:
   already bring in. Last-played timestamps are written as RFC 3339 in UTC
   instead of local time with an offset.
 
+## Update — 2026-12-28
+
+- **Tantivy removed.** Full-text search runs in memory, so the pinned
+  development revision described above, and its lru dependency, are gone. zstd
+  now comes in through zip alone.
+- **serde_json 1.0.157, zbus 5.19.1.** Fixed releases for advisories published
+  since the last update.
+- **Yanked releases** of serde and owned_ttf_parser were replaced. ab_glyph had
+  to move to 0.2.33 with owned_ttf_parser 0.25.3.
+- **rmame-core** reads ROM sets with the same zip 9.7 as the application.
+
 Five maintenance-only advisories remain explicitly recorded in `deny.toml`:
 
 - **RUSTSEC-2024-0436 / paste 1.0.15.** Required by egui_dock 0.17 and image

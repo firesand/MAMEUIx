@@ -27,6 +27,16 @@ const PREFIX_PARSE_BUDGET: usize = 64 * 1024 * 1024;
 /// Names tried for a copy made within one second of another.
 const BACKUP_NAME_ATTEMPTS: u32 = 100;
 
+/// Settings that moved. Their values are taken over when the file is read, so
+/// they are neither unknown nor lost.
+const MOVED: [&str; 5] = [
+    "rom_dirs",
+    ".screen.frame_skipping",
+    ".miscellaneous.bilinear",
+    ".miscellaneous.update_pause",
+    ".miscellaneous.switch_resolutions_to_fit",
+];
+
 /// Most setting names listed in a notice before the rest are counted.
 const NOTICE_LIST_LIMIT: usize = 5;
 
@@ -40,7 +50,7 @@ pub struct LoadedConfig {
 
 pub fn load_config() -> LoadedConfig {
     match config_path() {
-        Ok(path) => load_config_from(&path),
+        Ok(path) => load_config_from_path(&path),
         Err(error) => LoadedConfig {
             config: AppConfig::default(),
             notice: Some(format!("{error}. Default settings are in use.")),
@@ -49,9 +59,20 @@ pub fn load_config() -> LoadedConfig {
 }
 
 pub fn save_config(config: &AppConfig) -> Result<()> {
-    save_config_to(&config_path()?, config)
+    save_config_to_path(config, &config_path()?)
 }
 
+/// Tests get a folder of their own. Some save as the running program does, and
+/// must never replace the settings of whoever runs them.
+#[cfg(test)]
+fn config_path() -> Result<PathBuf> {
+    thread_local! {
+        static OWN: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    Ok(OWN.with(|folder| folder.path().join(CONFIG_FILE)))
+}
+
+#[cfg(not(test))]
 fn config_path() -> Result<PathBuf> {
     Ok(dirs::config_dir()
         .context("The configuration directory could not be determined")?
@@ -59,7 +80,7 @@ fn config_path() -> Result<PathBuf> {
         .join(CONFIG_FILE))
 }
 
-fn load_config_from(path: &Path) -> LoadedConfig {
+pub fn load_config_from_path(path: &Path) -> LoadedConfig {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -167,23 +188,30 @@ fn parse_config(contents: &str) -> Parsed {
         })
     });
 
-    // The shell choice is stored near the end of the file, beyond most damage.
-    if damaged {
-        if contents.contains("ui_shell = \"RedesignPreview\"") {
-            config.preferences.ui_shell = UiShellMode::RedesignPreview;
-        } else if contents.contains("ui_shell = \"LegacyClassic\"") {
-            config.preferences.ui_shell = UiShellMode::LegacyClassic;
-        }
-    }
+    config.migrate_legacy_fields();
+
     // Files written before the shell choice existed only say whether the dock
-    // layout was in use.
-    if !contents.contains("ui_shell") {
-        config.preferences.ui_shell = if config.preferences.use_dock_layout {
-            UiShellMode::LegacyDock
-        } else {
-            UiShellMode::LegacyClassic
-        };
+    // layout was in use. Both are stored near the end of the file, beyond most
+    // damage, so they are looked for in the text.
+    let written = |setting: &str| contents.lines().any(|line| line.trim() == setting);
+    let shell = [
+        (
+            "ui_shell = \"RedesignPreview\"",
+            UiShellMode::RedesignPreview,
+        ),
+        ("ui_shell = \"LegacyClassic\"", UiShellMode::LegacyClassic),
+        ("ui_shell = \"LegacyDock\"", UiShellMode::LegacyDock),
+        ("use_dock_layout = true", UiShellMode::LegacyDock),
+        ("use_dock_layout = false", UiShellMode::LegacyClassic),
+    ]
+    .into_iter()
+    .find(|(setting, _)| written(setting));
+    if let Some((_, shell)) = shell
+        && (damaged || !contents.contains("ui_shell"))
+    {
+        config.preferences.ui_shell = shell;
     }
+    config.preferences.sync_legacy_layout_flag();
 
     let unknown = if nothing_recovered {
         Vec::new()
@@ -330,7 +358,8 @@ fn collect_unknown(
             for (key, value) in stored {
                 path.push(key.clone());
                 let name = path.join(".");
-                if !reset.contains(&name) {
+                let moved = MOVED.iter().any(|end| name == *end || name.ends_with(end));
+                if !moved && !reset.contains(&name) {
                     match written.get(key) {
                         Some(written) => collect_unknown(value, written, path, reset, unknown),
                         // A known setting that is unset is left out when
@@ -464,7 +493,7 @@ fn backup_name(stamp: &str, attempt: u32) -> String {
     }
 }
 
-fn save_config_to(path: &Path, config: &AppConfig) -> Result<()> {
+pub fn save_config_to_path(config: &AppConfig, path: &Path) -> Result<()> {
     let contents = toml::to_string_pretty(config)?;
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)?;
@@ -859,8 +888,8 @@ mod tests {
     fn settings_of_another_version_are_named_and_the_known_ones_kept() {
         let config = rich_config();
         let mut stored = canonical(&config);
-        stored.insert("last_selected_game".into(), "pacman".into());
-        stored.insert("window_maximized".into(), true.into());
+        stored.insert("last_cabinet".into(), "pacman".into());
+        stored.insert("window_opacity".into(), true.into());
         at(&mut stored, &["preferences"]).insert("future_flag".into(), 3.into());
         at(&mut stored, &["game_properties", "pacman", "display"])
             .insert("hdr".into(), true.into());
@@ -874,9 +903,9 @@ mod tests {
             sorted(parsed.unknown),
             [
                 "game_properties.pacman.display.hdr",
-                "last_selected_game",
+                "last_cabinet",
                 "preferences.future_flag",
-                "window_maximized",
+                "window_opacity",
             ]
         );
         assert_eq!(canonical(&parsed.config), canonical(&config));
@@ -897,17 +926,17 @@ mod tests {
         let path = directory.path().join(CONFIG_FILE);
         let mut stored = canonical(&rich_config());
         stored.insert("theme".into(), "NoSuchTheme".into());
-        stored.insert("window_maximized".into(), true.into());
+        stored.insert("window_opacity".into(), true.into());
         let original = toml::to_string(&stored).unwrap();
         fs::write(&path, &original).unwrap();
 
-        let loaded = load_config_from(&path);
+        let loaded = load_config_from_path(&path);
         let notice = loaded.notice.expect("the user must be told");
         assert!(
             notice.contains("reset to their defaults: theme."),
             "{notice}"
         );
-        assert!(notice.contains("next saved: window_maximized."), "{notice}");
+        assert!(notice.contains("next saved: window_opacity."), "{notice}");
         // Loading leaves the file alone and keeps one copy of it.
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         let files = files_in(directory.path());
@@ -918,15 +947,15 @@ mod tests {
         assert_eq!(fs::read_to_string(&copy).unwrap(), original);
 
         // Starting again without saving does not pile up identical copies.
-        assert!(load_config_from(&path).notice.is_some());
+        assert!(load_config_from_path(&path).notice.is_some());
         assert_eq!(files_in(directory.path()), files);
 
         // Saving replaces the file; the copy still holds what was found.
-        save_config_to(&path, &loaded.config).unwrap();
+        save_config_to_path(&loaded.config, &path).unwrap();
         assert_ne!(fs::read_to_string(&path).unwrap(), original);
         assert_eq!(fs::read_to_string(&copy).unwrap(), original);
         assert_eq!(files_in(directory.path()), files);
-        let reloaded = load_config_from(&path);
+        let reloaded = load_config_from_path(&path);
         assert_eq!(reloaded.notice, None);
         assert_eq!(canonical(&reloaded.config), canonical(&loaded.config));
     }
@@ -934,7 +963,7 @@ mod tests {
     #[test]
     fn a_missing_file_gives_default_settings_without_a_notice() {
         let directory = tempfile::tempdir().unwrap();
-        let loaded = load_config_from(&directory.path().join(CONFIG_FILE));
+        let loaded = load_config_from_path(&directory.path().join(CONFIG_FILE));
         assert_eq!(loaded.notice, None);
         assert_eq!(canonical(&loaded.config), canonical(&AppConfig::default()));
         assert_eq!(files_in(directory.path()), Vec::<String>::new());
@@ -951,7 +980,7 @@ mod tests {
         bytes[position] = 0xFF;
         fs::write(&path, &bytes).unwrap();
 
-        let loaded = load_config_from(&path);
+        let loaded = load_config_from_path(&path);
         let notice = loaded.notice.unwrap();
         assert!(notice.contains("not valid UTF-8"), "{notice}");
         assert_eq!(loaded.config.favorite_games.len(), 2);
@@ -969,7 +998,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         fs::write(path.join("contents"), "kept").unwrap();
 
-        let loaded = load_config_from(&path);
+        let loaded = load_config_from_path(&path);
         let notice = loaded.notice.unwrap();
         assert!(notice.contains("could not be read"), "{notice}");
         assert!(!path.exists());
@@ -983,8 +1012,8 @@ mod tests {
         );
 
         // The next save writes a new file instead of failing.
-        save_config_to(&path, &loaded.config).unwrap();
-        assert_eq!(load_config_from(&path).notice, None);
+        save_config_to_path(&loaded.config, &path).unwrap();
+        assert_eq!(load_config_from_path(&path).notice, None);
     }
 
     #[test]
@@ -992,11 +1021,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nested").join(CONFIG_FILE);
         let config = rich_config();
-        save_config_to(&path, &config).unwrap();
-        save_config_to(&path, &config).unwrap();
+        save_config_to_path(&config, &path).unwrap();
+        save_config_to_path(&config, &path).unwrap();
         assert_eq!(files_in(path.parent().unwrap()), [CONFIG_FILE]);
 
-        let loaded = load_config_from(&path);
+        let loaded = load_config_from_path(&path);
         assert_eq!(loaded.notice, None);
         assert_eq!(canonical(&loaded.config), canonical(&config));
     }
@@ -1018,7 +1047,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &path).unwrap();
 
         let config = rich_config();
-        save_config_to(&path, &config).unwrap();
+        save_config_to_path(&config, &path).unwrap();
 
         assert!(
             fs::symlink_metadata(&path)
@@ -1033,8 +1062,183 @@ mod tests {
         assert_eq!(files_in(&dotfiles), ["mameuix.toml"]);
         assert_eq!(files_in(&config_home), [CONFIG_FILE]);
         assert_eq!(
-            canonical(&load_config_from(&path).config),
+            canonical(&load_config_from_path(&path).config),
             canonical(&config)
         );
+    }
+
+    #[test]
+    fn missing_and_minimal_configs_default_to_redesign_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does_not_exist.toml");
+        let cfg = load_config_from_path(&missing).config;
+        assert_eq!(cfg.preferences.ui_shell, UiShellMode::RedesignPreview);
+        assert!(!cfg.preferences.use_dock_layout);
+
+        let minimal = dir.path().join("minimal.toml");
+        fs::write(&minimal, "selected_mame_index = 0\n").unwrap();
+        let cfg = load_config_from_path(&minimal).config;
+        assert_eq!(cfg.preferences.ui_shell, UiShellMode::RedesignPreview);
+
+        let partial_prefs = dir.path().join("partial_prefs.toml");
+        fs::write(&partial_prefs, "[preferences]\nlanguage = \"English\"\n").unwrap();
+        let cfg = load_config_from_path(&partial_prefs).config;
+        assert_eq!(cfg.preferences.ui_shell, UiShellMode::RedesignPreview);
+    }
+
+    #[test]
+    fn legacy_config_with_duplicate_and_unknown_keys_migrates_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let legacy_toml = r#"
+selected_mame_index = 0
+rom_dirs = ["/roms/arcade", "/roms/legacy_only"]
+rom_paths = ["/roms/arcade", "/roms/chd"]
+
+[filter_settings]
+search_text = ""
+hide_romless_systems = true
+
+[default_game_properties.display]
+use_bilinear_filtering = false
+update_main_window_during_pause = false
+
+[default_game_properties.screen.frame_skipping]
+automatic = true
+draw_every_frame = 2
+
+[default_game_properties.miscellaneous]
+bilinear = true
+update_pause = true
+switch_resolutions_to_fit = true
+switchres = false
+
+[preferences]
+use_dock_layout = false
+"#;
+        fs::write(&path, legacy_toml).unwrap();
+
+        let cfg = load_config_from_path(&path).config;
+        assert_eq!(cfg.preferences.ui_shell, UiShellMode::LegacyClassic);
+        assert_eq!(
+            cfg.rom_paths,
+            vec![
+                PathBuf::from("/roms/arcade"),
+                PathBuf::from("/roms/chd"),
+                PathBuf::from("/roms/legacy_only"),
+            ]
+        );
+        assert!(cfg.default_game_properties.display.use_bilinear_filtering);
+        assert!(
+            cfg.default_game_properties
+                .display
+                .update_main_window_during_pause
+        );
+        assert!(cfg.default_game_properties.miscellaneous.switchres);
+        assert!(cfg.default_game_properties.screen.auto_frameskip);
+
+        // Also test explicit legacy dock migration
+        let dock_path = dir.path().join("dock.toml");
+        fs::write(&dock_path, "[preferences]\nuse_dock_layout = true\n").unwrap();
+        let dock_cfg = load_config_from_path(&dock_path).config;
+        assert_eq!(dock_cfg.preferences.ui_shell, UiShellMode::LegacyDock);
+    }
+
+    #[test]
+    fn atomic_save_round_trips_ui_state_and_leaves_no_tmp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+
+        let mut cfg = AppConfig {
+            theme: Theme::MidnightBlack,
+            window_width: Some(1440.0),
+            window_height: Some(900.0),
+            window_maximized: true,
+            dock_state_json: Some("{\"tabs\":[\"games\"]}".to_string()),
+            last_selected_game: Some("pacman".to_string()),
+            ..Default::default()
+        };
+        cfg.rom_paths.push(PathBuf::from("/roms/mame"));
+
+        save_config_to_path(&cfg, &path).unwrap();
+
+        assert!(path.exists());
+        assert!(!path.with_extension("toml.tmp").exists());
+
+        let saved_text = fs::read_to_string(&path).unwrap();
+        assert!(!saved_text.contains("rom_dirs"));
+        assert!(!saved_text.contains("bilinear ="));
+        assert!(!saved_text.contains("update_pause ="));
+        assert!(!saved_text.contains("switch_resolutions_to_fit ="));
+        assert!(!saved_text.contains("frame_skipping"));
+
+        let reloaded = load_config_from_path(&path).config;
+        assert_eq!(reloaded.theme, Theme::MidnightBlack);
+        assert_eq!(reloaded.window_width, Some(1440.0));
+        assert_eq!(reloaded.window_height, Some(900.0));
+        assert!(reloaded.window_maximized);
+        assert_eq!(
+            reloaded.dock_state_json.as_deref(),
+            Some("{\"tabs\":[\"games\"]}")
+        );
+        assert_eq!(reloaded.last_selected_game.as_deref(), Some("pacman"));
+        assert_eq!(reloaded.rom_paths, vec![PathBuf::from("/roms/mame")]);
+    }
+
+    #[test]
+    fn load_syncs_use_dock_layout_flag_from_ui_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dock_synced.toml");
+        fs::write(
+            &path,
+            "[preferences]\nui_shell = \"LegacyDock\"\nuse_dock_layout = false\n",
+        )
+        .unwrap();
+
+        let cfg = load_config_from_path(&path).config;
+        assert_eq!(cfg.preferences.ui_shell, UiShellMode::LegacyDock);
+        assert!(cfg.preferences.use_dock_layout);
+    }
+
+    #[test]
+    fn tests_never_touch_the_real_settings() {
+        save_config(&rich_config()).unwrap();
+        assert!(load_config().config.game_stats.contains_key("pacman"));
+        let real = dirs::config_dir().unwrap();
+        assert!(!config_path().unwrap().starts_with(real));
+    }
+
+    #[test]
+    fn a_broken_last_line_costs_no_statistics() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(CONFIG_FILE);
+        let mut config = rich_config();
+        config.last_selected_game = Some("ket".into());
+        config.game_stats.get_mut("pacman").unwrap().play_count = 177;
+        let text = toml::to_string_pretty(&config).unwrap();
+        let broken = format!("{text}\nbroken = oops\n");
+        fs::write(&path, &broken).unwrap();
+
+        let loaded = load_config_from_path(&path);
+        assert!(loaded.notice.unwrap().contains("is damaged"));
+        save_config_to_path(&loaded.config, &path).unwrap();
+        let again = load_config_from_path(&path).config;
+        assert_eq!(again.game_stats["pacman"].play_count, 177);
+        assert_eq!(again.last_selected_game.as_deref(), Some("ket"));
+        let kept = files_in(directory.path());
+        assert_eq!(
+            fs::read_to_string(directory.path().join(&kept[1])).unwrap(),
+            broken
+        );
+    }
+
+    #[test]
+    fn settings_that_moved_are_taken_over_without_a_notice() {
+        let text = "rom_dirs = [\"/roms\"]\n\
+                    [default_game_properties.miscellaneous]\nbilinear = true\n\
+                    [default_game_properties.screen.frame_skipping]\nautomatic = true\n";
+        let parsed = parse_config(text);
+        assert!(parsed.is_exact(), "{:?}", parsed.unknown);
+        assert_eq!(parsed.config.rom_paths, [PathBuf::from("/roms")]);
     }
 }

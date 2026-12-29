@@ -178,10 +178,17 @@ impl CategoryManager {
     }
 }
 
+impl Default for CategoryManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub enum SearchMode {
     #[default]
     GameTitle,
+    TitleOrRom,
     Manufacturer,
     RomFileName,
     Year,

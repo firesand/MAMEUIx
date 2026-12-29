@@ -6,8 +6,8 @@ use crate::ui::components::advanced_mame_settings::AdvancedMameSettingsDialog;
 use crate::ui::components::directories::DirectoriesDialog;
 use crate::ui::components::game_properties::GamePropertiesDialog;
 use crate::ui::components::hidden_categories::HiddenCategoriesDialog;
-use crate::ui::components::mame_finder::{FoundMame, MameFinderDialog};
-use crate::ui::components::preferences::PreferencesDialog;
+use crate::ui::components::mame_finder::{FoundMame, MameFinderDialog, MameSelectionAction};
+use crate::ui::components::preferences::{PreferencesDialog, PreferencesOutcome};
 use crate::ui::components::rom_info::RomInfoDialog;
 use crate::ui::components::rom_verify::{RomVerifyDialog, VerificationManager};
 use eframe::egui;
@@ -21,6 +21,7 @@ pub enum DialogAction {
     StartInitialLoad,
     ReloadCategories,
     OnDirectoriesChanged,
+    FiltersChanged,
 }
 
 /// Enum representing all available dialog types
@@ -234,7 +235,7 @@ impl DialogManager {
 
         // Preferences Dialog
         if self.is_dialog_open(DialogType::Preferences) {
-            PreferencesDialog::show(
+            let outcome = PreferencesDialog::show_transactional(
                 ctx,
                 &mut config.preferences,
                 &mut config.theme,
@@ -244,9 +245,7 @@ impl DialogManager {
                 config.catver_ini_path.is_some(),
             );
 
-            // Check if dialog was closed
-            if !self.is_dialog_open(DialogType::Preferences) {
-                // Save config when preferences dialog is closed
+            if outcome == PreferencesOutcome::Saved {
                 actions.push(DialogAction::SaveConfig);
             }
         }
@@ -256,9 +255,14 @@ impl DialogManager {
             && let Some(idx) = selected_game
             && let Some(game) = games.get(idx)
         {
-            RomInfoDialog::show(
+            let verification = self
+                .rom_verify_dialog
+                .verification_manager()
+                .get_result(&game.name);
+            RomInfoDialog::show_with_verification(
                 ctx,
                 game,
+                verification.as_ref(),
                 self.dialog_states.get_mut(&DialogType::RomInfo).unwrap(),
             );
         }
@@ -270,6 +274,7 @@ impl DialogManager {
 
         // Hidden Categories Dialog
         if self.is_dialog_open(DialogType::HiddenCategories) {
+            let prev_hidden = config.hidden_categories.clone();
             HiddenCategoriesDialog::show(
                 ctx,
                 &mut config.hidden_categories,
@@ -278,22 +283,29 @@ impl DialogManager {
                     .get_mut(&DialogType::HiddenCategories)
                     .unwrap(),
             );
+            if config.hidden_categories != prev_hidden {
+                actions.push(DialogAction::FiltersChanged);
+                actions.push(DialogAction::SaveConfig);
+            }
         }
 
         // MAME Finder Dialog
         if self.is_dialog_open(DialogType::MameFinder) {
             if !self.found_mame_executables.is_empty() {
-                if MameFinderDialog::show_selection_dialog(
+                match MameFinderDialog::show_selection_dialog_action(
                     ctx,
                     &self.found_mame_executables,
                     config,
                     self.dialog_states.get_mut(&DialogType::MameFinder).unwrap(),
                 ) {
-                    actions.push(DialogAction::SaveConfig);
-                    actions.push(DialogAction::StartInitialLoad);
-                } else if !self.is_dialog_open(DialogType::MameFinder) {
-                    // User chose to browse manually
-                    self.open_dialog(DialogType::ManualMame);
+                    MameSelectionAction::Selected => {
+                        actions.push(DialogAction::SaveConfig);
+                        actions.push(DialogAction::StartInitialLoad);
+                    }
+                    MameSelectionAction::BrowseManually => {
+                        self.open_dialog(DialogType::ManualMame);
+                    }
+                    MameSelectionAction::Closed | MameSelectionAction::Pending => {}
                 }
             } else {
                 // No MAME found, show manual selection
@@ -368,19 +380,19 @@ impl DialogManager {
     /// Initialize MAME finder dialog
     pub fn initialize_mame_finder(&mut self, config: &AppConfig) -> bool {
         if config.mame_executables.is_empty() {
-            println!("First launch detected - searching for MAME executables...");
+            log::info!("First launch detected - searching for MAME executables...");
             let found_mames = MameFinderDialog::find_mame_executables();
 
             if !found_mames.is_empty() {
-                println!("Found {} MAME executable(s)", found_mames.len());
+                log::info!("Found {} MAME executable(s)", found_mames.len());
                 for mame in &found_mames {
-                    println!("  - {} ({})", mame.path, mame.version);
+                    log::debug!("  - {} ({})", mame.path, mame.version);
                 }
                 self.set_found_mame_executables(found_mames);
                 self.open_dialog(DialogType::MameFinder);
                 return true;
             } else {
-                println!("No MAME executables found in standard locations");
+                log::info!("No MAME executables found in standard locations");
                 self.open_dialog(DialogType::ManualMame);
                 return true;
             }
@@ -405,5 +417,160 @@ impl DialogManager {
             self.close_dialog(dialog_type);
         }
         // self.rom_verify_dialog.close(); // Commented out as close method doesn't exist
+    }
+}
+
+impl Default for DialogManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_text_center_in_shape(shape: &egui::epaint::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == text => {
+                Some(t.pos + egui::vec2(6.0, 6.0))
+            }
+            egui::epaint::Shape::Vec(children) => children
+                .iter()
+                .find_map(|c| find_text_center_in_shape(c, text)),
+            _ => None,
+        }
+    }
+
+    fn find_text_center(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        output
+            .shapes
+            .iter()
+            .find_map(|c| find_text_center_in_shape(&c.shape, text))
+    }
+
+    fn find_window_close_center(output: &egui::FullOutput) -> Option<egui::Pos2> {
+        fn collect_rects(shape: &egui::epaint::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.rect.width() > 200.0 && r.rect.height() > 120.0 =>
+                {
+                    out.push(r.rect);
+                }
+                egui::epaint::Shape::Vec(children) => {
+                    for c in children {
+                        collect_rects(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for c in &output.shapes {
+            collect_rects(&c.shape, &mut rects);
+        }
+        rects
+            .into_iter()
+            .max_by(|a, b| a.area().total_cmp(&b.area()))
+            .map(|w| egui::pos2(w.max.x - 14.0, w.min.y + 14.0))
+    }
+
+    fn run_render(
+        mgr: &mut DialogManager,
+        ctx: &egui::Context,
+        config: &mut AppConfig,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Vec<DialogAction>) {
+        let mut actions = Vec::new();
+        let mut need_reload = false;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                actions = mgr.render_dialogs(ctx, config, &[], None, None, &mut need_reload);
+            },
+        );
+        (out, actions)
+    }
+
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn preferences_cancel_does_not_emit_save_config_and_ok_does() {
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        let mut mgr = DialogManager::new();
+        mgr.open_dialog(DialogType::Preferences);
+
+        let _ = run_render(&mut mgr, &ctx, &mut config, vec![]);
+        let (out, actions) = run_render(&mut mgr, &ctx, &mut config, vec![]);
+        assert!(actions.is_empty());
+
+        let cancel_pos = find_text_center(&out, "Cancel").expect("Cancel button");
+        let (_, cancel_actions) = run_render(&mut mgr, &ctx, &mut config, click_events(cancel_pos));
+        assert!(
+            cancel_actions.is_empty(),
+            "Cancel must not emit SaveConfig, got {:?}",
+            cancel_actions
+        );
+        assert!(!mgr.is_dialog_open(DialogType::Preferences));
+
+        mgr.open_dialog(DialogType::Preferences);
+        let _ = run_render(&mut mgr, &ctx, &mut config, vec![]);
+        let (out2, _) = run_render(&mut mgr, &ctx, &mut config, vec![]);
+        let ok_pos = find_text_center(&out2, "OK").expect("OK button");
+        let (_, ok_actions) = run_render(&mut mgr, &ctx, &mut config, click_events(ok_pos));
+        assert!(
+            ok_actions
+                .iter()
+                .any(|a| matches!(a, DialogAction::SaveConfig))
+        );
+    }
+
+    #[test]
+    fn mame_finder_x_close_does_not_force_manual_mame() {
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        let mut mgr = DialogManager::new();
+        mgr.set_found_mame_executables(vec![FoundMame {
+            path: "/usr/bin/mame".to_string(),
+            version: "0.289".to_string(),
+            game_count: 48000,
+        }]);
+        mgr.open_dialog(DialogType::MameFinder);
+
+        let _ = run_render(&mut mgr, &ctx, &mut config, vec![]);
+        let (out, _) = run_render(&mut mgr, &ctx, &mut config, vec![]);
+        let x_pos = find_window_close_center(&out).expect("Window close button");
+        let (_, actions) = run_render(&mut mgr, &ctx, &mut config, click_events(x_pos));
+
+        assert!(actions.is_empty());
+        assert!(!mgr.is_dialog_open(DialogType::MameFinder));
+        assert!(
+            !mgr.is_dialog_open(DialogType::ManualMame),
+            "Closing MameFinder with X must NOT open ManualMame"
+        );
     }
 }

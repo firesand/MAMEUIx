@@ -1,5 +1,15 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// Fingerprint of the loaded category file for cache invalidation
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategorySourceMetadata {
+    pub source_path: PathBuf,
+    pub source_size: u64,
+    pub source_mtime_secs: u64,
+    pub source_mtime_nanos: u32,
+}
 
 /// Sections of a folder-format file that configure a frontend's folder tree
 /// rather than list games.
@@ -10,6 +20,7 @@ const FOLDER_SETTINGS_SECTIONS: [&str; 2] = ["FOLDER_SETTINGS", "ROOT_FOLDER"];
 #[derive(Clone, Debug)]
 pub struct CategoryLoader {
     pub categories: HashMap<String, String>,
+    source_metadata: Option<CategorySourceMetadata>,
 }
 
 impl CategoryLoader {
@@ -21,12 +32,31 @@ impl CategoryLoader {
                 format!("catver.ini not found at: {:?}", catver_path),
             ));
         }
+        let metadata = std::fs::metadata(catver_path)?;
+        let (source_mtime_secs, source_mtime_nanos) = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+
         // These files are not always valid UTF-8; a stray byte must not cost
         // every category.
         let bytes = std::fs::read(catver_path)?;
         Ok(Self {
             categories: parse_categories(&String::from_utf8_lossy(&bytes)),
+            source_metadata: Some(CategorySourceMetadata {
+                source_path: catver_path.to_path_buf(),
+                source_size: metadata.len(),
+                source_mtime_secs,
+                source_mtime_nanos,
+            }),
         })
+    }
+
+    /// Returns fingerprint metadata for the loaded category file
+    pub fn source_metadata(&self) -> Option<&CategorySourceMetadata> {
+        self.source_metadata.as_ref()
     }
 
     /// Gets the category for a game by its name (case-insensitive)
@@ -145,6 +175,10 @@ mod tests {
         assert_eq!(loader.get_category("pacman"), Some("Maze / Collect"));
         assert_eq!(loader.get_category("sf2"), Some("Fighter / Versus"));
         assert_eq!(loader.get_category("unknown"), None);
+
+        let meta = loader.source_metadata().unwrap();
+        assert_eq!(meta.source_path, temp_file.path());
+        assert!(meta.source_size > 0);
     }
 
     #[test]

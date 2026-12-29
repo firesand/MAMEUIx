@@ -2,11 +2,15 @@
 // File utama yang mengkoordinasikan seluruh aplikasi
 // FIXED VERSION dengan optimasi untuk handle 48,000+ games
 
-use crate::mame::{GameExit, GameScanner};
+use crate::mame::{GameExit, GameScanner, PluginSupport};
 use crate::models::*;
 use crate::ui::components::mame_finder::MameFinderDialog;
+use crate::ui::components::preferences::PreferencesDialog;
 use crate::ui::components::steam_ui::SteamUi;
-use crate::ui::dock::{DockTab, MameTabViewer, create_default_layout, dock_style};
+use crate::ui::dock::{
+    DockTab, MameTabViewer, create_default_layout, dock_style, restore_dock_state,
+    serialize_dock_state,
+};
 use crate::ui::notifications::NotificationManager;
 use crate::ui::panels::{
     ArtworkPanel, GameIndexManager, GameList, GameListView, HistoryPanel, IconManager,
@@ -18,8 +22,9 @@ use crate::utils::hardware_filter::HardwareFilter;
 use crate::utils::rom_utils::RomLoader;
 use eframe::egui;
 use egui_dock::DockState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,7 +37,7 @@ fn can_start_mame_load(stage: LoadingStage) -> bool {
     )
 }
 
-/// Record a finished MAME run in the play statistics. A run that did not exit
+/// Record a finished run in the play statistics. A run that did not exit
 /// successfully is not a play: nothing is recorded and its reason is returned
 /// so the caller can show it.
 fn record_game_exit(config: &mut AppConfig, exit: &GameExit) -> Option<String> {
@@ -64,6 +69,7 @@ impl PerPassRenderGuard {
         if self.last_rendered_pass == Some(pass) {
             return false;
         }
+
         self.last_rendered_pass = Some(pass);
         true
     }
@@ -73,11 +79,11 @@ pub struct MameApp {
     // Core data
     pub config: AppConfig,
     pub games: Vec<Game>,
-    pub game_metadata: HashMap<String, Game>,
 
     // UI state
     pub selected_filter: FilterCategory, // DEPRECATED - kept for compatibility during transition
     pub selected_game: Option<usize>,
+    pub runtime_shell_override: Option<UiShellMode>,
 
     // UI components
     pub game_list: GameList,
@@ -89,13 +95,8 @@ pub struct MameApp {
 
     // Data organization
     pub all_manufacturers: Vec<String>,
+    pub category_manager: CategoryManager,
     pub expanded_parents: HashMap<String, bool>,
-
-    // Exits reported by the thread that watches each launched MAME process.
-    game_exit_tx: mpsc::Sender<GameExit>,
-    game_exit_rx: mpsc::Receiver<GameExit>,
-    // Lets a watcher thread wake the UI when MAME exits while the window is idle.
-    repaint_ctx: egui::Context,
 
     // Icon management
     pub icon_manager: IconManager,
@@ -112,8 +113,25 @@ pub struct MameApp {
     // Performance optimization fields
     pub game_index_manager: GameIndexManager, // Game indexing, filtering, and search management
     pub performance_manager: PerformanceManager, // Monitor FPS dan lag
+    pub last_verify_gen: u64,
 
-    // Category management - REMOVED
+    // Exits reported by the thread that watches each launched game.
+    game_exit_tx: mpsc::Sender<GameExit>,
+    game_exit_rx: mpsc::Receiver<GameExit>,
+    // Lets a watcher thread wake the UI when a game exits while the window is idle.
+    repaint_ctx: egui::Context,
+    pub last_launch_error: Option<(String, String)>,
+
+    // Async plugin support info modal
+    plugin_info_rx: Option<mpsc::Receiver<Result<PluginSupport, String>>>,
+    plugin_info_window_open: bool,
+    plugin_info_loading: bool,
+    plugin_info_result: Option<Result<PluginSupport, String>>,
+
+    // Exit & viewport state tracking
+    confirm_exit_modal_open: bool,
+    last_fullscreen_applied: bool,
+    last_pref_window_size: (f32, f32),
 
     // Dialog management
     pub dialog_manager: DialogManager,
@@ -128,41 +146,41 @@ pub struct MameApp {
     pub dock_tree: DockState<DockTab>,
     pub hardware_filter: Option<HardwareFilter>,
     pub notifications: NotificationManager,
-    pub redesign_shell: RedesignShell,
+    pub redesign_shell: Option<RedesignShell>,
 }
 
 impl MameApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, loaded: crate::config::LoadedConfig) -> Self {
         // Register named Public Sans weight families before the first UI pass.
         // Redesign styles can then safely reference them without affecting the
         // legacy shell's default proportional font family.
         RedesignTokens::install_fonts(&cc.egui_ctx);
 
         let force_redesign = std::env::args().any(|a| a == "--redesign");
-        let loaded = crate::config::load_config();
-        let config_notice = loaded.notice;
-        let mut config = loaded.config;
-        if force_redesign {
-            config.preferences.ui_shell = UiShellMode::RedesignPreview;
-            println!("Redesign preview shell enabled (--redesign)");
-        }
+        let crate::config::LoadedConfig { mut config, notice } = loaded;
+        let runtime_shell_override = if force_redesign {
+            log::info!("Redesign preview shell enabled (--redesign)");
+            Some(UiShellMode::RedesignPreview)
+        } else {
+            None
+        };
 
         // Check if this is first launch (no MAME executables configured)
         let mut show_mame_finder = false;
         let mut found_mames = Vec::new();
 
         if config.mame_executables.is_empty() {
-            println!("First launch detected - searching for MAME executables...");
+            log::info!("First launch detected - searching for MAME executables...");
             found_mames = MameFinderDialog::find_mame_executables();
 
             if !found_mames.is_empty() {
-                println!("Found {} MAME executable(s)", found_mames.len());
+                log::info!("Found {} MAME executable(s)", found_mames.len());
                 for mame in &found_mames {
-                    println!("  - {} ({})", mame.path, mame.version);
+                    log::debug!("  - {} ({})", mame.path, mame.version);
                 }
                 show_mame_finder = true;
             } else {
-                println!("No MAME executables found in standard locations");
+                log::info!("No MAME executables found in standard locations");
                 show_mame_finder = true; // Will show manual selection dialog
             }
         }
@@ -170,59 +188,13 @@ impl MameApp {
         // Migrate old filter settings if needed
         config.filter_settings.migrate_from_legacy();
 
-        let (game_exit_tx, game_exit_rx) = mpsc::channel();
-
-        let mut app = Self {
-            games: vec![],
-            game_metadata: HashMap::new(),
-            selected_filter: FilterCategory::All, // Deprecated
-            selected_game: None,
-            config: config.clone(),
-            game_list: GameList::new(),
-            game_list_view: GameListView::new(),
-            sidebar: Sidebar::new(),
-            artwork_panel: ArtworkPanel::new(),
-            history_panel: HistoryPanel::new(),
-            software_list_panel: SoftwareListPanel::new(),
-            all_manufacturers: Vec::new(),
-            game_exit_tx,
-            game_exit_rx,
-            repaint_ctx: cc.egui_ctx.clone(),
-            icon_manager: IconManager::new(&config),
-            roms_loading: false,
-            roms_tx: None,
-            expanded_parents: HashMap::new(),
-            loading_rx: None,
-            loading_stage: LoadingStage::Idle,
-            loading_progress: (0, 0),
-            loading_start_time: None,
-            need_reload_after_dialog: false,
-            // Performance fields
-            game_index_manager: GameIndexManager::new().with_settings(
-                config.preferences.performance.search_debounce_ms,
-                100, // max_cache_size
-            ),
-            performance_manager: PerformanceManager::new(),
-
-            // Dialog management
-            dialog_manager: DialogManager::new(),
-
-            // Theme management
-            toolbar_render_guard: PerPassRenderGuard::default(),
-            applied_ui_scale: None,
-            dock_tree: create_default_layout(),
-            hardware_filter: HardwareFilter::load_from_config(&config),
-            notifications: NotificationManager::new(),
-            redesign_shell: RedesignShell::default(),
-        };
-
-        // Category loading removed - this functionality is no longer needed
-
+        let mut app = Self::build_app(config, runtime_shell_override);
+        app.repaint_ctx = cc.egui_ctx.clone();
         // Settings that could not be used as stored must not vanish silently.
         // This is shown even when routine notifications are turned off.
-        if let Some(notice) = config_notice {
-            eprintln!("Configuration: {notice}");
-            app.notifications.error_detailed("Configuration", notice);
+        if let Some(notice) = notice {
+            log::warn!("{notice}");
+            app.notifications.error_detailed("Settings", notice);
         }
 
         // Initialize MAME finder dialog if needed
@@ -236,32 +208,170 @@ impl MameApp {
             }
         }
 
-        // Only start initial load if we already have MAME configured
-        if !app.config.mame_executables.is_empty()
+        // Only start initial load if we already have MAME configured and startup scan is enabled
+        if app.config.preferences.search_new_games
+            && !app.config.mame_executables.is_empty()
             && app.config.selected_mame_index < app.config.mame_executables.len()
         {
-            println!(
+            log::info!(
                 "Initial load: Found {} MAME executables",
                 app.config.mame_executables.len()
             );
             app.start_initial_load();
+        } else if !app.config.preferences.search_new_games {
+            log::info!("Skipping automatic startup game scan (search_new_games=false)");
         }
 
-        // Apply initial theme
-        // Note: This will be applied when the first frame is rendered
-        println!("Initial theme: {}", app.config.theme.display_name());
+        log::debug!("Initial theme: {}", app.config.theme.display_name());
 
         app
+    }
+
+    pub(crate) fn build_app(
+        config: AppConfig,
+        runtime_shell_override: Option<UiShellMode>,
+    ) -> Self {
+        let (game_exit_tx, game_exit_rx) = mpsc::channel();
+        let dock_tree = restore_dock_state(config.dock_state_json.as_deref());
+        let mut performance_manager = PerformanceManager::new();
+        performance_manager.set_debug_info_visible(config.preferences.show_fps);
+        let last_fullscreen_applied = config.preferences.fullscreen;
+        let last_pref_window_size = (
+            config.preferences.window_width,
+            config.preferences.window_height,
+        );
+
+        Self {
+            games: vec![],
+            selected_filter: FilterCategory::All, // Deprecated
+            selected_game: None,
+            runtime_shell_override,
+            game_list: GameList::new(),
+            game_list_view: GameListView::new(),
+            sidebar: Sidebar::new(),
+            artwork_panel: ArtworkPanel::new(),
+            history_panel: HistoryPanel::new(),
+            software_list_panel: SoftwareListPanel::new(),
+            all_manufacturers: Vec::new(),
+            category_manager: CategoryManager::new(),
+            expanded_parents: HashMap::new(),
+            icon_manager: IconManager::new(&config),
+            roms_loading: false,
+            roms_tx: None,
+            loading_rx: None,
+            loading_stage: LoadingStage::Idle,
+            loading_progress: (0, 0),
+            loading_start_time: None,
+            need_reload_after_dialog: false,
+            game_index_manager: GameIndexManager::new().with_settings(
+                config.preferences.performance.search_debounce_ms,
+                100, // max_cache_size
+            ),
+            performance_manager,
+            last_verify_gen: 0,
+            game_exit_tx,
+            game_exit_rx,
+            repaint_ctx: egui::Context::default(),
+            last_launch_error: None,
+            plugin_info_rx: None,
+            plugin_info_window_open: false,
+            plugin_info_loading: false,
+            plugin_info_result: None,
+            confirm_exit_modal_open: false,
+            last_fullscreen_applied,
+            last_pref_window_size,
+            dialog_manager: DialogManager::new(),
+            toolbar_render_guard: PerPassRenderGuard::default(),
+            applied_ui_scale: None,
+            dock_tree,
+            hardware_filter: HardwareFilter::load_from_config(&config),
+            notifications: NotificationManager::new(),
+            redesign_shell: Some(RedesignShell::default()),
+            config,
+        }
+    }
+
+    pub fn active_ui_shell(&self) -> UiShellMode {
+        self.runtime_shell_override
+            .unwrap_or(self.config.preferences.ui_shell)
+    }
+
+    pub fn clear_runtime_shell_override(&mut self) {
+        self.runtime_shell_override = None;
+    }
+
+    pub fn sync_performance_debug_visibility(&mut self) {
+        self.performance_manager
+            .set_debug_info_visible(self.config.preferences.show_fps);
+    }
+
+    pub fn clear_history_caches(&mut self) {
+        self.history_panel.clear_caches();
+    }
+
+    pub fn clear_artwork_caches(&mut self) {
+        self.artwork_panel.clear_caches();
+        if let Some(shell) = self.redesign_shell.as_mut() {
+            shell.state.artwork_loader.clear_cache();
+        }
+    }
+
+    pub fn populate_category_manager_from_games(&mut self) {
+        let map: HashMap<String, String> = self
+            .games
+            .iter()
+            .filter(|g| !g.category.is_empty())
+            .map(|g| (g.name.clone(), g.category.clone()))
+            .collect();
+        self.category_manager.load_from_catver_map(&map);
+    }
+
+    fn valid_rom_scan_dirs(config: &AppConfig) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut dirs = Vec::new();
+        for dir in config
+            .rom_paths
+            .iter()
+            .chain(config.extra_rom_dirs.iter())
+            .chain(config.software_rom_paths.iter())
+        {
+            if dir.exists() && dir.is_dir() && seen.insert(dir.clone()) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
+    }
+
+    fn restore_last_selected_game(&mut self) {
+        if self.selected_game.is_some() {
+            return;
+        }
+        if let Some(ref name) = self.config.last_selected_game
+            && let Some(idx) = self
+                .game_index_manager
+                .game_index
+                .as_ref()
+                .and_then(|index| index.get_game_index(name))
+        {
+            self.selected_game = Some(idx);
+        }
+    }
+
+    /// Make every game list show changed data.
+    fn refresh_game_lists(&mut self) {
+        self.game_list.invalidate_cache();
+        self.game_list_view.invalidate_cache();
+        if let Some(shell) = self.redesign_shell.as_mut() {
+            shell.state.mark_sidebar_stats_dirty();
+            shell.state.mark_table_dirty();
+        }
     }
 
     /// Build game index untuk fast lookup - CRITICAL untuk performance!
     pub fn build_game_index(&mut self) {
         self.game_index_manager
             .build_game_index(&self.games, &self.config.favorite_games);
-        self.game_list.invalidate_cache();
-        self.game_list_view.invalidate_cache();
-        self.redesign_shell.state.mark_table_dirty();
-        self.redesign_shell.state.mark_sidebar_stats_dirty();
+        self.refresh_game_lists();
     }
 
     /// OPTIMIZED: Update filtered games cache dengan GameIndex
@@ -301,6 +411,10 @@ impl MameApp {
     }
 
     pub fn launch_game_at_index(&mut self, idx: usize) {
+        self.launch_game_with_software(idx, None);
+    }
+
+    pub fn launch_game_with_software(&mut self, idx: usize, software_name: Option<&str>) {
         let Some(game) = self.games.get(idx) else {
             return;
         };
@@ -309,24 +423,35 @@ impl MameApp {
 
         let exit_tx = self.game_exit_tx.clone();
         let repaint_ctx = self.repaint_ctx.clone();
-        let launched = crate::mame::launch_game_monitored(&game_name, &self.config, move |exit| {
-            // The window may be idle behind MAME; wake it to handle the exit.
-            let _ = exit_tx.send(exit);
-            repaint_ctx.request_repaint();
-        });
+        let launched = crate::mame::launch_game_monitored(
+            &game_name,
+            software_name,
+            &self.config,
+            move |exit| {
+                // The window may be idle behind the game; wake it to handle the exit.
+                let _ = exit_tx.send(exit);
+                repaint_ctx.request_repaint();
+            },
+        );
 
         match launched {
             Ok(()) => {
+                self.last_launch_error = None;
                 if self.config.preferences.enable_toast_notifications {
-                    self.notifications.info("Launching", game_description);
+                    let msg = match software_name.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(sw) => format!("{game_description} ({sw})"),
+                        None => game_description,
+                    };
+                    self.notifications.info("Launching", msg);
                 }
             }
             // A failure is shown even when routine notifications are turned
-            // off: there is no other place the user would learn of it.
+            // off: not every screen shows `last_launch_error`.
             Err(error) => {
-                eprintln!("Failed to launch {game_name}: {error}");
+                log::error!("Failed to launch '{game_name}': {error}");
                 self.notifications
                     .error_detailed("Launch failed", format!("{game_description}\n{error}"));
+                self.last_launch_error = Some((game_name, error.to_string()));
             }
         }
     }
@@ -360,32 +485,45 @@ impl MameApp {
     /// keep their explicit search modes. The stored filters are the same for
     /// both, so changing shell alone has to refresh the results.
     fn follow_shell_search_scope(&mut self) {
-        let all_fields = self.config.preferences.ui_shell == UiShellMode::RedesignPreview;
+        let all_fields = self.active_ui_shell() == UiShellMode::RedesignPreview;
         if self.game_index_manager.set_search_all_fields(all_fields) {
-            self.game_list.invalidate_cache();
-            self.game_list_view.invalidate_cache();
-            self.redesign_shell.state.mark_table_dirty();
+            self.refresh_game_lists();
         }
     }
 
-    /// Handle the MAME processes that exited since the last frame: count the
-    /// successful runs as plays and report the others.
-    pub fn process_game_exits(&mut self) {
+    /// Handle the games that exited since the last frame: count the successful
+    /// runs as plays and report the others. Returns whether there were any.
+    pub fn process_game_exits(&mut self) -> bool {
         let exits: Vec<GameExit> = self.game_exit_rx.try_iter().collect();
-        for exit in exits {
-            match record_game_exit(&mut self.config, &exit) {
-                None => self.save_config(),
-                Some(reason) => {
-                    let game = self
-                        .game_metadata
-                        .get(&exit.rom_name)
-                        .map_or(exit.rom_name.as_str(), |game| game.description.as_str());
-                    eprintln!("{game} ({}): {reason}", exit.rom_name);
-                    self.notifications
-                        .error_detailed("MAME reported an error", format!("{game}\n{reason}"));
-                }
-            }
+        for exit in &exits {
+            let Some(reason) = record_game_exit(&mut self.config, exit) else {
+                self.show_recorded_play(&exit.rom_name);
+                continue;
+            };
+            let index = self.game_index_manager.game_index.as_ref();
+            let game = index
+                .and_then(|index| index.get_game_index(&exit.rom_name))
+                .and_then(|idx| self.games.get(idx))
+                .map_or(exit.rom_name.as_str(), |game| game.description.as_str());
+            log::error!("{game} ({}): {reason}", exit.rom_name);
+            self.notifications.error_detailed(
+                format!("{} reported an error", exit.emulator),
+                format!("{game}\n{reason}"),
+            );
+            self.last_launch_error = Some((exit.rom_name.clone(), reason));
         }
+        !exits.is_empty()
+    }
+
+    /// Bring the game lists up to date with a play that was just recorded.
+    fn show_recorded_play(&mut self, rom_name: &str) {
+        let played = self.config.game_stats.get(rom_name);
+        let play_count = played.map_or(0, |stats| stats.play_count);
+        if let Some(game) = self.games.iter_mut().find(|g| g.name == rom_name) {
+            game.play_count = play_count;
+        }
+        self.refresh_game_lists();
+        self.auto_save_config();
     }
 
     /// Process pending search after debounce delay
@@ -395,6 +533,7 @@ impl MameApp {
             self.config.filter_settings.search_text = search_text;
             self.game_index_manager.mark_cache_dirty();
             self.game_list.invalidate_cache();
+            self.game_list_view.invalidate_cache();
         }
     }
 
@@ -410,8 +549,6 @@ impl MameApp {
         }
     }
 
-    // ... Keep all the existing methods below unchanged ...
-
     fn start_initial_load(&mut self) {
         if self.loading_stage != LoadingStage::Idle {
             return;
@@ -420,8 +557,16 @@ impl MameApp {
     }
 
     pub fn load_mame_data_threaded(&mut self) {
+        self.load_mame_data_with_options(false);
+    }
+
+    pub fn rescan_mame_database(&mut self) {
+        self.load_mame_data_with_options(true);
+    }
+
+    fn load_mame_data_with_options(&mut self, force_rescan: bool) {
         if !can_start_mame_load(self.loading_stage) {
-            println!("Load already in progress, skipping...");
+            log::debug!("Load already in progress, skipping...");
             return;
         }
 
@@ -432,7 +577,7 @@ impl MameApp {
         {
             Some(m) if !m.path.is_empty() => m.clone(),
             _ => {
-                eprintln!("No valid MAME executable configured");
+                log::warn!("No valid MAME executable configured");
                 return;
             }
         };
@@ -442,11 +587,14 @@ impl MameApp {
         self.loading_stage = LoadingStage::LoadingMame;
         self.loading_start_time = Some(Instant::now());
 
-        // Get catver.ini path for category support
+        // Get catver.ini path for category support and disk cache invalidation
         let catver_path = self.config.catver_ini_path.clone();
 
         thread::spawn(move || {
-            println!("Starting MAME data load in background thread...");
+            log::info!(
+                "Starting MAME data load in background thread (force_rescan={})...",
+                force_rescan
+            );
             let _ = tx.send(LoadingMessage::MameLoadStarted);
 
             // Initialize CategoryLoader if catver.ini path is configured
@@ -454,7 +602,7 @@ impl MameApp {
                 match crate::mame::CategoryLoader::new(catver_path) {
                     Ok(loader) => Some(loader),
                     Err(e) => {
-                        eprintln!("Failed to load categories from {:?}: {}", catver_path, e);
+                        log::warn!("Failed to load categories from {:?}: {}", catver_path, e);
                         None
                     }
                 }
@@ -462,8 +610,8 @@ impl MameApp {
                 None
             };
 
-            // Create scanner with category loader if available
-            let mut scanner = GameScanner::new(&mame.path);
+            // Create scanner with category loader and catver path for cache key
+            let mut scanner = GameScanner::new(&mame.path).with_catver_path(catver_path);
             if let Some(ref loader) = category_loader {
                 scanner = scanner.with_category_loader(loader.clone());
             }
@@ -472,9 +620,9 @@ impl MameApp {
                 "Running mame -listxml... This may take 10-30 seconds".to_string(),
             ));
 
-            match scanner.scan_games() {
+            match scanner.scan_games_with_options(force_rescan) {
                 Ok(games) => {
-                    println!("MAME scan complete: {} games found", games.len());
+                    log::info!("MAME scan complete: {} games found", games.len());
 
                     let mut manufacturers: Vec<String> = games
                         .iter()
@@ -487,42 +635,83 @@ impl MameApp {
                     let _ = tx.send(LoadingMessage::MameLoadComplete(games, manufacturers));
                 }
                 Err(e) => {
-                    eprintln!("MAME scan failed: {}", e);
+                    log::error!("MAME scan failed: {}", e);
                     let _ = tx.send(LoadingMessage::MameLoadFailed(e.to_string()));
                 }
             }
         });
     }
 
+    /// The selected emulator, if it is rmame. It knows itself which of its games
+    /// it can start, and finds ROM folders in its own settings too.
+    fn selected_rmame(&self) -> Option<&str> {
+        let selected = self.config.selected_mame_index;
+        let path = &self.config.mame_executables.get(selected)?.path;
+        crate::mame::rmame::is_rmame(path).then_some(path)
+    }
+
+    /// Ask rmame which games it can start, with the folders a launch gets.
+    fn ask_rmame_for_roms(&mut self, player: String) {
+        let folders = crate::mame::rom_folders(&self.config);
+        let mut games = self.games.clone();
+        let (tx, rx) = mpsc::channel();
+        self.loading_rx = Some(rx);
+        self.loading_stage = LoadingStage::ScanningRoms;
+        self.loading_progress = (0, 0);
+        thread::spawn(move || {
+            let _ = tx.send(LoadingMessage::RomScanStarted);
+            let ready = crate::mame::rmame::ready_sets(&player, &folders);
+            if let Err(why) = &ready {
+                log::warn!("No ROM status from {player}: {why}");
+            }
+            for game in &mut games {
+                game.status = match &ready {
+                    Ok(ready) if ready.contains(&game.name) => RomStatus::Available,
+                    Ok(_) => RomStatus::Missing,
+                    Err(_) => RomStatus::Unknown,
+                };
+            }
+            let _ = tx.send(LoadingMessage::RomScanComplete(games));
+        });
+    }
+
     pub fn reload_roms_threaded(&mut self) {
-        if self.game_metadata.is_empty() {
-            println!("No game metadata - need to load MAME data first");
+        if self.games.is_empty() {
+            log::warn!("No game catalog loaded - need to load MAME data first");
             self.loading_stage = LoadingStage::Error;
             return;
         }
 
         if self.loading_stage == LoadingStage::ScanningRoms {
-            println!("ROM scan already in progress");
+            log::debug!("ROM scan already in progress");
             return;
         }
 
-        let valid_dirs: Vec<_> = self
-            .config
-            .rom_paths
-            .iter()
-            .filter(|dir| dir.exists() && dir.is_dir())
-            .cloned()
-            .collect();
+        if let Some(player) = self.selected_rmame() {
+            self.ask_rmame_for_roms(player.to_string());
+            return;
+        }
 
+        let valid_dirs = Self::valid_rom_scan_dirs(&self.config);
         if valid_dirs.is_empty() {
-            eprintln!("No valid ROM directories configured");
-            self.loading_stage = LoadingStage::Error;
+            log::info!("No valid ROM directories configured; keeping MAME catalog as-is");
+            self.loading_stage = LoadingStage::Complete;
+            self.loading_start_time = None;
             return;
         }
 
-        println!("Starting ROM scan with {} directories", valid_dirs.len());
+        log::info!(
+            "Starting ROM scan with {} directories (assume_merged_sets={})",
+            valid_dirs.len(),
+            self.config.assume_merged_sets
+        );
 
-        let metadata = self.game_metadata.clone();
+        let metadata: HashMap<String, Game> = self
+            .games
+            .iter()
+            .map(|g| (g.name.clone(), g.clone()))
+            .collect();
+        let assume_merged_sets = self.config.assume_merged_sets;
         let (tx, rx) = mpsc::channel();
         self.loading_rx = Some(rx);
         self.loading_stage = LoadingStage::ScanningRoms;
@@ -531,13 +720,13 @@ impl MameApp {
         thread::spawn(move || {
             let _ = tx.send(LoadingMessage::RomScanStarted);
 
-            let loader = RomLoader::new(valid_dirs);
+            let loader = RomLoader::new(valid_dirs).with_assume_merged_sets(assume_merged_sets);
             let progress_tx = tx.clone();
             let games = loader.load_roms_with_progress(metadata, move |current, total| {
                 let _ = progress_tx.send(LoadingMessage::RomScanProgress(current, total));
             });
 
-            println!("ROM scan complete in thread: {} games", games.len());
+            log::info!("ROM scan complete in thread: {} games", games.len());
             let _ = tx.send(LoadingMessage::RomScanComplete(games));
         });
     }
@@ -548,8 +737,16 @@ impl MameApp {
             let mut need_rom_scan = false;
             let mut need_index_build = false;
 
-            while let Ok(msg) = rx.try_recv() {
-                messages.push(msg);
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => messages.push(msg),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
 
             let mut should_keep_receiver = true;
@@ -557,39 +754,47 @@ impl MameApp {
             for msg in messages {
                 match msg {
                     LoadingMessage::MameLoadStarted => {
-                        println!("UI: MAME load started");
+                        log::debug!("UI: MAME load started");
                         self.loading_stage = LoadingStage::LoadingMame;
                     }
 
                     LoadingMessage::MameLoadProgress(msg) => {
-                        println!("UI: MAME load progress: {}", msg);
+                        log::debug!("UI: MAME load progress: {}", msg);
                     }
 
                     LoadingMessage::MameLoadComplete(games, manufacturers) => {
-                        println!("UI: MAME load complete with {} games", games.len());
+                        log::info!("UI: MAME load complete with {} games", games.len());
 
-                        self.game_metadata =
-                            games.iter().map(|g| (g.name.clone(), g.clone())).collect();
-
+                        self.games = games;
                         self.all_manufacturers = manufacturers;
+                        self.last_verify_gen = 0;
+                        self.populate_category_manager_from_games();
+                        if let Some(shell) = self.redesign_shell.as_mut() {
+                            shell.state.mark_sidebar_stats_dirty();
+                            shell.state.mark_table_dirty();
+                        }
 
-                        if !self.config.rom_paths.is_empty() {
+                        if self.selected_rmame().is_some()
+                            || !Self::valid_rom_scan_dirs(&self.config).is_empty()
+                        {
                             need_rom_scan = true;
                             should_keep_receiver = false;
                         } else {
                             self.loading_stage = LoadingStage::Complete;
+                            self.loading_start_time = None;
+                            need_index_build = true;
                             should_keep_receiver = false;
                         }
                     }
 
                     LoadingMessage::MameLoadFailed(error) => {
-                        eprintln!("UI: MAME load failed: {}", error);
+                        log::error!("UI: MAME load failed: {}", error);
                         self.loading_stage = LoadingStage::Error;
                         should_keep_receiver = false;
                     }
 
                     LoadingMessage::RomScanStarted => {
-                        println!("UI: ROM scan started");
+                        log::debug!("UI: ROM scan started");
                         self.loading_stage = LoadingStage::ScanningRoms;
                         self.loading_progress = (0, 0);
                     }
@@ -599,13 +804,18 @@ impl MameApp {
                     }
 
                     LoadingMessage::RomScanComplete(games) => {
-                        // Categories are now handled during MAME scanning
                         self.games = games;
+                        self.last_verify_gen = 0;
+                        self.populate_category_manager_from_games();
                         self.loading_stage = LoadingStage::Complete;
                         self.loading_start_time = None;
                         should_keep_receiver = false;
                         need_index_build = true; // CRITICAL: Build index after loading!
-                        println!("UI: Loading stage set to: {:?}", self.loading_stage);
+                        if let Some(shell) = self.redesign_shell.as_mut() {
+                            shell.state.mark_sidebar_stats_dirty();
+                            shell.state.mark_table_dirty();
+                        }
+                        log::info!("UI: Loading stage set to: {:?}", self.loading_stage);
 
                         if self.config.preferences.enable_toast_notifications {
                             self.notifications.success(
@@ -616,11 +826,18 @@ impl MameApp {
                     }
 
                     LoadingMessage::RomScanFailed(error) => {
-                        eprintln!("UI: ROM scan failed: {}", error);
+                        log::error!("UI: ROM scan failed: {}", error);
                         self.loading_stage = LoadingStage::Error;
                         should_keep_receiver = false;
                     }
                 }
+            }
+
+            if disconnected && should_keep_receiver && !need_rom_scan && !need_index_build {
+                log::error!("UI: Background loading worker disconnected unexpectedly");
+                self.loading_stage = LoadingStage::Error;
+                self.loading_start_time = None;
+                should_keep_receiver = false;
             }
 
             if should_keep_receiver {
@@ -636,6 +853,7 @@ impl MameApp {
 
             if need_index_build {
                 self.build_game_index(); // Build optimized index!
+                self.restore_last_selected_game();
                 self.game_index_manager.mark_cache_dirty();
             }
         }
@@ -644,26 +862,41 @@ impl MameApp {
     pub fn on_refresh_clicked(&mut self) {
         match self.loading_stage {
             LoadingStage::Idle | LoadingStage::Complete | LoadingStage::Error => {
-                if self.game_metadata.is_empty() {
+                if self.games.is_empty() {
+                    self.load_mame_data_threaded();
+                } else if self.selected_rmame().is_none()
+                    && Self::valid_rom_scan_dirs(&self.config).is_empty()
+                {
                     self.load_mame_data_threaded();
                 } else {
                     self.reload_roms_threaded();
                 }
             }
             _ => {
-                println!("Load already in progress, please wait...");
+                log::debug!("Load already in progress, please wait...");
             }
         }
     }
 
     pub fn on_directories_changed(&mut self) {
-        println!("\nDirectories configuration changed, reloading data...");
+        log::info!("Directories configuration changed, reloading data...");
 
         self.save_config();
         self.reload_hardware_filter();
         self.software_list_panel.invalidate();
+        self.clear_history_caches();
+        self.clear_artwork_caches();
+        self.icon_manager.clear_cache();
         self.games.clear();
+        self.selected_game = None;
+        self.category_manager = CategoryManager::new();
+        self.last_verify_gen = 0;
         self.game_index_manager.reset();
+        if let Some(shell) = self.redesign_shell.as_mut() {
+            shell.state.clear_selection();
+            shell.state.mark_sidebar_stats_dirty();
+            shell.state.mark_table_dirty();
+        }
 
         if !self.config.mame_executables.is_empty()
             && self.config.selected_mame_index < self.config.mame_executables.len()
@@ -674,11 +907,20 @@ impl MameApp {
 
     /// Reload categories from catver.ini file
     pub fn reload_categories(&mut self) {
-        // Category reloading is no longer needed - categories are loaded during MAME scan
-        // Just trigger a refresh if needed
+        if let Some(ref catver_path) = self.config.catver_ini_path
+            && let Ok(loader) = crate::mame::CategoryLoader::new(catver_path)
+        {
+            for game in &mut self.games {
+                if let Some(cat) = loader.categories.get(&game.name) {
+                    game.category = cat.clone();
+                }
+            }
+        }
+        self.populate_category_manager_from_games();
+
         if !self.games.is_empty() {
             self.game_index_manager.mark_cache_dirty();
-            self.game_list.invalidate_cache();
+            self.refresh_game_lists();
             self.update_filtered_games_cache();
         }
     }
@@ -686,7 +928,13 @@ impl MameApp {
     pub fn save_config(&mut self) {
         self.config.preferences.sync_legacy_layout_flag();
         if let Err(e) = crate::config::save_config(&self.config) {
-            eprintln!("Failed to save config: {}", e);
+            log::error!("Failed to save config: {}", e);
+        }
+    }
+
+    fn auto_save_config(&mut self) {
+        if self.config.preferences.auto_save {
+            self.save_config();
         }
     }
 
@@ -700,7 +948,7 @@ impl MameApp {
         // Update index favorites list
         self.game_index_manager
             .update_favorites(&self.games, &self.config.favorite_games);
-        self.save_config();
+        self.auto_save_config();
     }
 
     pub fn init_default_icon(&mut self, ctx: &egui::Context) {
@@ -721,13 +969,17 @@ impl MameApp {
         self.icon_manager.process_icon_queue(ctx, &self.config, fps);
     }
 
-    /// Update game verification statuses from verification manager
-    pub fn update_game_verification_statuses(&mut self) {
-        let verification_manager = self.dialog_manager.verification_manager();
-
-        for game in &mut self.games {
-            verification_manager.update_game_status(game);
+    /// Update game verification statuses only when VerificationManager dirty generation advances.
+    pub fn update_game_verification_statuses(&mut self) -> bool {
+        let changed = self
+            .dialog_manager
+            .verification_manager()
+            .apply_to_games_if_dirty(&mut self.games, &mut self.last_verify_gen);
+        if changed {
+            self.game_index_manager.mark_cache_dirty();
+            self.refresh_game_lists();
         }
+        changed
     }
 
     /// Jump to the first game that starts with the given character
@@ -766,13 +1018,14 @@ impl MameApp {
                 // We'll need to add a flag to tell the game list to scroll
                 self.game_list.scroll_to_row = Some(row_index);
 
-                println!(
+                log::debug!(
                     "Jumping to game at row {} starting with '{}'",
-                    row_index, character
+                    row_index,
+                    character
                 );
             }
         } else {
-            println!("No game found starting with '{}'", character);
+            log::debug!("No game found starting with '{}'", character);
         }
     }
 
@@ -837,6 +1090,42 @@ impl eframe::App for MameApp {
         // Batch all state updates before rendering
         let mut needs_repaint = false;
 
+        // Track viewport geometry/maximized state for persistence
+        ctx.input(|i| {
+            let vp = i.viewport();
+            if let Some(max) = vp.maximized {
+                self.config.window_maximized = max;
+            }
+            if !self.config.window_maximized
+                && !self.config.preferences.fullscreen
+                && let Some(rect) = vp.inner_rect
+                && rect.width() >= 320.0
+                && rect.height() >= 240.0
+            {
+                self.config.window_width = Some(rect.width());
+                self.config.window_height = Some(rect.height());
+            }
+        });
+
+        // Keep last_selected_game synced whenever a valid game is selected
+        if let Some(idx) = self.selected_game
+            && let Some(game) = self.games.get(idx)
+            && self.config.last_selected_game.as_deref() != Some(game.name.as_str())
+        {
+            self.config.last_selected_game = Some(game.name.clone());
+            self.config.selected_rom = Some(game.name.clone());
+        }
+
+        // Before drawing, which takes self.redesign_shell.
+        if self.process_game_exits() {
+            needs_repaint = true;
+        }
+
+        // Poll async plugin support probe
+        if self.poll_plugin_info() {
+            needs_repaint = true;
+        }
+
         // Process background messages
         if self.loading_rx.is_some() {
             self.process_loading_messages();
@@ -853,73 +1142,79 @@ impl eframe::App for MameApp {
             needs_repaint = true;
         }
 
-        // Handle keyboard input for game list navigation
-        let mut should_process_keyboard_nav = false;
-        let mut typed_char = None;
-        let mut list_nav_direction: Option<i32> = None;
-        let mut list_nav_page = false;
+        let active_shell = self.active_ui_shell();
 
-        // Check if any dialog is open
-        let dialog_open = self.dialog_manager.is_any_dialog_open();
-        let keyboard_blocked = ctx.wants_keyboard_input();
+        // Handle legacy keyboard input for game list navigation ONLY in Legacy shells
+        if active_shell != UiShellMode::RedesignPreview {
+            let mut should_process_keyboard_nav = false;
+            let mut typed_char = None;
+            let mut list_nav_direction: Option<i32> = None;
+            let mut list_nav_page = false;
 
-        ctx.input(|i| {
-            let search_active = self.game_index_manager.has_pending_search();
+            // Check if any dialog is open
+            let dialog_open = self.dialog_manager.is_any_dialog_open()
+                || self.confirm_exit_modal_open
+                || self.last_launch_error.is_some();
+            let keyboard_blocked = ctx.wants_keyboard_input();
 
-            if !self.games.is_empty() && !dialog_open && !keyboard_blocked && !search_active {
-                for event in &i.events {
-                    if let egui::Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } = event
-                    {
-                        if modifiers.alt || modifiers.ctrl || modifiers.command {
-                            continue;
+            ctx.input(|i| {
+                let search_active = self.game_index_manager.has_pending_search();
+
+                if !self.games.is_empty() && !dialog_open && !keyboard_blocked && !search_active {
+                    for event in &i.events {
+                        if let egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } = event
+                        {
+                            if modifiers.alt || modifiers.ctrl || modifiers.command {
+                                continue;
+                            }
+                            match key {
+                                egui::Key::PageDown => {
+                                    list_nav_direction = Some(1);
+                                    list_nav_page = true;
+                                    break;
+                                }
+                                egui::Key::PageUp => {
+                                    list_nav_direction = Some(-1);
+                                    list_nav_page = true;
+                                    break;
+                                }
+                                egui::Key::ArrowDown => {
+                                    list_nav_direction = Some(1);
+                                    break;
+                                }
+                                egui::Key::ArrowUp => {
+                                    list_nav_direction = Some(-1);
+                                    break;
+                                }
+                                _ => {}
+                            }
                         }
-                        match key {
-                            egui::Key::PageDown => {
-                                list_nav_direction = Some(1);
-                                list_nav_page = true;
-                                break;
-                            }
-                            egui::Key::PageUp => {
-                                list_nav_direction = Some(-1);
-                                list_nav_page = true;
-                                break;
-                            }
-                            egui::Key::ArrowDown => {
-                                list_nav_direction = Some(1);
-                                break;
-                            }
-                            egui::Key::ArrowUp => {
-                                list_nav_direction = Some(-1);
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
 
-                    if let egui::Event::Text(text) = event
-                        && list_nav_direction.is_none()
-                        && let Some(first_char) = text.chars().next()
-                        && first_char.is_alphanumeric()
-                    {
-                        should_process_keyboard_nav = true;
-                        typed_char = Some(first_char);
-                        break;
+                        if let egui::Event::Text(text) = event
+                            && list_nav_direction.is_none()
+                            && let Some(first_char) = text.chars().next()
+                            && first_char.is_alphanumeric()
+                        {
+                            should_process_keyboard_nav = true;
+                            typed_char = Some(first_char);
+                            break;
+                        }
                     }
                 }
-            }
-        });
+            });
 
-        if let Some(direction) = list_nav_direction {
-            self.navigate_game_selection(direction, list_nav_page);
-            needs_repaint = true;
-        } else if should_process_keyboard_nav && let Some(character) = typed_char {
-            self.jump_to_game_starting_with(character);
-            needs_repaint = true;
+            if let Some(direction) = list_nav_direction {
+                self.navigate_game_selection(direction, list_nav_page);
+                needs_repaint = true;
+            } else if should_process_keyboard_nav && let Some(character) = typed_char {
+                self.jump_to_game_starting_with(character);
+                needs_repaint = true;
+            }
         }
 
         // Update filter cache with rate limiting
@@ -937,6 +1232,7 @@ impl eframe::App for MameApp {
 
         // Smart repaint scheduling
         if needs_repaint
+            || self.plugin_info_loading
             || (self.loading_stage == LoadingStage::LoadingMame
                 || self.loading_stage == LoadingStage::ScanningRoms)
         {
@@ -947,13 +1243,13 @@ impl eframe::App for MameApp {
             self.init_default_icon(ctx);
         }
 
-        self.process_game_exits();
-
         if self.config.preferences.performance.enable_lazy_icons {
             self.process_icon_queue(ctx);
         }
 
-        self.update_game_verification_statuses();
+        if self.update_game_verification_statuses() {
+            ctx.request_repaint();
+        }
 
         self.show_main_layout(ctx);
 
@@ -963,61 +1259,293 @@ impl eframe::App for MameApp {
             &mut self.config,
             &self.games,
             self.selected_game,
-            None,
+            Some(&self.category_manager),
             &mut self.need_reload_after_dialog,
         );
 
         for action in dialog_actions {
             match action {
-                DialogAction::SaveConfig => self.save_config(),
+                DialogAction::SaveConfig => {
+                    self.sync_performance_debug_visibility();
+                    if self.config.preferences.fullscreen != self.last_fullscreen_applied {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                            self.config.preferences.fullscreen,
+                        ));
+                        self.last_fullscreen_applied = self.config.preferences.fullscreen;
+                    }
+                    let current_pref_size = (
+                        self.config.preferences.window_width,
+                        self.config.preferences.window_height,
+                    );
+                    if (current_pref_size.0 - self.last_pref_window_size.0).abs() > 0.5
+                        || (current_pref_size.1 - self.last_pref_window_size.1).abs() > 0.5
+                    {
+                        self.last_pref_window_size = current_pref_size;
+                        self.config.window_width = Some(current_pref_size.0);
+                        self.config.window_height = Some(current_pref_size.1);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                            current_pref_size.0,
+                            current_pref_size.1,
+                        )));
+                    }
+                    self.save_config();
+                }
                 DialogAction::StartInitialLoad => self.start_initial_load(),
                 DialogAction::ReloadCategories => self.reload_categories(),
                 DialogAction::OnDirectoriesChanged => self.on_directories_changed(),
+                DialogAction::FiltersChanged => {
+                    self.game_index_manager.mark_cache_dirty();
+                    self.game_list.invalidate_cache();
+                    self.game_list_view.invalidate_cache();
+                    self.update_filtered_games_cache();
+                }
             }
         }
+
+        self.show_plugin_info_window(ctx);
+        self.show_launch_error_modal(ctx);
+        self.show_confirm_exit_modal(ctx);
 
         // Routine toasts are only queued when the preference allows them;
         // launch failures are queued regardless and must still be drawn.
         self.notifications.show(ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.active_ui_shell() == UiShellMode::LegacyDock
+            || self.config.dock_state_json.is_some()
+        {
+            self.config.dock_state_json = serialize_dock_state(&self.dock_tree);
+        }
+        if let Some(idx) = self.selected_game
+            && let Some(game) = self.games.get(idx)
+        {
+            self.config.last_selected_game = Some(game.name.clone());
+            self.config.selected_rom = Some(game.name.clone());
+        }
+        self.save_config();
+    }
 }
 
 impl MameApp {
-    // Add this helper function to show plugin support info
-    fn show_plugin_info(&self) {
-        if let Some(mame) = self
+    fn show_plugin_info(&mut self) {
+        let Some(mame) = self
             .config
             .mame_executables
             .get(self.config.selected_mame_index)
-        {
-            match crate::mame::verify_plugin_support(&mame.path) {
-                Ok(support) => {
-                    println!("\n=== MAME Plugin Support ===");
-                    println!("Plugin system available: {}", support.has_plugin_support);
-                    println!("Hiscore plugin: {}", support.hiscore_available);
-                    println!("Cheat plugin: {}", support.cheat_available);
-                    println!("Autofire plugin: {}", support.autofire_available);
-                    println!("Available plugins: {:?}", support.available_plugins);
+            .cloned()
+        else {
+            self.plugin_info_result = Some(Err("No MAME executable configured".to_string()));
+            self.plugin_info_loading = false;
+            self.plugin_info_window_open = true;
+            return;
+        };
 
-                    // You could show this in a dialog instead
+        let (tx, rx) = mpsc::channel();
+        self.plugin_info_rx = Some(rx);
+        self.plugin_info_loading = true;
+        self.plugin_info_result = None;
+        self.plugin_info_window_open = true;
+
+        thread::spawn(move || {
+            let res = crate::mame::verify_plugin_support(&mame.path);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_plugin_info(&mut self) -> bool {
+        let Some(rx) = self.plugin_info_rx.take() else {
+            return false;
+        };
+
+        match rx.try_recv() {
+            Ok(res) => {
+                self.plugin_info_loading = false;
+                match &res {
+                    Ok(support) => {
+                        log::info!(
+                            "MAME plugin support: available={}, plugins={:?}",
+                            support.has_plugin_support,
+                            support.available_plugins
+                        );
+                    }
+                    Err(err) => {
+                        log::warn!("Failed to check plugin support: {}", err);
+                    }
                 }
-                Err(e) => {
-                    eprintln!("Failed to check plugin support: {}", e);
-                }
+                self.plugin_info_result = Some(res);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.plugin_info_rx = Some(rx);
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.plugin_info_loading = false;
+                self.plugin_info_result =
+                    Some(Err("Plugin support check worker stopped".to_string()));
+                true
             }
         }
     }
 
+    fn show_plugin_info_window(&mut self, ctx: &egui::Context) {
+        if !self.plugin_info_window_open {
+            return;
+        }
+
+        let mut open = self.plugin_info_window_open;
+        egui::Window::new("Plugin Support Info")
+            .open(&mut open)
+            .default_pos([24.0, 96.0])
+            .default_width(340.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                if self.plugin_info_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking MAME plugin support...");
+                    });
+                } else if let Some(result) = &self.plugin_info_result {
+                    match result {
+                        Ok(support) => {
+                            ui.label(format!(
+                                "Plugin system available: {}",
+                                if support.has_plugin_support {
+                                    "Yes"
+                                } else {
+                                    "No"
+                                }
+                            ));
+                            ui.label(format!(
+                                "Hiscore plugin: {}",
+                                if support.hiscore_available {
+                                    "Yes"
+                                } else {
+                                    "No"
+                                }
+                            ));
+                            ui.label(format!(
+                                "Cheat plugin: {}",
+                                if support.cheat_available { "Yes" } else { "No" }
+                            ));
+                            ui.label(format!(
+                                "Autofire plugin: {}",
+                                if support.autofire_available {
+                                    "Yes"
+                                } else {
+                                    "No"
+                                }
+                            ));
+                            ui.separator();
+                            if support.available_plugins.is_empty() {
+                                ui.label("No enabled plugins detected.");
+                            } else {
+                                ui.label(format!(
+                                    "Enabled plugins: {}",
+                                    support.available_plugins.join(", ")
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(224, 92, 92),
+                                format!("Failed to check plugin support: {err}"),
+                            );
+                        }
+                    }
+                }
+            });
+        self.plugin_info_window_open = open;
+    }
+
+    fn show_launch_error_modal(&mut self, ctx: &egui::Context) {
+        if self.active_ui_shell() == UiShellMode::RedesignPreview {
+            return;
+        }
+        let Some((rom_name, err_text)) = self.last_launch_error.clone() else {
+            return;
+        };
+
+        let mut open = true;
+        let mut dismiss = false;
+        egui::Window::new(format!("MAME Launch Error ({rom_name})"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.label("MAME reported an error during launch:");
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        ui.monospace(&err_text);
+                    });
+                ui.add_space(8.0);
+                if ui.button("Dismiss").clicked() {
+                    dismiss = true;
+                }
+            });
+
+        if !open || dismiss {
+            self.last_launch_error = None;
+        }
+    }
+
+    fn show_confirm_exit_modal(&mut self, ctx: &egui::Context) {
+        if !self.confirm_exit_modal_open {
+            return;
+        }
+
+        let mut open = true;
+        let mut should_close = false;
+        let mut cancel = false;
+        egui::Window::new("Confirm Exit")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Exit MAMEUIx?");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Exit").clicked() {
+                        should_close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if should_close {
+            self.confirm_exit_modal_open = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if !open || cancel {
+            self.confirm_exit_modal_open = false;
+        }
+    }
+
+    /// The selected theme, or the one tried out in the preferences.
+    fn shown_theme(&self, ctx: &egui::Context) -> Theme {
+        let open = self.dialog_manager.is_dialog_open(DialogType::Preferences);
+        let tried_out = PreferencesDialog::previewed_theme(ctx).filter(|_| open);
+        tried_out.unwrap_or_else(|| self.config.theme.clone())
+    }
+
     fn show_main_layout(&mut self, ctx: &egui::Context) {
-        if self.config.preferences.ui_shell == UiShellMode::RedesignPreview {
-            let mut shell = mem::take(&mut self.redesign_shell);
-            shell.show(ctx, self);
-            self.redesign_shell = shell;
+        let active_shell = self.active_ui_shell();
+        if active_shell == UiShellMode::RedesignPreview {
+            if let Some(mut shell) = self.redesign_shell.take() {
+                shell.show(ctx, self);
+                self.redesign_shell = Some(shell);
+            }
         } else {
             // Apply the selected full style before every legacy frame. Dialogs can
             // change the theme or shell live, so a one-time flag can become stale.
-            self.redesign_shell.state.style_applied = false;
-            self.config.theme.apply(ctx);
+            if let Some(shell) = self.redesign_shell.as_mut() {
+                shell.state.style_applied = false;
+            }
+            self.shown_theme(ctx).apply(ctx);
             // Both legacy layouts share one toolbar; each renders only its content.
             self.show_toolbar(ctx);
 
@@ -1027,14 +1555,14 @@ impl MameApp {
                     egui::Frame::new()
                         .fill(ctx.style().visuals.panel_fill)
                         .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke)
-                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                        .inner_margin(egui::Margin::symmetric(16, 4)),
                 )
                 .exact_height(40.0)
                 .show(ctx, |ui| {
                     self.show_legacy_status_bar(ui);
                 });
 
-            match self.config.preferences.ui_shell {
+            match active_shell {
                 UiShellMode::LegacyClassic => self.show_classic_content(ctx),
                 UiShellMode::LegacyDock | UiShellMode::RedesignPreview => {
                     self.show_dock_layout(ctx);
@@ -1103,7 +1631,8 @@ impl MameApp {
         let old_search = self.config.filter_settings.search_text.clone();
         let old_search_mode = self.config.filter_settings.search_mode.clone();
         let old_hide_romless = self.config.filter_settings.hide_romless_systems;
-        let old_hidden_categories_len = self.config.hidden_categories.len();
+        let old_catver_category = self.config.filter_settings.catver_category.clone();
+        let old_hidden_categories = self.config.hidden_categories.clone();
         let old_apply_hidden_categories = self.config.filter_settings.apply_hidden_categories;
         let old_availability = self.config.filter_settings.availability_filters.clone();
         let old_status = self.config.filter_settings.status_filters.clone();
@@ -1122,7 +1651,7 @@ impl MameApp {
                     ui,
                     &mut self.selected_filter,
                     &mut self.config.filter_settings,
-                    None,
+                    Some(&self.category_manager),
                     &mut self.config.hidden_categories,
                     &mut self.dialog_manager,
                     self.hardware_filter.as_ref(),
@@ -1133,7 +1662,6 @@ impl MameApp {
         let rom_requirement_changed =
             self.config.filter_settings.hide_romless_systems != old_hide_romless;
         let filters_changed = rom_requirement_changed
-            || self.config.filter_settings.search_mode != old_search_mode
             || self
                 .config
                 .filter_settings
@@ -1155,14 +1683,15 @@ impl MameApp {
                 != old_others.show_parents_only
             || self.config.filter_settings.other_filters.show_chd_games
                 != old_others.show_chd_games
+            || self.config.filter_settings.search_mode != old_search_mode
+            || self.config.filter_settings.catver_category != old_catver_category
             || self.config.filter_settings.cpu_filter != old_cpu
             || self.config.filter_settings.device_filter != old_device
             || self.config.filter_settings.sound_filter != old_sound
             || self.config.filter_settings.manufacturer != old_manufacturer
             || self.config.filter_settings.selected_manufacturers != old_selected_manufacturers;
 
-        let hidden_categories_changed = self.config.hidden_categories.len()
-            != old_hidden_categories_len
+        let hidden_categories_changed = self.config.hidden_categories != old_hidden_categories
             || self.config.filter_settings.apply_hidden_categories != old_apply_hidden_categories;
 
         if filters_changed
@@ -1178,8 +1707,7 @@ impl MameApp {
         }
 
         if rom_requirement_changed {
-            self.redesign_shell.state.mark_table_dirty();
-            self.redesign_shell.state.mark_sidebar_stats_dirty();
+            self.refresh_game_lists();
             self.save_config();
             ui.ctx().request_repaint();
         }
@@ -1244,8 +1772,6 @@ impl MameApp {
     }
 
     pub fn render_game_list_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let _ = ctx;
-
         match self.loading_stage {
             LoadingStage::LoadingMame => {
                 ui.centered_and_justified(|ui| {
@@ -1303,7 +1829,7 @@ impl MameApp {
                     ui.add_space(10.0);
                     ui.label(format!(
                         "Scanning {} ROM directories",
-                        self.config.rom_paths.len()
+                        Self::valid_rom_scan_dirs(&self.config).len()
                     ));
                 });
             }
@@ -1336,7 +1862,7 @@ impl MameApp {
 
             _ => {
                 if self.games.is_empty()
-                    && !self.config.rom_paths.is_empty()
+                    && !Self::valid_rom_scan_dirs(&self.config).is_empty()
                     && self.loading_stage == LoadingStage::Complete
                 {
                     ui.centered_and_justified(|ui| {
@@ -1437,7 +1963,11 @@ impl MameApp {
 
                     // Show game list with improved styling - switch between table and list view
                     let theme_colors =
-                        crate::models::GameListColors::for_theme(self.config.theme.clone());
+                        crate::models::GameListColors::for_theme(self.shown_theme(ctx));
+                    self.game_list
+                        .set_clone_color(Some(self.config.preferences.clone_color));
+                    self.game_list_view
+                        .set_clone_color(Some(self.config.preferences.clone_color));
                     let (play_requested, favorite_toggled, properties_requested) =
                         match self.config.view_mode {
                             crate::models::config::ViewMode::Table => {
@@ -1518,8 +2048,7 @@ impl MameApp {
     }
 
     fn show_legacy_status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
             match self.loading_stage {
                 LoadingStage::LoadingMame => {
                     ui.label(egui::RichText::new("Loading MAME database...").size(14.0));
@@ -1534,6 +2063,26 @@ impl MameApp {
                         egui::RichText::new(format!("{} games loaded", self.games.len()))
                             .size(14.0),
                     );
+                    if !self.games.is_empty() {
+                        let available = self
+                            .games
+                            .iter()
+                            .filter(|g| matches!(g.status, RomStatus::Available))
+                            .count();
+                        ui.label(egui::RichText::new(format!("({available} available)")).weak());
+                    }
+
+                    let filtered_games = self.game_index_manager.get_filtered_games();
+                    if !filtered_games.is_empty() && filtered_games.len() < self.games.len() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Showing {} filtered",
+                                filtered_games.len()
+                            ))
+                            .weak(),
+                        );
+                    }
                 }
                 _ => {
                     ui.label(egui::RichText::new(format!("{} games", self.games.len())).size(14.0));
@@ -1594,10 +2143,12 @@ impl MameApp {
                 });
             }
         });
-        ui.add_space(8.0);
     }
 
     fn show_toolbar(&mut self, ctx: &egui::Context) {
+        // Top-level egui panels and their child widgets use global IDs. Rendering this
+        // toolbar twice in one pass makes the visible menus fight over the same popup
+        // state, so keep this guard even though the legacy shell has a single owner.
         if !self.toolbar_render_guard.claim(ctx.cumulative_pass_nr()) {
             return;
         }
@@ -1610,110 +2161,130 @@ impl MameApp {
                     .inner_margin(egui::Margin::symmetric(16, 10)),
             )
             .show(ctx, |ui| {
-                egui::MenuBar::new().ui(ui, |ui| {
-                    ui.menu_button("File", |ui| {
-                        ui.separator();
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    ui.separator();
 
-                        // Add ROM verification option
-                        if ui.button("🔍 Verify ROMs...").clicked() {
-                            self.dialog_manager.rom_verify_dialog().open();
-                            ui.close();
-                        }
+                    // Add ROM verification option
+                    if ui.button("🔍 Verify ROMs...").clicked() {
+                        self.dialog_manager.rom_verify_dialog().open();
+                        ui.close();
+                    }
 
-                        ui.separator();
+                    ui.separator();
 
-                        if ui.button("Exit").clicked() {
+                    if ui.button("Exit").clicked() {
+                        if self.config.preferences.confirm_exit {
+                            self.confirm_exit_modal_open = true;
+                        } else {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                    });
-
-                    ui.menu_button("Game", |ui| {
-                        if ui.button("🎮 Play").clicked() {
-                            if let Some(idx) = self.selected_game {
-                                self.launch_game_at_index(idx);
-                            }
-                            ui.close();
-                        }
-
-                        ui.separator();
-
-                        if ui.button("ℹ ROM Info...").clicked() {
-                            self.dialog_manager.open_dialog(DialogType::RomInfo);
-                            ui.close();
-                        }
-                    });
-
-                    ui.menu_button("Options", |ui| {
-                        // New modern UI for Directories & Paths
-                        if ui.button("📁 Directories & Paths").clicked() {
-                            self.dialog_manager.open_dialog(DialogType::Directories);
-                            ui.close();
-                        }
-
-                        if ui.button("Preferences").clicked() {
-                            self.dialog_manager.open_dialog(DialogType::Preferences);
-                            ui.close();
-                        }
-
-                        ui.menu_button("Advanced MAME Settings", |ui| {
-                            if ui.button("⚙️ Advanced MAME Settings").clicked() {
-                                self.dialog_manager.set_advanced_mame_settings_dialog(Some(
-                                    crate::ui::components::AdvancedMameSettingsDialog::new(
-                                        &self.config,
-                                    ),
-                                ));
-                                self.dialog_manager
-                                    .open_dialog(DialogType::AdvancedMameSettings);
-                                ui.close();
-                            }
-                        });
-
-                        ui.separator();
-
-                        if ui.button("🔍 Find MAME Executables").clicked() {
-                            let found_mames = MameFinderDialog::find_mame_executables();
-                            self.dialog_manager
-                                .set_found_mame_executables(found_mames.clone());
-                            if !found_mames.is_empty() {
-                                self.dialog_manager.open_dialog(DialogType::MameFinder);
-                            } else {
-                                self.dialog_manager.open_dialog(DialogType::ManualMame);
-                            }
-                            ui.close();
-                        }
-
-                        ui.separator();
-                    });
-
-                    // Add Tools menu
-                    ui.menu_button("Tools", |ui| {
-                        if ui.button("🔍 ROM Verification").clicked() {
-                            self.dialog_manager.rom_verify_dialog().open();
-                            ui.close();
-                        }
-
-                        if ui.button("🎯 Verify Selected ROM").clicked()
-                            && self.selected_game.is_some()
-                        {
-                            self.dialog_manager.rom_verify_dialog().open();
-                            ui.close();
-                        }
-
-                        ui.separator();
-
-                        if ui.button("📊 Plugin Support Info").clicked() {
-                            self.show_plugin_info();
-                            ui.close();
-                        }
-                    });
-
-                    ui.menu_button("Help", |ui| {
-                        if ui.button("About").clicked() {
-                            self.dialog_manager.open_dialog(DialogType::About);
-                            ui.close();
-                        }
-                    });
+                        ui.close();
+                    }
                 });
+
+                ui.menu_button("Game", |ui| {
+                    if ui.button("🎮 Play").clicked() {
+                        if let Some(idx) = self.selected_game {
+                            self.launch_game_at_index(idx);
+                        }
+                        ui.close();
+                    }
+
+                    ui.separator();
+
+                    if ui.button("ℹ ROM Info...").clicked() {
+                        self.dialog_manager.open_dialog(DialogType::RomInfo);
+                        ui.close();
+                    }
+                });
+
+                ui.menu_button("Options", |ui| {
+                    // New modern UI for Directories & Paths
+                    if ui.button("📁 Directories & Paths").clicked() {
+                        self.dialog_manager.open_dialog(DialogType::Directories);
+                        ui.close();
+                    }
+
+                    if ui.button("Preferences").clicked() {
+                        self.dialog_manager.open_dialog(DialogType::Preferences);
+                        ui.close();
+                    }
+
+                    ui.menu_button("Advanced MAME Settings", |ui| {
+                        if ui.button("⚙️ Advanced MAME Settings").clicked() {
+                            self.dialog_manager.set_advanced_mame_settings_dialog(Some(
+                                crate::ui::components::AdvancedMameSettingsDialog::new(
+                                    &self.config,
+                                ),
+                            ));
+                            self.dialog_manager
+                                .open_dialog(DialogType::AdvancedMameSettings);
+                            ui.close();
+                        }
+                    });
+
+                    ui.separator();
+
+                    if ui.button("🔍 Find MAME Executables").clicked() {
+                        let found_mames = MameFinderDialog::find_mame_executables();
+                        self.dialog_manager
+                            .set_found_mame_executables(found_mames.clone());
+                        if !found_mames.is_empty() {
+                            self.dialog_manager.open_dialog(DialogType::MameFinder);
+                        } else {
+                            self.dialog_manager.open_dialog(DialogType::ManualMame);
+                        }
+                        ui.close();
+                    }
+
+                    ui.separator();
+                });
+
+                // Add Tools menu
+                ui.menu_button("Tools", |ui| {
+                    if ui.button("🔍 ROM Verification").clicked() {
+                        self.dialog_manager.rom_verify_dialog().open();
+                        ui.close();
+                    }
+
+                    let selected_game = self.selected_game.and_then(|idx| self.games.get(idx)).cloned();
+                    if ui
+                        .add_enabled(
+                            selected_game.is_some(),
+                            egui::Button::new("🎯 Verify Selected ROM"),
+                        )
+                        .clicked()
+                        && let Some(game) = selected_game
+                    {
+                        let dialog = self.dialog_manager.rom_verify_dialog();
+                        dialog.open();
+                        dialog.start_verification_game(&self.config, &game);
+                        ui.close();
+                    }
+
+                    ui.separator();
+
+                    if ui.button("📊 Plugin Support Info").clicked() {
+                        self.show_plugin_info();
+                        ui.close();
+                    }
+
+                    ui.separator();
+
+                    if ui.button("🔄 Rescan MAME Database").clicked() {
+                        self.rescan_mame_database();
+                        ui.close();
+                    }
+                });
+
+                ui.menu_button("Help", |ui| {
+                    if ui.button("About").clicked() {
+                        self.dialog_manager.open_dialog(DialogType::About);
+                        ui.close();
+                    }
+                });
+            });
 
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1741,7 +2312,14 @@ impl MameApp {
                             .add_sized([120.0, 36.0], egui::Button::new("ℹ Properties"))
                             .clicked()
                         {
-                            self.dialog_manager.open_dialog(DialogType::RomInfo);
+                            let game = self.selected_game.and_then(|idx| self.games.get(idx));
+                            let dialog =
+                                crate::ui::components::game_properties::GamePropertiesDialog::new_with_config(
+                                    game,
+                                    &self.config,
+                                );
+                            self.dialog_manager.set_game_properties_dialog(Some(dialog));
+                            self.dialog_manager.open_dialog(DialogType::GameProperties);
                         }
                         ui.separator();
                         ui.label(
@@ -1779,6 +2357,21 @@ impl MameApp {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::ui::components::rom_verify::{VerificationResult, VerifyStatus};
+    use tempfile::TempDir;
+
+    fn sample_game(name: &str, category: &str) -> Game {
+        Game {
+            name: name.to_string(),
+            description: format!("{name} title"),
+            category: category.to_string(),
+            driver_status: "good".to_string(),
+            status: RomStatus::Missing,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn toolbar_render_guard_allows_only_one_render_per_egui_pass() {
         let mut guard = PerPassRenderGuard::default();
@@ -1789,45 +2382,249 @@ mod tests {
         assert!(!guard.claim(42));
     }
 
-    use super::*;
+    #[test]
+    fn redesign_cli_override_does_not_mutate_saved_ui_shell() {
+        let mut cfg = AppConfig::default();
+        cfg.preferences.ui_shell = UiShellMode::LegacyClassic;
+
+        let mut app = MameApp::build_app(cfg, Some(UiShellMode::RedesignPreview));
+        assert_eq!(app.active_ui_shell(), UiShellMode::RedesignPreview);
+        assert_eq!(app.config.preferences.ui_shell, UiShellMode::LegacyClassic);
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        app.config.preferences.sync_legacy_layout_flag();
+        crate::config::save_config_to_path(&app.config, &path).unwrap();
+        let reloaded = crate::config::load_config_from_path(&path).config;
+        assert_eq!(reloaded.preferences.ui_shell, UiShellMode::LegacyClassic);
+
+        app.clear_runtime_shell_override();
+        assert_eq!(app.active_ui_shell(), UiShellMode::LegacyClassic);
+    }
+
+    #[test]
+    fn verification_manager_dirty_generation_syncs_only_on_change() {
+        let mut app = MameApp::build_app(AppConfig::default(), None);
+        app.games = vec![sample_game("pacman", "Maze")];
+        app.build_game_index();
+
+        assert!(!app.update_game_verification_statuses());
+
+        app.dialog_manager.verification_manager().update_result(
+            "pacman".to_string(),
+            VerificationResult {
+                game_name: "pacman".to_string(),
+                description: "Pac-Man".to_string(),
+                status: VerifyStatus::Passed,
+                missing_files: Vec::new(),
+                incorrect_files: Vec::new(),
+                extra_files: Vec::new(),
+                chd_status: None,
+            },
+        );
+
+        assert!(app.update_game_verification_statuses());
+        assert_eq!(
+            app.games[0].verification_status,
+            Some(VerificationStatus::Verified)
+        );
+        assert!(app.game_index_manager.is_cache_dirty());
+        assert!(!app.update_game_verification_statuses());
+    }
+
+    #[test]
+    fn game_exits_update_stats_on_success_and_surface_stderr_on_failure() {
+        let mut cfg = AppConfig::default();
+        cfg.preferences.auto_save = false;
+        let mut app = MameApp::build_app(cfg, None);
+        app.games = vec![sample_game("pacman", "Maze")];
+        app.build_game_index();
+
+        let report = |app: &mut MameApp, seconds, code, stderr| {
+            let exit = GameExit::for_test("pacman", Duration::from_secs(seconds), code, stderr);
+            app.game_exit_tx.send(exit).unwrap();
+            assert!(app.process_game_exits());
+        };
+        report(&mut app, 42, 0, "");
+        let stats = app.config.game_stats.get("pacman").expect("stats created");
+        assert_eq!(stats.play_count, 1);
+        assert_eq!(stats.total_play_time, 42);
+        assert!(stats.last_played.is_some());
+        assert_eq!(app.games[0].play_count, 1);
+        assert!(app.last_launch_error.is_none());
+
+        report(&mut app, 0, 2, "pacman.6e NOT FOUND");
+        assert_eq!(app.config.game_stats["pacman"].play_count, 1);
+        assert_eq!(
+            app.last_launch_error,
+            Some((
+                "pacman".to_string(),
+                "MAME exited with code 2: pacman.6e NOT FOUND".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn mame_load_complete_with_empty_rom_paths_populates_catalog_and_categories() {
+        let mut app = MameApp::build_app(AppConfig::default(), None);
+        let (tx, rx) = mpsc::channel();
+        app.loading_rx = Some(rx);
+        tx.send(LoadingMessage::MameLoadComplete(
+            vec![
+                sample_game("pacman", "Maze"),
+                sample_game("galaga", "Shooter"),
+            ],
+            vec!["Namco".to_string()],
+        ))
+        .unwrap();
+
+        app.process_loading_messages();
+
+        assert_eq!(app.loading_stage, LoadingStage::Complete);
+        assert_eq!(app.games.len(), 2);
+        assert_eq!(app.all_manufacturers, vec!["Namco".to_string()]);
+        assert_eq!(app.category_manager.categories.len(), 2);
+        assert!(app.game_index_manager.game_index.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rmame_says_itself_which_games_are_available() {
+        // `keta` is ready from the player's own settings, and `kof98` from the
+        // folders set here.
+        let lines = include_str!("../../tests/fixtures/rmame-games.jsonl");
+        let list = |ready: &str| {
+            let mark = |line: &str| match line.contains(&format!("\"id\":\"{ready}\"")) {
+                true => line.replace("\"ready\":false", "\"ready\":true"),
+                false => line.to_string(),
+            };
+            lines.lines().map(mark).collect::<Vec<_>>().join("\n")
+        };
+        let dir = TempDir::new().unwrap();
+        let player = dir.path().join("rmame");
+        let body = format!(
+            "case \"$*\" in\n'games all --json') cat <<'E'\n{}\nE\n;;\n\
+             'games all --json --roms /not/there') cat <<'E'\n{}\nE\n;;\nesac\n",
+            list("keta"),
+            list("kof98")
+        );
+        crate::testing::write_executable_script(&player, &format!("#!/bin/sh\n{body}"));
+
+        let mut config = AppConfig::default();
+        config.mame_executables.push(crate::models::MameExecutable {
+            path: player.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let mut app = MameApp::build_app(config, None);
+        let wait = |app: &mut MameApp| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while app.loading_stage != LoadingStage::Complete && Instant::now() < deadline {
+                app.process_loading_messages();
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(app.loading_stage, LoadingStage::Complete);
+            assert!(app.game_index_manager.game_index.is_some());
+            let mut status: Vec<_> = app
+                .games
+                .iter()
+                .map(|g| (g.name.clone(), g.status))
+                .collect();
+            status.sort_by(|a, b| a.0.cmp(&b.0));
+            status
+        };
+        let (tx, rx) = mpsc::channel();
+        app.loading_rx = Some(rx);
+        let games = vec![
+            sample_game("keta", "Shooter"),
+            sample_game("kof98", "Fighter"),
+        ];
+        tx.send(LoadingMessage::MameLoadComplete(games, vec![]))
+            .unwrap();
+        app.loading_stage = LoadingStage::LoadingMame;
+        let own = wait(&mut app);
+
+        app.config.rom_paths.push("/not/there".into());
+        app.on_refresh_clicked();
+        let given = wait(&mut app);
+        let named = |keta, kof98| vec![("keta".to_string(), keta), ("kof98".to_string(), kof98)];
+        assert_eq!(own, named(RomStatus::Available, RomStatus::Missing));
+        assert_eq!(given, named(RomStatus::Missing, RomStatus::Available));
+
+        // A player that can't answer leaves the list, without a claim.
+        crate::testing::write_executable_script(&player, "#!/bin/sh\nexit 1\n");
+        app.on_refresh_clicked();
+        assert_eq!(
+            wait(&mut app),
+            named(RomStatus::Unknown, RomStatus::Unknown)
+        );
+    }
+
+    #[test]
+    fn valid_rom_scan_dirs_includes_extra_rom_dirs_and_software_rom_paths() {
+        let dir = TempDir::new().unwrap();
+        let extra = dir.path().join("extra");
+        let sw = dir.path().join("sw");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::create_dir_all(&sw).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.extra_rom_dirs.push(extra.clone());
+        cfg.software_rom_paths.push(sw.clone());
+        cfg.extra_rom_dirs.push(dir.path().join("nonexistent"));
+
+        let valid = MameApp::valid_rom_scan_dirs(&cfg);
+        assert_eq!(valid, vec![extra, sw]);
+    }
+
+    #[test]
+    fn on_directories_changed_clears_stale_selected_game_for_reload_restore() {
+        let mut cfg = AppConfig::default();
+        cfg.preferences.auto_save = false;
+        cfg.last_selected_game = Some("pacman".to_string());
+        let mut app = MameApp::build_app(cfg, Some(UiShellMode::RedesignPreview));
+        app.games = vec![
+            sample_game("pacman", "Maze"),
+            sample_game("galaga", "Shooter"),
+        ];
+        app.build_game_index();
+        app.selected_game = Some(1);
+        if let Some(shell) = app.redesign_shell.as_mut() {
+            shell.state.open_detail(1);
+            shell.state.selected_row = Some(1);
+        }
+
+        app.on_directories_changed();
+        assert!(app.games.is_empty());
+        assert_eq!(app.selected_game, None);
+        if let Some(shell) = app.redesign_shell.as_ref() {
+            assert_eq!(shell.state.detail_game_index, None);
+            assert_eq!(shell.state.selected_row, None);
+            assert_eq!(
+                shell.state.screen,
+                crate::ui::redesign::state::RedesignScreen::Library
+            );
+        }
+
+        // After reload completes, restore_last_selected_game can now re-select "pacman" (index 0).
+        let (tx, rx) = mpsc::channel();
+        app.loading_rx = Some(rx);
+        tx.send(LoadingMessage::MameLoadComplete(
+            vec![
+                sample_game("pacman", "Maze"),
+                sample_game("galaga", "Shooter"),
+            ],
+            vec![],
+        ))
+        .unwrap();
+        app.process_loading_messages();
+        assert_eq!(app.selected_game, Some(0));
+    }
 
     fn app_for_loading_test(config: AppConfig) -> MameApp {
-        let (game_exit_tx, game_exit_rx) = mpsc::channel();
-        MameApp {
-            icon_manager: IconManager::new(&config),
-            config,
-            games: Vec::new(),
-            game_metadata: HashMap::new(),
-            selected_filter: FilterCategory::All,
-            selected_game: None,
-            game_list: GameList::new(),
-            game_list_view: GameListView::new(),
-            sidebar: Sidebar::new(),
-            artwork_panel: ArtworkPanel::new(),
-            history_panel: HistoryPanel::new(),
-            software_list_panel: SoftwareListPanel::new(),
-            all_manufacturers: Vec::new(),
-            game_exit_tx,
-            game_exit_rx,
-            repaint_ctx: egui::Context::default(),
-            expanded_parents: HashMap::new(),
-            loading_rx: None,
-            loading_stage: LoadingStage::Error,
-            loading_progress: (0, 0),
-            loading_start_time: None,
-            need_reload_after_dialog: false,
-            roms_loading: false,
-            roms_tx: None,
-            game_index_manager: GameIndexManager::new(),
-            performance_manager: PerformanceManager::new(),
-            dialog_manager: DialogManager::new(),
-            toolbar_render_guard: PerPassRenderGuard::default(),
-            applied_ui_scale: None,
-            dock_tree: create_default_layout(),
-            hardware_filter: None,
-            notifications: NotificationManager::new(),
-            redesign_shell: RedesignShell::default(),
-        }
+        let mut app = MameApp::build_app(config, None);
+        app.loading_stage = LoadingStage::Error;
+        app.hardware_filter = None;
+        app
     }
 
     #[test]
@@ -1906,6 +2703,7 @@ mod tests {
             requires_roms: true,
             chd_name: None,
             verification_status: None,
+            ..Default::default()
         }];
         // Stands in for the event loop: eframe repaints when this is called.
         let (wake_tx, wake_rx) = mpsc::channel();
@@ -1921,6 +2719,41 @@ mod tests {
         // configuration, which a unit test must not do.
         app.process_game_exits();
         assert!(app.config.game_stats.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_game_wakes_the_ui_and_counts_as_one_play() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("rmame");
+        // What the sound system may print is not a failure.
+        crate::testing::write_executable_script(
+            &executable,
+            "#!/bin/sh\necho 'ALSA lib pcm_dmix.c: unable to open slave' >&2\n",
+        );
+        let mut config = AppConfig::default();
+        config.preferences.auto_save = false;
+        config.mame_executables.push(MameExecutable {
+            path: executable.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let mut app = app_for_loading_test(config);
+        app.games = vec![sample_game("ket", "Shooter")];
+        app.build_game_index();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        app.repaint_ctx.set_request_repaint_callback(move |_| {
+            let _ = wake_tx.send(());
+        });
+
+        app.launch_game_at_index(0);
+        wake_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the watcher must wake an idle UI when the game exits");
+        assert!(app.process_game_exits());
+        assert_eq!(app.config.game_stats["ket"].play_count, 1);
+        assert_eq!(app.games[0].play_count, 1);
+        assert_eq!(app.last_launch_error, None);
+        assert!(!app.process_game_exits());
     }
 
     fn search_fixture(name: &str, title: &str, manufacturer: &str, year: &str) -> Game {
@@ -1943,6 +2776,7 @@ mod tests {
             requires_roms: true,
             chd_name: None,
             verification_status: None,
+            ..Default::default()
         }
     }
 
@@ -2079,8 +2913,6 @@ mod tests {
 
     #[test]
     fn main_style_tracks_theme_and_shell_changes_after_preferences() {
-        use crate::ui::components::preferences::PreferencesDialog;
-
         let mut app = app_for_loading_test(AppConfig::default());
         let context = egui::Context::default();
         crate::ui::redesign::fonts::install(&context);
@@ -2279,6 +3111,7 @@ mod tests {
                 requires_roms: true,
                 chd_name: None,
                 verification_status: None,
+                ..Default::default()
             }
         }
         fn label_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
@@ -2492,6 +3325,7 @@ mod tests {
             requires_roms: true,
             chd_name: None,
             verification_status: None,
+            ..Default::default()
         };
         let mut romfree_game = media_game.clone();
         romfree_game.name = "romfree".into();

@@ -6,6 +6,11 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 
 ### Added
 
+- rmame, an arcade player written in Rust, with 378 playable sets on CPS-1, Neo Geo, CAVE 68000, CV1000 and PGM boards. See [the player guide](docs/rmame.md).
+- rmame plays the 81 Neo Geo sets with protected cartridges, among them The King of Fighters '98 to 2003, Metal Slug X to 5 and Garou.
+- Medal Mahjong Moukari Bancho pays out its medals and Super Bubble Pop runs its original program. MAME 0.289 does neither.
+- rmame shows games as an arcade monitor would. F4 switches to plain pixels and F11 to full screen. The driver holds 32 ms of sound instead of 100 ms, and `run-ahead` can hide a game's own input delay.
+- MAMEUIx recognizes rmame and reads its catalog, one JSON line per game, in place of `-listxml`.
 - Artwork and icons are read straight from the packs of the MAME EXTRAs: `snap.zip`, `titles.zip`, `cabinets.zip`, `flyers.zip`, `marquees.zip`, `pcb.zip`, and `icons.zip`. A location may be the pack itself, the folder that holds it, or the folder it would be extracted to. A folder of per-game files still works as before.
 - Categories are also read from a folder-format file such as the `category.ini` of the MAME EXTRAs, in addition to `catver.ini`.
 - An interface size setting makes all text, lists and pictures larger, from Normal (100%) to Maximum (200%). It is in the redesign's Appearance settings, and a size chosen with Ctrl + or Ctrl − in any shell is now remembered.
@@ -16,9 +21,11 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 - Artwork is read and decoded on a background thread, so a slow drive no longer freezes the window; the panel shows that an image is loading. Large images are scaled down, and the memory held by loaded artwork is bounded.
 - Artwork that was missing is looked for again when its location is changed.
 - The redesign library table no longer redraws continuously for machines without an icon, and falls back to a snapshot only once the icon is known to be missing.
-- Updated the locked dependency graph for advisories published since v0.1.8: `zip` 9.7 (the newest series that supports Rust 1.88), `zstd`, `url`, and `rustix`, and replaced three yanked releases.
+- Updated the locked dependency graph for advisories published since v0.1.8: `zip` 9.7 (the newest series that supports Rust 1.88), `zstd`, `url`, `rustix`, `serde_json`, and `zbus`, and replaced five yanked releases.
+- Full-text search runs in memory and no longer needs Tantivy, which had to be taken from an unreleased revision.
 - Replaced the unmaintained `chrono` dependency with `time`; last-played timestamps are now stored in UTC.
 - Recorded three maintenance-only advisory exceptions for the `zvariant` crates merged into `zbus` 6; see `docs/DEPENDENCY_REVIEW.md`.
+- A theme picked in Preferences shows at once in the main window and is kept with OK, so the Apply buttons are gone.
 
 ### Fixed
 
@@ -30,6 +37,9 @@ Notable changes are recorded here. Dates for tagged releases follow the Git tag 
 - The configuration is written to a temporary file and renamed into place, so an interrupted save can no longer leave a partial file. A symbolic link and the file's permissions are preserved.
 - A configuration file that cannot be read is moved aside instead of being silently replaced by default settings.
 - Three Advanced MAME Settings options now pass the names MAME accepts: `-exit_after_playback`, `-artwork_crop`, and `-filter` replace `-exit_after`, `-crop`, and `-bilinear`, which MAME rejected as unknown. The artwork crop and filter rows moved to the Artwork and Video Options pages.
+- A ROM check that breaks off now says so and leaves the games it never reached unmarked. It used to report completion and mark them as not found.
+- The tests pass in source archives without Git metadata, as distributions build them.
+- The Debian and RPM packages ask for `libxkbcommon-x11`, and the install guide names it. MAMEUIx stopped at once on an X11 desktop that lacked it.
 
 ## [0.1.8] - 2026-09-05
 

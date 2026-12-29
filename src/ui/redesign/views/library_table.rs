@@ -6,16 +6,19 @@ use super::super::tokens::RedesignTokens;
 use super::super::widgets::status_dot;
 use super::library::LibraryAction;
 use crate::app::MameApp;
-use crate::models::Game;
+use crate::models::{Game, GameIndex, GameStats, RomStatus, SortColumn, SortDirection};
+use crate::ui::panels::IconManager;
 use crate::ui::panels::artwork_loader::ArtworkType;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 const EXPAND_WIDTH: f32 = 18.0;
 const STAR_WIDTH: f32 = 30.0;
 const ICON_WIDTH: f32 = 40.0;
 const YEAR_WIDTH: f32 = 44.0;
+const PLAYS_WIDTH: f32 = 56.0;
 const TABLE_COLUMN_GAP: f32 = 10.0;
 const TABLE_ROW_HORIZONTAL_PADDING: f32 = 16.0;
 
@@ -36,6 +39,7 @@ enum TableColumn {
     Manufacturer,
     Year,
     Set,
+    PlayCount,
     Status,
 }
 
@@ -47,6 +51,7 @@ const FULL_COLUMNS: &[TableColumn] = &[
     TableColumn::Manufacturer,
     TableColumn::Year,
     TableColumn::Set,
+    TableColumn::PlayCount,
     TableColumn::Status,
 ];
 const COMPACT_COLUMNS: &[TableColumn] = &[
@@ -85,7 +90,15 @@ impl TableMode {
         match self {
             // Fixed columns + the handoff's minimum widths for flexible columns.
             Self::Full => {
-                EXPAND_WIDTH + STAR_WIDTH + ICON_WIDTH + 130.0 + 80.0 + YEAR_WIDTH + 64.0 + 96.0
+                EXPAND_WIDTH
+                    + STAR_WIDTH
+                    + ICON_WIDTH
+                    + 130.0
+                    + 80.0
+                    + YEAR_WIDTH
+                    + 64.0
+                    + PLAYS_WIDTH
+                    + 96.0
             }
             Self::Compact => EXPAND_WIDTH + STAR_WIDTH + ICON_WIDTH + 130.0 + YEAR_WIDTH + 96.0,
             Self::NarrowWithIcon => EXPAND_WIDTH + STAR_WIDTH + ICON_WIDTH + 110.0 + 80.0,
@@ -116,6 +129,7 @@ struct TableWidths {
     manufacturer: f32,
     year: f32,
     set: f32,
+    play_count: f32,
     status: f32,
 }
 
@@ -129,6 +143,7 @@ impl TableWidths {
             TableColumn::Manufacturer => self.manufacturer,
             TableColumn::Year => self.year,
             TableColumn::Set => self.set,
+            TableColumn::PlayCount => self.play_count,
             TableColumn::Status => self.status,
         }
     }
@@ -228,9 +243,14 @@ fn compute_table_widths(content_width: f32, mode: TableMode) -> TableWidths {
             0.0
         },
         set: 0.0,
+        play_count: if matches!(mode, TableMode::Full) {
+            PLAYS_WIDTH * fixed_scale
+        } else {
+            0.0
+        },
         status: 0.0,
     };
-    let fixed_width = widths.expand + widths.star + widths.icon + widths.year;
+    let fixed_width = widths.expand + widths.star + widths.icon + widths.year + widths.play_count;
     let flexible_width = (content_width - fixed_width).max(0.0);
 
     match mode {
@@ -268,9 +288,11 @@ fn compute_table_widths(content_width: f32, mode: TableMode) -> TableWidths {
 fn table_column(column: TableColumn, mode: TableMode, widths: &TableWidths) -> Column {
     let width = widths.get(column);
     match column {
-        TableColumn::Expand | TableColumn::Star | TableColumn::Icon | TableColumn::Year => {
-            Column::exact(width)
-        }
+        TableColumn::Expand
+        | TableColumn::Star
+        | TableColumn::Icon
+        | TableColumn::Year
+        | TableColumn::PlayCount => Column::exact(width),
         // STATUS is always the final visible column. Let it absorb rounding and
         // small viewport changes so the right edge cannot disappear again.
         TableColumn::Status => Column::remainder()
@@ -301,8 +323,39 @@ fn header_text(column: TableColumn) -> &'static str {
         TableColumn::Manufacturer => "MANUFACTURER",
         TableColumn::Year => "YEAR",
         TableColumn::Set => "SET",
+        TableColumn::PlayCount => "PLAYS",
         TableColumn::Status => "STATUS",
     }
+}
+
+fn sortable_column(column: TableColumn) -> Option<SortColumn> {
+    match column {
+        TableColumn::Title => Some(SortColumn::Name),
+        TableColumn::Manufacturer => Some(SortColumn::Manufacturer),
+        TableColumn::Year => Some(SortColumn::Year),
+        TableColumn::Set => Some(SortColumn::Set),
+        TableColumn::PlayCount => Some(SortColumn::PlayCount),
+        TableColumn::Status => Some(SortColumn::Status),
+        TableColumn::Expand | TableColumn::Star | TableColumn::Icon => None,
+    }
+}
+
+pub(crate) fn apply_header_sort_click(state: &mut RedesignState, clicked: SortColumn) {
+    if is_header_sort_active(state, clicked) {
+        state.sort_direction = match state.sort_direction {
+            SortDirection::Ascending => SortDirection::Descending,
+            SortDirection::Descending => SortDirection::Ascending,
+        };
+    } else {
+        state.sort_column = clicked;
+        state.sort_direction = if clicked == SortColumn::PlayCount {
+            SortDirection::Descending
+        } else {
+            SortDirection::Ascending
+        };
+    }
+    state.user_sort_override = true;
+    state.mark_table_dirty();
 }
 
 pub fn show_game_table(
@@ -413,15 +466,53 @@ pub fn show_game_table(
                 .vscroll(true)
                 .drag_to_scroll(true);
 
+            if std::mem::take(&mut state.scroll_to_selected_row)
+                && let Some(selected_row) = state.selected_row
+            {
+                table = table.scroll_to_row(selected_row, None);
+            }
+
             for &column in columns {
                 table = table.column(table_column(column, mode, &widths));
             }
+
+            let mut clicked_sort: Option<SortColumn> = None;
 
             table
                 .header(RedesignTokens::HEADER_ROW_HEIGHT, |mut header| {
                     for &column in columns {
                         header.col(|ui| {
-                            ui.label(header_label(header_text(column)));
+                            let base_text = header_text(column);
+                            if let Some(sort_col) = sortable_column(column) {
+                                let is_active = is_header_sort_active(state, sort_col);
+                                let label_text = if is_active {
+                                    let arrow = match state.sort_direction {
+                                        SortDirection::Ascending => "▲",
+                                        SortDirection::Descending => "▼",
+                                    };
+                                    format!("{base_text} {arrow}")
+                                } else {
+                                    base_text.to_string()
+                                };
+                                let color = if is_active {
+                                    RedesignTokens::ACCENT
+                                } else {
+                                    RedesignTokens::TEXT_FAINT
+                                };
+                                let resp = ui.add(
+                                    egui::Label::new(header_label_with_color(&label_text, color))
+                                        .sense(egui::Sense::click())
+                                        .selectable(false),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    clicked_sort = Some(sort_col);
+                                }
+                            } else {
+                                ui.label(header_label(base_text));
+                            }
                         });
                     }
                 })
@@ -454,6 +545,15 @@ pub fn show_game_table(
                     });
                 });
 
+            if let Some(sort_col) = clicked_sort {
+                apply_header_sort_click(state, sort_col);
+                app.config.sort_column = state.sort_column;
+                app.config.sort_direction = state.sort_direction;
+                if app.config.preferences.auto_save {
+                    app.save_config();
+                }
+            }
+
             ui.spacing_mut().scroll = previous_scroll;
             ui.spacing_mut().item_spacing = previous_item_spacing;
         });
@@ -476,9 +576,13 @@ fn msg(text: &str) -> egui::RichText {
 }
 
 fn header_label(text: &str) -> egui::RichText {
+    header_label_with_color(text, RedesignTokens::TEXT_FAINT)
+}
+
+fn header_label_with_color(text: &str, color: egui::Color32) -> egui::RichText {
     egui::RichText::new(text)
         .font(fonts::bold(11.0))
-        .color(RedesignTokens::TEXT_FAINT)
+        .color(color)
         .extra_letter_spacing(0.8)
 }
 
@@ -513,79 +617,406 @@ fn table_row_background_rect(row_rect: egui::Rect, x_range: egui::Rangef) -> egu
 
 pub fn rebuild_table_rows(app: &MameApp, state: &mut RedesignState) {
     let filtered = app.game_index_manager.get_filtered_games();
+    let filters_active = !app.config.filter_settings.search_text.is_empty()
+        || state.selected_manufacturer.is_some()
+        || state.selected_category.is_some()
+        || state.year_decade.is_some()
+        || state.chd_only;
+
     state.table_rows = build_table_rows(
         &app.games,
         filtered,
+        app.game_index_manager.game_index.as_ref(),
         &state.expanded_parents,
         state.collection,
+        &app.config.favorite_games,
+        &app.config.game_stats,
+        state.sort_column,
+        state.sort_direction,
+        state.user_sort_override,
+        filters_active,
         app.config.filter_settings.hide_romless_systems,
     );
+    state.sync_selected_row_with_game(app.selected_game);
     state.table_rows_dirty = false;
 }
 
-fn build_table_rows(
-    games: &[Game],
-    filtered: &[usize],
-    expanded_parents: &HashSet<String>,
+pub(crate) fn collection_matches_game(
     collection: RedesignCollection,
-    hide_romless_systems: bool,
-) -> Vec<TableRow> {
-    let hidden_romless_parents: HashSet<&str> = games
-        .iter()
-        .filter(|game| hide_romless_systems && !game.requires_roms)
-        .map(|game| game.name.as_str())
-        .collect();
-    let mut clone_map: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, game) in games.iter().enumerate() {
-        if game.is_clone
-            && (!hide_romless_systems || game.requires_roms)
-            && let Some(parent) = &game.parent
-        {
-            clone_map.entry(parent.clone()).or_default().push(idx);
+    game: &Game,
+    favorite_games: &HashSet<String>,
+    game_stats: &HashMap<String, GameStats>,
+) -> bool {
+    match collection {
+        RedesignCollection::AllGames => true,
+        RedesignCollection::Available
+        | RedesignCollection::Missing
+        | RedesignCollection::Issues => collection.matches_status(game.status),
+        RedesignCollection::Favorites => favorite_games.contains(&game.name),
+        RedesignCollection::RecentlyPlayed => game_stats
+            .get(&game.name)
+            .is_some_and(|s| s.play_count > 0 || s.last_played.is_some()),
+        RedesignCollection::MostPlayed => {
+            game_stats.get(&game.name).is_some_and(|s| s.play_count > 0)
         }
     }
+}
 
-    let mut rows = Vec::new();
+fn status_sort_rank(status: RomStatus) -> u8 {
+    match status {
+        RomStatus::Available => 0,
+        RomStatus::ChdRequired => 1,
+        RomStatus::ChdMissing => 2,
+        RomStatus::Preliminary => 3,
+        RomStatus::Incorrect => 4,
+        RomStatus::NotWorking => 5,
+        RomStatus::Missing => 6,
+        RomStatus::Unknown => 7,
+    }
+}
+
+fn play_count_for(game: &Game, game_stats: &HashMap<String, GameStats>) -> u32 {
+    game_stats
+        .get(&game.name)
+        .map_or(game.play_count, |s| s.play_count)
+}
+
+fn last_played_for<'a>(game: &Game, game_stats: &'a HashMap<String, GameStats>) -> &'a str {
+    game_stats
+        .get(&game.name)
+        .and_then(|s| s.last_played.as_deref())
+        .unwrap_or("")
+}
+
+fn compare_games(
+    a: &Game,
+    b: &Game,
+    sort_column: SortColumn,
+    sort_direction: SortDirection,
+    game_stats: &HashMap<String, GameStats>,
+) -> Ordering {
+    let base = match sort_column {
+        SortColumn::Name => a
+            .description
+            .to_lowercase()
+            .cmp(&b.description.to_lowercase()),
+        SortColumn::Manufacturer => a
+            .manufacturer
+            .to_lowercase()
+            .cmp(&b.manufacturer.to_lowercase()),
+        SortColumn::Year => {
+            let ay = a.year.trim().parse::<u16>();
+            let by = b.year.trim().parse::<u16>();
+            match (ay, by) {
+                (Ok(ya), Ok(yb)) => ya.cmp(&yb),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => a.year.cmp(&b.year),
+            }
+        }
+        SortColumn::Set => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        SortColumn::Status => status_sort_rank(a.status).cmp(&status_sort_rank(b.status)),
+        SortColumn::Category => a.category.to_lowercase().cmp(&b.category.to_lowercase()),
+        SortColumn::PlayCount => play_count_for(a, game_stats).cmp(&play_count_for(b, game_stats)),
+    };
+    let ordered = match sort_direction {
+        SortDirection::Ascending => base,
+        SortDirection::Descending => base.reverse(),
+    };
+    ordered
+        .then_with(|| {
+            a.description
+                .to_lowercase()
+                .cmp(&b.description.to_lowercase())
+        })
+        .then_with(|| a.name.cmp(&b.name))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_header_sort_active(state: &RedesignState, sort_col: SortColumn) -> bool {
+    if matches!(
+        state.collection,
+        RedesignCollection::RecentlyPlayed | RedesignCollection::MostPlayed
+    ) && !state.user_sort_override
+    {
+        return false;
+    }
+    state.sort_column == sort_col
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_table_rows(
+    games: &[Game],
+    filtered: &[usize],
+    game_index: Option<&GameIndex>,
+    expanded_parents: &HashSet<String>,
+    collection: RedesignCollection,
+    favorite_games: &HashSet<String>,
+    game_stats: &HashMap<String, GameStats>,
+    sort_column: SortColumn,
+    sort_direction: SortDirection,
+    user_sorted: bool,
+    filters_active: bool,
+    hide_romless_systems: bool,
+) -> Vec<TableRow> {
+    let hidden = |game: &Game| hide_romless_systems && !game.requires_roms;
+    // Only build fallback name/clone maps when GameIndex is unavailable (e.g. unit tests).
+    let fallback_maps = if game_index.is_none() {
+        let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(games.len());
+        let mut parent_to_clones: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, game) in games.iter().enumerate() {
+            name_to_idx.insert(game.name.as_str(), idx);
+            if let Some(parent) = game.parent.as_deref()
+                && !parent.is_empty()
+            {
+                parent_to_clones.entry(parent).or_default().push(idx);
+            }
+        }
+        Some((name_to_idx, parent_to_clones))
+    } else {
+        None
+    };
+
+    struct ParentFamily {
+        index: usize,
+        is_orphan_clone: bool,
+        parent_matched: bool,
+        matched_clones: Vec<usize>,
+    }
+
+    let mut parent_pos: HashMap<usize, usize> = HashMap::new();
+    let mut families: Vec<ParentFamily> = Vec::new();
+    let mut orphan_clones: Vec<usize> = Vec::new();
+
     for &idx in filtered {
         let Some(game) = games.get(idx) else {
             continue;
         };
-        if !collection.matches_status(game.status) || (hide_romless_systems && !game.requires_roms)
-        {
+        if hidden(game) || !collection_matches_game(collection, game, favorite_games, game_stats) {
             continue;
         }
-        if game.is_clone {
-            // Some systems with their own media (e.g. FDS) clone a ROM-free
-            // system. Keep a matching clone actionable when this filter hides
-            // its known parent, without promoting ordinary facet/search matches.
-            if game
-                .parent
-                .as_deref()
-                .is_some_and(|parent| hidden_romless_parents.contains(parent))
-            {
-                rows.push(TableRow::Parent {
+
+        if !game.is_clone {
+            if let Some(&pos) = parent_pos.get(&idx) {
+                families[pos].parent_matched = true;
+            } else {
+                parent_pos.insert(idx, families.len());
+                families.push(ParentFamily {
                     index: idx,
-                    clone_count: 0,
+                    is_orphan_clone: false,
+                    parent_matched: true,
+                    matched_clones: Vec::new(),
                 });
             }
             continue;
         }
-        let clone_count = clone_map.get(&game.name).map(|v| v.len()).unwrap_or(0);
-        rows.push(TableRow::Parent {
+
+        let parent_idx = game.parent.as_deref().and_then(|parent_name| {
+            if let Some(gi) = game_index {
+                gi.get_game_index(parent_name)
+            } else if let Some((ref name_to_idx, _)) = fallback_maps {
+                name_to_idx.get(parent_name).copied()
+            } else {
+                None
+            }
+        });
+
+        if parent_idx.is_some_and(|p_idx| games.get(p_idx).is_some_and(hidden)) {
+            // Some systems with their own media (e.g. FDS) clone a ROM-free
+            // system. Keep a matching clone actionable when this filter hides
+            // its parent, by giving it a row of its own.
+            families.push(ParentFamily {
+                index: idx,
+                is_orphan_clone: false,
+                parent_matched: true,
+                matched_clones: Vec::new(),
+            });
+        } else if let Some(p_idx) = parent_idx {
+            if let Some(&pos) = parent_pos.get(&p_idx) {
+                if !families[pos].matched_clones.contains(&idx) {
+                    families[pos].matched_clones.push(idx);
+                }
+            } else {
+                parent_pos.insert(p_idx, families.len());
+                families.push(ParentFamily {
+                    index: p_idx,
+                    is_orphan_clone: false,
+                    parent_matched: false,
+                    matched_clones: vec![idx],
+                });
+            }
+        } else {
+            orphan_clones.push(idx);
+        }
+    }
+
+    for idx in orphan_clones {
+        families.push(ParentFamily {
             index: idx,
+            is_orphan_clone: true,
+            parent_matched: true,
+            matched_clones: Vec::new(),
+        });
+    }
+
+    let family_max_plays = |fam: &ParentFamily| -> u32 {
+        let parent_plays = games
+            .get(fam.index)
+            .map_or(0, |g| play_count_for(g, game_stats));
+        let clone_max = fam
+            .matched_clones
+            .iter()
+            .filter_map(|&c| games.get(c))
+            .map(|g| play_count_for(g, game_stats))
+            .max()
+            .unwrap_or(0);
+        parent_plays.max(clone_max)
+    };
+
+    let family_max_last_played = |fam: &ParentFamily| -> &str {
+        let mut best = games
+            .get(fam.index)
+            .map_or("", |g| last_played_for(g, game_stats));
+        for &c in &fam.matched_clones {
+            if let Some(g) = games.get(c) {
+                let lp = last_played_for(g, game_stats);
+                if lp > best {
+                    best = lp;
+                }
+            }
+        }
+        best
+    };
+
+    if !user_sorted && collection == RedesignCollection::RecentlyPlayed {
+        families.sort_by(|a, b| {
+            let lp_cmp = family_max_last_played(b).cmp(family_max_last_played(a));
+            let play_cmp = family_max_plays(b).cmp(&family_max_plays(a));
+            lp_cmp.then(play_cmp).then_with(|| {
+                compare_games(
+                    &games[a.index],
+                    &games[b.index],
+                    SortColumn::Name,
+                    SortDirection::Ascending,
+                    game_stats,
+                )
+            })
+        });
+    } else if !user_sorted && collection == RedesignCollection::MostPlayed {
+        families.sort_by(|a, b| {
+            let play_cmp = family_max_plays(b).cmp(&family_max_plays(a));
+            let lp_cmp = family_max_last_played(b).cmp(family_max_last_played(a));
+            play_cmp.then(lp_cmp).then_with(|| {
+                compare_games(
+                    &games[a.index],
+                    &games[b.index],
+                    SortColumn::Name,
+                    SortDirection::Ascending,
+                    game_stats,
+                )
+            })
+        });
+    } else {
+        families.sort_by(|a, b| {
+            if sort_column == SortColumn::PlayCount {
+                let cmp = family_max_plays(a).cmp(&family_max_plays(b));
+                let directed = match sort_direction {
+                    SortDirection::Ascending => cmp,
+                    SortDirection::Descending => cmp.reverse(),
+                };
+                directed.then_with(|| {
+                    compare_games(
+                        &games[a.index],
+                        &games[b.index],
+                        SortColumn::Name,
+                        SortDirection::Ascending,
+                        game_stats,
+                    )
+                })
+            } else {
+                compare_games(
+                    &games[a.index],
+                    &games[b.index],
+                    sort_column,
+                    sort_direction,
+                    game_stats,
+                )
+            }
+        });
+    }
+
+    let mut rows = Vec::with_capacity(families.len());
+    for fam in families {
+        if fam.is_orphan_clone {
+            rows.push(TableRow::Clone { index: fam.index });
+            continue;
+        }
+
+        let parent = &games[fam.index];
+        let family_clones: &[usize] = if let Some(gi) = game_index {
+            gi.get_clone_indices(&parent.name)
+        } else if let Some((_, ref parent_to_clones)) = fallback_maps {
+            parent_to_clones
+                .get(parent.name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let all_clones = || {
+            family_clones
+                .iter()
+                .copied()
+                .filter(|&clone| games.get(clone).is_some_and(|game| !hidden(game)))
+        };
+
+        let clone_count = if !filters_active && collection == RedesignCollection::AllGames {
+            all_clones().count()
+        } else {
+            fam.matched_clones.len()
+        };
+        rows.push(TableRow::Parent {
+            index: fam.index,
             clone_count,
         });
-        if expanded_parents.contains(&game.name)
-            && let Some(clones) = clone_map.get(&game.name)
-        {
-            for &cidx in clones {
+
+        let manual_expanded = expanded_parents.contains(&parent.name);
+        let auto_expand_clones = !fam.parent_matched
+            || (matches!(
+                collection,
+                RedesignCollection::Favorites
+                    | RedesignCollection::RecentlyPlayed
+                    | RedesignCollection::MostPlayed
+            ) && !fam.matched_clones.is_empty());
+
+        if auto_expand_clones || manual_expanded {
+            let mut clones_to_emit: Vec<usize> =
+                if !filters_active && collection == RedesignCollection::AllGames {
+                    all_clones().collect()
+                } else {
+                    fam.matched_clones
+                };
+
+            clones_to_emit.sort_by(|&a, &b| {
+                compare_games(
+                    &games[a],
+                    &games[b],
+                    sort_column,
+                    sort_direction,
+                    game_stats,
+                )
+            });
+
+            for cidx in clones_to_emit {
                 rows.push(TableRow::Clone { index: cidx });
             }
         }
     }
+
     rows
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_table_row(
     row: &mut egui_extras::TableRow<'_, '_>,
     app: &mut MameApp,
@@ -597,6 +1028,7 @@ fn render_table_row(
     hover_background: egui::layers::ShapeIdx,
     row_x_range: egui::Rangef,
 ) {
+    let row_index = row.index();
     let (index, is_clone, clone_count) = match table_row {
         TableRow::Parent { index, clone_count } => (*index, false, *clone_count),
         TableRow::Clone { index } => (*index, true, 0),
@@ -607,6 +1039,7 @@ fn render_table_row(
     };
 
     let game_name = game.name.clone();
+    let is_selected = state.selected_row == Some(row_index) || app.selected_game == Some(index);
     let mut suppress_row_open = false;
     let mut interactive_child_hovered = false;
 
@@ -636,9 +1069,6 @@ fn render_table_row(
                 }
             }),
             TableColumn::Star => row.col(|ui| {
-                if is_clone {
-                    return;
-                }
                 let is_fav = app.config.favorite_games.contains(&game_name);
                 let star = if is_fav { "★" } else { "☆" };
                 let color = if is_fav {
@@ -701,6 +1131,19 @@ fn render_table_row(
                         .color(RedesignTokens::TEXT_MUTED),
                 );
             }),
+            TableColumn::PlayCount => row.col(|ui| {
+                let plays = play_count_for(&game, &app.config.game_stats);
+                clipped_label(
+                    ui,
+                    egui::RichText::new(plays.to_string())
+                        .font(fonts::regular(12.0))
+                        .color(if plays > 0 {
+                            RedesignTokens::TEXT_PRIMARY
+                        } else {
+                            RedesignTokens::TEXT_MUTED
+                        }),
+                );
+            }),
             TableColumn::Status => row.col(|ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -718,11 +1161,20 @@ fn render_table_row(
     }
 
     let row_response = row.response();
-    if row_response.hovered() || interactive_child_hovered {
+    let bg_rect = table_row_background_rect(row_response.rect, row_x_range);
+    if is_selected {
+        hover_painter.set(
+            hover_background,
+            egui::Shape::rect_filled(bg_rect, egui::CornerRadius::ZERO, RedesignTokens::BG_RAISED),
+        );
+        let accent_bar =
+            egui::Rect::from_min_size(bg_rect.left_top(), egui::vec2(2.0, bg_rect.height()));
+        hover_painter.rect_filled(accent_bar, egui::CornerRadius::ZERO, RedesignTokens::ACCENT);
+    } else if row_response.hovered() || interactive_child_hovered {
         hover_painter.set(
             hover_background,
             egui::Shape::rect_filled(
-                table_row_background_rect(row_response.rect, row_x_range),
+                bg_rect,
                 egui::CornerRadius::ZERO,
                 RedesignTokens::BG_ROW_HOVER,
             ),
@@ -734,8 +1186,45 @@ fn render_table_row(
         egui::Stroke::new(1.0_f32, RedesignTokens::ROW_DIVIDER),
     );
     if row_response.clicked() && !suppress_row_open {
+        state.selected_row = Some(row_index);
         action.open_detail = Some(index);
     }
+    row_response.context_menu(|ui| {
+        let is_fav = app.config.favorite_games.contains(&game_name);
+        if ui.button("▶ Play").clicked() {
+            state.selected_row = Some(row_index);
+            action.play_game = Some(index);
+            ui.close();
+        }
+        if ui.button("ℹ View Details").clicked() {
+            state.selected_row = Some(row_index);
+            action.open_detail = Some(index);
+            ui.close();
+        }
+        if ui.button("⚙ Game Properties...").clicked() {
+            state.selected_row = Some(row_index);
+            action.open_properties = Some(index);
+            ui.close();
+        }
+        let fav_label = if is_fav {
+            "☆ Remove Favorite"
+        } else {
+            "★ Add Favorite"
+        };
+        if ui.button(fav_label).clicked() {
+            action.toggle_favorite = Some(game_name.clone());
+            ui.close();
+        }
+        if ui.button("🔍 Verify ROM").clicked() {
+            state.selected_row = Some(row_index);
+            action.verify_game = Some(index);
+            ui.close();
+        }
+    });
+}
+
+pub(crate) fn should_queue_icon_load(icon_manager: &IconManager, rom_name: &str) -> bool {
+    !icon_manager.is_icon_missing(rom_name) && !icon_manager.is_icon_pending(rom_name)
 }
 
 fn table_icon_texture(
@@ -745,20 +1234,21 @@ fn table_icon_texture(
     game: &Game,
 ) -> Option<egui::TextureHandle> {
     if app.config.show_rom_icons && app.config.icons_path.is_some() {
-        if let Some(texture) = app.icon_manager.rom_icons.get(&game.name) {
-            return Some(texture.clone());
+        if let Some(texture) = app.icon_manager.rom_icons.get(&game.name).cloned() {
+            app.icon_manager.touch_icon(&game.name);
+            return Some(texture);
         }
 
         // Many machines have no icon. One that is known to be missing is not
         // asked for again; only then does a snapshot stand in for it. With
         // on-demand loading turned off there is no icon to wait for.
         if app.config.preferences.performance.enable_lazy_icons
-            && !app.icon_manager.is_known_missing(&game.name)
+            && !app.icon_manager.is_icon_missing(&game.name)
         {
-            app.queue_icon_load(game.name.clone());
-            // A queued icon is started at the beginning of the next frame.
-            // Once it is being read, its arrival wakes the window by itself.
-            if !app.icon_manager.is_in_flight(&game.name) {
+            if should_queue_icon_load(&app.icon_manager, &game.name) {
+                app.queue_icon_load(game.name.clone());
+                // A queued icon is started at the beginning of the next frame.
+                // Once it is being read, its arrival wakes the window by itself.
                 ui.ctx().request_repaint();
             }
             return None;
@@ -845,7 +1335,7 @@ fn paint_contained_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{FilterCategory, FilterSettings, GameIndex, RomStatus};
+    use crate::models::{AppConfig, FilterCategory, FilterSettings, GameIndex, RomStatus};
     use crate::ui::panels::GameIndexManager;
 
     const SCROLLBAR: f32 = 16.0;
@@ -853,11 +1343,11 @@ mod tests {
     #[test]
     fn mode_thresholds_keep_required_columns_visible() {
         assert_eq!(
-            choose_table_mode(588.0, TABLE_COLUMN_GAP, SCROLLBAR),
+            choose_table_mode(654.0, TABLE_COLUMN_GAP, SCROLLBAR),
             TableMode::Full
         );
         assert_eq!(
-            choose_table_mode(587.0, TABLE_COLUMN_GAP, SCROLLBAR),
+            choose_table_mode(653.0, TABLE_COLUMN_GAP, SCROLLBAR),
             TableMode::Compact
         );
         assert_eq!(
@@ -922,19 +1412,37 @@ mod tests {
             requires_roms: true,
             chd_name: None,
             verification_status: None,
+            ..Default::default()
         }
     }
 
     #[test]
-    fn matching_parent_keeps_all_clones_and_clone_match_is_not_promoted() {
+    fn matching_parent_keeps_all_clones_and_clone_match_promotes_parent_and_expands() {
         let games = vec![
-            hierarchy_game("parent", "Capcom", "1989", None),
-            hierarchy_game("clone", "Bootleg", "1991", Some("parent")),
+            hierarchy_game("puckman", "Namco", "1980", None),
+            hierarchy_game("pacman", "Namco", "1980", Some("puckman")),
         ];
-        let expanded = HashSet::from(["parent".to_string()]);
+        let index = GameIndex::build_from_slice(&games, HashSet::new());
+        let expanded = HashSet::from(["puckman".to_string()]);
+        let favs = HashSet::new();
+        let stats = HashMap::new();
 
+        // Parent match expanded keeps all clones.
         assert_eq!(
-            build_table_rows(&games, &[0], &expanded, RedesignCollection::AllGames, true),
+            build_table_rows(
+                &games,
+                &[0],
+                Some(&index),
+                &expanded,
+                RedesignCollection::AllGames,
+                &favs,
+                &stats,
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
+                true
+            ),
             vec![
                 TableRow::Parent {
                     index: 0,
@@ -943,9 +1451,54 @@ mod tests {
                 TableRow::Clone { index: 1 },
             ]
         );
-        assert!(
-            build_table_rows(&games, &[1], &expanded, RedesignCollection::AllGames, true)
-                .is_empty()
+
+        // Clone-only match (e.g. searching "pacman") promotes parent and auto-expands matching clone
+        // even when expanded_parents is empty.
+        assert_eq!(
+            build_table_rows(
+                &games,
+                &[1],
+                Some(&index),
+                &HashSet::new(),
+                RedesignCollection::AllGames,
+                &favs,
+                &stats,
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                true,
+                true
+            ),
+            vec![
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 1,
+                },
+                TableRow::Clone { index: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn orphan_clone_without_parent_is_rendered_directly() {
+        let games = vec![hierarchy_game("pacman", "Namco", "1980", Some("puckman"))];
+        let index = GameIndex::build_from_slice(&games, HashSet::new());
+        assert_eq!(
+            build_table_rows(
+                &games,
+                &[0],
+                Some(&index),
+                &HashSet::new(),
+                RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                true,
+                true
+            ),
+            vec![TableRow::Clone { index: 0 }]
         );
     }
 
@@ -967,28 +1520,42 @@ mod tests {
             build_table_rows(
                 &games,
                 &filtered,
+                None,
                 &expanded,
                 RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
                 true
             ),
             vec![
+                TableRow::Parent {
+                    index: 4,
+                    clone_count: 0
+                },
                 TableRow::Parent {
                     index: 0,
                     clone_count: 1
                 },
                 TableRow::Clone { index: 2 },
-                TableRow::Parent {
-                    index: 4,
-                    clone_count: 0
-                },
             ]
         );
         assert_eq!(
             build_table_rows(
                 &games,
                 &filtered,
+                None,
                 &expanded,
                 RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
                 false
             ),
             vec![
@@ -996,8 +1563,8 @@ mod tests {
                     index: 0,
                     clone_count: 2
                 },
-                TableRow::Clone { index: 1 },
                 TableRow::Clone { index: 2 },
+                TableRow::Clone { index: 1 },
                 TableRow::Parent {
                     index: 3,
                     clone_count: 1
@@ -1017,37 +1584,77 @@ mod tests {
         ];
         games[0].requires_roms = false;
         let expanded = HashSet::from(["famicom".into()]);
-        // Both clones can match a query/manufacturer facet. Only the one whose
-        // parent is excluded by the ROM requirement gets a standalone row.
+        // Both clones can match a query/manufacturer facet. The one whose parent
+        // is excluded by the ROM requirement gets a standalone row, and the
+        // other is listed under its parent.
         assert_eq!(
             build_table_rows(
                 &games,
                 &[1, 3],
+                None,
                 &expanded,
                 RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
                 true
             ),
-            vec![TableRow::Parent {
-                index: 1,
-                clone_count: 0
-            }]
+            vec![
+                TableRow::Parent {
+                    index: 1,
+                    clone_count: 0
+                },
+                TableRow::Parent {
+                    index: 2,
+                    clone_count: 1
+                },
+                TableRow::Clone { index: 3 },
+            ]
         );
-        assert!(
+        assert_eq!(
             build_table_rows(
                 &games,
                 &[1, 3],
+                None,
                 &expanded,
                 RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
                 false
-            )
-            .is_empty()
+            ),
+            vec![
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 1
+                },
+                TableRow::Clone { index: 1 },
+                TableRow::Parent {
+                    index: 2,
+                    clone_count: 1
+                },
+                TableRow::Clone { index: 3 },
+            ]
         );
         assert_eq!(
             build_table_rows(
                 &games,
                 &[0, 1],
+                None,
                 &expanded,
                 RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
                 false
             ),
             vec![
@@ -1062,8 +1669,15 @@ mod tests {
             build_table_rows(
                 &games,
                 &[0, 1],
+                None,
                 &expanded,
                 RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
                 true
             ),
             vec![TableRow::Parent {
@@ -1074,7 +1688,7 @@ mod tests {
     }
 
     #[test]
-    fn manufacturer_and_year_filter_parent_families_end_to_end() {
+    fn manufacturer_and_year_filter_discover_matching_clones_and_promote_parents() {
         let games = vec![
             hierarchy_game("capcom_parent", "Capcom", "1989", None),
             hierarchy_game("bootleg_clone", "Bootleg", "1991", Some("capcom_parent")),
@@ -1083,7 +1697,7 @@ mod tests {
         ];
         let mut manager = GameIndexManager::new();
         manager.enhanced_search = None;
-        manager.game_index = Some(GameIndex::build(games.clone(), HashSet::new()));
+        manager.game_index = Some(GameIndex::build_from_slice(&games, HashSet::new()));
 
         let mut filters = FilterSettings {
             year_from: "1980".to_string(),
@@ -1099,19 +1713,168 @@ mod tests {
             None,
         );
 
-        // The core predicate also matches capcom_clone, but a clone-only match
-        // must not promote its non-matching Sega parent into the redesign table.
         assert_eq!(manager.get_filtered_games(), &[0, 3]);
         let expanded = HashSet::from(["capcom_parent".to_string()]);
         assert_eq!(
             build_table_rows(
                 &games,
                 manager.get_filtered_games(),
+                manager.game_index.as_ref(),
                 &expanded,
                 RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
                 true,
+                true
             ),
             vec![
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 0,
+                },
+                TableRow::Parent {
+                    index: 2,
+                    clone_count: 1,
+                },
+                TableRow::Clone { index: 3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn clone_favorites_available_recently_and_most_played_collections_work() {
+        let mut games = vec![
+            hierarchy_game("puckman", "Namco", "1980", None),
+            hierarchy_game("pacman", "Namco", "1980", Some("puckman")),
+            hierarchy_game("galaga", "Namco", "1981", None),
+        ];
+        games[0].status = RomStatus::Missing;
+        games[1].status = RomStatus::Available;
+        games[2].status = RomStatus::Available;
+
+        let index = GameIndex::build_from_slice(&games, HashSet::new());
+        let favs = HashSet::from(["pacman".to_string()]);
+        let mut stats = HashMap::new();
+        stats.insert(
+            "pacman".to_string(),
+            GameStats {
+                play_count: 3,
+                last_played: Some("2026-12-04T10:00:00Z".to_string()),
+                total_play_time: 120,
+            },
+        );
+        stats.insert(
+            "galaga".to_string(),
+            GameStats {
+                play_count: 5,
+                last_played: Some("2026-12-03T10:00:00Z".to_string()),
+                total_play_time: 240,
+            },
+        );
+        let filtered = [0, 1, 2];
+
+        // Available promotes puckman because pacman is Available.
+        let avail_rows = build_table_rows(
+            &games,
+            &filtered,
+            Some(&index),
+            &HashSet::new(),
+            RedesignCollection::Available,
+            &favs,
+            &stats,
+            SortColumn::Name,
+            SortDirection::Ascending,
+            false,
+            false,
+            true,
+        );
+        assert!(avail_rows.contains(&TableRow::Parent {
+            index: 0,
+            clone_count: 1
+        }));
+        assert!(avail_rows.contains(&TableRow::Clone { index: 1 }));
+
+        // Favorites discovers starred clone pacman.
+        let fav_rows = build_table_rows(
+            &games,
+            &filtered,
+            Some(&index),
+            &HashSet::new(),
+            RedesignCollection::Favorites,
+            &favs,
+            &stats,
+            SortColumn::Name,
+            SortDirection::Ascending,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            fav_rows,
+            vec![
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 1,
+                },
+                TableRow::Clone { index: 1 },
+            ]
+        );
+
+        // RecentlyPlayed orders pacman (Dec 4) before galaga (Dec 3).
+        let recent_rows = build_table_rows(
+            &games,
+            &filtered,
+            Some(&index),
+            &HashSet::new(),
+            RedesignCollection::RecentlyPlayed,
+            &favs,
+            &stats,
+            SortColumn::Name,
+            SortDirection::Ascending,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            recent_rows,
+            vec![
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 1,
+                },
+                TableRow::Clone { index: 1 },
+                TableRow::Parent {
+                    index: 2,
+                    clone_count: 0,
+                },
+            ]
+        );
+
+        // MostPlayed orders galaga (5 plays) before puckman/pacman (3 plays).
+        let most_rows = build_table_rows(
+            &games,
+            &filtered,
+            Some(&index),
+            &HashSet::new(),
+            RedesignCollection::MostPlayed,
+            &favs,
+            &stats,
+            SortColumn::Name,
+            SortDirection::Ascending,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            most_rows,
+            vec![
+                TableRow::Parent {
+                    index: 2,
+                    clone_count: 0,
+                },
                 TableRow::Parent {
                     index: 0,
                     clone_count: 1,
@@ -1122,7 +1885,90 @@ mod tests {
     }
 
     #[test]
-    fn a_search_that_only_matches_a_clone_does_not_list_its_family() {
+    fn clickable_sort_columns_order_parents_cleanly_in_both_directions() {
+        let mut games = vec![
+            hierarchy_game("z_rom", "Namco", "1982", None),
+            hierarchy_game("a_rom", "Capcom", "1991", None),
+            hierarchy_game("m_rom", "Atari", "1979", None),
+        ];
+        games[0].description = "Zeta".to_string();
+        games[0].status = RomStatus::Missing;
+        games[1].description = "Alpha".to_string();
+        games[1].status = RomStatus::Available;
+        games[2].description = "Midway".to_string();
+        games[2].status = RomStatus::Incorrect;
+
+        let mut stats = HashMap::new();
+        stats.insert(
+            "z_rom".to_string(),
+            GameStats {
+                play_count: 10,
+                ..Default::default()
+            },
+        );
+        stats.insert(
+            "m_rom".to_string(),
+            GameStats {
+                play_count: 2,
+                ..Default::default()
+            },
+        );
+
+        let index = GameIndex::build_from_slice(&games, HashSet::new());
+        let filtered = [0, 1, 2];
+
+        let order_for = |col: SortColumn, dir: SortDirection| -> Vec<usize> {
+            build_table_rows(
+                &games,
+                &filtered,
+                Some(&index),
+                &HashSet::new(),
+                RedesignCollection::AllGames,
+                &HashSet::new(),
+                &stats,
+                col,
+                dir,
+                true,
+                false,
+                true,
+            )
+            .into_iter()
+            .map(|r| r.game_index())
+            .collect()
+        };
+
+        assert_eq!(
+            order_for(SortColumn::Name, SortDirection::Ascending),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            order_for(SortColumn::Name, SortDirection::Descending),
+            vec![0, 2, 1]
+        );
+        assert_eq!(
+            order_for(SortColumn::Manufacturer, SortDirection::Ascending),
+            vec![2, 1, 0]
+        );
+        assert_eq!(
+            order_for(SortColumn::Year, SortDirection::Ascending),
+            vec![2, 0, 1]
+        );
+        assert_eq!(
+            order_for(SortColumn::Set, SortDirection::Ascending),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            order_for(SortColumn::Status, SortDirection::Ascending),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            order_for(SortColumn::PlayCount, SortDirection::Descending),
+            vec![0, 2, 1]
+        );
+    }
+
+    #[test]
+    fn a_search_that_only_matches_a_clone_lists_it_under_its_parent() {
         let games = vec![
             hierarchy_game("bublbobl", "Taito", "1986", None),
             hierarchy_game("bublcave", "bootleg", "2012", Some("bublbobl")),
@@ -1131,7 +1977,7 @@ mod tests {
         ];
         let mut manager = GameIndexManager::new();
         manager.enhanced_search = None;
-        manager.game_index = Some(GameIndex::build(games.clone(), HashSet::new()));
+        manager.game_index = Some(GameIndex::build_from_slice(&games, HashSet::new()));
         manager.set_search_all_fields(true);
         let filters = FilterSettings {
             search_text: "cave".to_string(),
@@ -1145,22 +1991,35 @@ mod tests {
             None,
         );
 
-        // The search itself finds the clone by its set name. The table lists
-        // families by their parent, and that clone's parent does not match,
-        // so today it is not shown: a known limit of searching here.
+        // The search finds the clone by its set name. Its parent does not
+        // match, but is listed all the same, opened at the clone that does.
         assert_eq!(manager.get_filtered_games(), &[1, 2, 3]);
         assert_eq!(
             build_table_rows(
                 &games,
                 manager.get_filtered_games(),
+                manager.game_index.as_ref(),
                 &HashSet::new(),
                 RedesignCollection::AllGames,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                true,
                 true,
             ),
-            vec![TableRow::Parent {
-                index: 2,
-                clone_count: 1,
-            }]
+            vec![
+                TableRow::Parent {
+                    index: 0,
+                    clone_count: 1,
+                },
+                TableRow::Clone { index: 1 },
+                TableRow::Parent {
+                    index: 2,
+                    clone_count: 1,
+                },
+            ]
         );
     }
 
@@ -1181,9 +2040,16 @@ mod tests {
             build_table_rows(
                 &games,
                 &filtered,
+                None,
                 &HashSet::new(),
                 RedesignCollection::Missing,
-                true,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
+                true
             ),
             vec![TableRow::Parent {
                 index: 0,
@@ -1194,9 +2060,16 @@ mod tests {
             build_table_rows(
                 &games,
                 &filtered,
+                None,
                 &HashSet::new(),
                 RedesignCollection::Issues,
-                true,
+                &HashSet::new(),
+                &HashMap::new(),
+                SortColumn::Name,
+                SortDirection::Ascending,
+                false,
+                false,
+                true
             ),
             vec![
                 TableRow::Parent {
@@ -1209,5 +2082,97 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn b5_missing_and_pending_icons_are_not_requeued_or_repainted() {
+        let config = AppConfig::default();
+        let mut icon_manager = IconManager::new(&config);
+
+        assert!(should_queue_icon_load(&icon_manager, "pacman"));
+
+        icon_manager.missing_icons.insert("pacman".to_string());
+        assert!(!should_queue_icon_load(&icon_manager, "pacman"));
+
+        icon_manager.queue_icon_load("galaga".to_string(), true);
+        assert!(icon_manager.is_icon_pending("galaga"));
+        assert!(!should_queue_icon_load(&icon_manager, "galaga"));
+    }
+
+    #[test]
+    fn collection_default_sort_suppresses_title_header_arrow_and_parent_only_favorites_hide_dead_chevron()
+     {
+        // 1. In RecentlyPlayed/MostPlayed with user_sort_override=false, header active indicator must be false.
+        let mut state = RedesignState::default();
+        for col in [
+            RedesignCollection::RecentlyPlayed,
+            RedesignCollection::MostPlayed,
+        ] {
+            state.collection = col;
+            state.user_sort_override = false;
+            assert!(!is_header_sort_active(&state, SortColumn::Name));
+
+            state.user_sort_override = true;
+            assert!(is_header_sort_active(&state, SortColumn::Name));
+        }
+
+        // 2. When parent is favorited and its clone is not, Favorites rows must not advertise a dead chevron.
+        let games = vec![
+            hierarchy_game("pacman", "Namco", "1980", None),
+            hierarchy_game("puckman", "Namco", "1980", Some("pacman")),
+        ];
+        let favs = HashSet::from(["pacman".to_string()]);
+        let index = GameIndex::build_from_slice(&games, favs.clone());
+        let rows = build_table_rows(
+            &games,
+            &[0],
+            Some(&index),
+            &HashSet::from(["pacman".to_string()]),
+            RedesignCollection::Favorites,
+            &favs,
+            &HashMap::new(),
+            SortColumn::Name,
+            SortDirection::Ascending,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            TableRow::Parent { clone_count, .. } => assert_eq!(*clone_count, 0),
+            other => panic!("expected Parent row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_sort_click_in_recent_or_most_played_uses_initial_direction_first() {
+        for collection in [
+            RedesignCollection::RecentlyPlayed,
+            RedesignCollection::MostPlayed,
+        ] {
+            let mut state = RedesignState::default();
+            state.collection = collection;
+            state.user_sort_override = false;
+            state.sort_column = SortColumn::Name;
+            state.sort_direction = SortDirection::Ascending;
+
+            // First click on un-highlighted TITLE must sort Ascending (not flip hidden direction to Descending).
+            apply_header_sort_click(&mut state, SortColumn::Name);
+            assert!(state.user_sort_override);
+            assert_eq!(state.sort_column, SortColumn::Name);
+            assert_eq!(state.sort_direction, SortDirection::Ascending);
+
+            // Second click on now-active TITLE flips Ascending -> Descending.
+            apply_header_sort_click(&mut state, SortColumn::Name);
+            assert_eq!(state.sort_direction, SortDirection::Descending);
+
+            // Reset to un-highlighted state with PlayCount pre-selected: first click on PLAYS -> Descending.
+            state.user_sort_override = false;
+            state.sort_column = SortColumn::PlayCount;
+            state.sort_direction = SortDirection::Descending;
+            apply_header_sort_click(&mut state, SortColumn::PlayCount);
+            assert!(state.user_sort_override);
+            assert_eq!(state.sort_direction, SortDirection::Descending);
+        }
     }
 }

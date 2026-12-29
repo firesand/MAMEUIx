@@ -1,0 +1,5 @@
+[package]
+name = "rmame-z80"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust Zilog Z80 CPU emulator for arcade sound subsystems"

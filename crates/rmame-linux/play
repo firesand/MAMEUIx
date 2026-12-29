@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -z "${RMAME_ROMPATH:-}" ] && [ -r "$base/rompath" ]; then
+    RMAME_ROMPATH=$(cat "$base/rompath")
+    export RMAME_ROMPATH
+fi
+# Prefer the native PipeWire PCM if Pulse is unavailable on this host.
+if [ -z "${ALSA_CONFIG_PATH:-}" ] && [ -z "${RMAME_AUDIO_DEVICE:-}" ] &&
+   [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pipewire-0" ] &&
+   [ -r /usr/lib64/alsa-lib/libasound_module_pcm_pipewire.so ] &&
+   [ ! -r /usr/lib64/alsa-lib/libasound_module_pcm_pulse.so ] &&
+   [ -r "$base/pipewire.conf" ]; then
+    export ALSA_CONFIG_PATH="$base/pipewire.conf" RMAME_AUDIO_DEVICE=default
+fi
+if [ "$#" = 0 ]; then
+    printf 'Run "%s SET" to play. Use --help for controls.\n\n' "$0"
+    set -- games
+fi
+exec "$base/rmame" "$@"

@@ -38,7 +38,6 @@ pub struct GameList {
     pub visible_start: usize,
     pub visible_end: usize,
     row_height: f32,
-    last_viewport: Option<egui::Rect>,
 
     // Cache untuk performance
     filtered_indices_cache: Vec<usize>, // Games yang pass filter
@@ -46,12 +45,11 @@ pub struct GameList {
     cache_valid: bool,
     last_filter_hash: u64,
 
-    // Frame skipping untuk smooth performance
-    last_render_time: Instant,
-    skip_frame_count: u32,
-
     // Search state
     last_search_text: String,
+
+    // Clone row text override
+    clone_color: Option<[f32; 3]>,
 
     // Scroll control
     pub scroll_to_row: Option<usize>,
@@ -74,16 +72,18 @@ impl GameList {
             visible_start: 0,
             visible_end: 50,
             row_height: 36.0, // Increased pixels per row for better spacing
-            last_viewport: None,
             filtered_indices_cache: Vec::new(),
             expanded_rows_cache: Vec::new(),
             cache_valid: false,
             last_filter_hash: 0,
-            last_render_time: Instant::now(),
-            skip_frame_count: 0,
             last_search_text: String::new(),
+            clone_color: None,
             scroll_to_row: None,
         }
+    }
+
+    pub fn set_clone_color(&mut self, color: Option<[f32; 3]>) {
+        self.clone_color = color;
     }
 
     pub fn invalidate_cache(&mut self) {
@@ -290,10 +290,12 @@ impl GameList {
 
         let total_rows = self.expanded_rows_cache.len();
 
+        // Theme-aware header colors
         let default_colors = crate::models::GameListColors::default();
         let colors = theme_colors.unwrap_or(&default_colors);
         let header_bg_color = colors.header_bg;
-        let header_text_color = colors.header_text;
+        let header_text_color = ensure_contrast(colors.header_text, header_bg_color);
+        let _row_separator_color = colors.row_separator;
 
         // Track hovered row for visual feedback
         let _hovered_row: Option<usize> = None;
@@ -569,53 +571,47 @@ impl GameList {
         let mut is_hovered = false;
 
         // Get theme colors or use defaults
-        let colors = if let Some(theme_colors) = theme_colors {
-            theme_colors
+        let default_colors = crate::models::GameListColors::default();
+        let colors = theme_colors.unwrap_or(&default_colors);
+        let base_bg = if is_selected {
+            colors.row_bg_selected
+        } else if row_idx.is_multiple_of(2) {
+            colors.row_bg_even
         } else {
-            &crate::models::GameListColors::default()
+            colors.row_bg_odd
         };
+        let (primary_text, secondary_text) = contrast_text_colors(base_bg);
+        let clone_text_color = resolve_clone_text_color(self.clone_color, colors, base_bg);
+        let accent_highlight = ensure_contrast(colors.favorite_active, base_bg);
 
         // Expand/collapse button
         row.col(|ui| {
-            // Check if this cell is hovered
             let cell_rect = ui.max_rect();
             if ui.rect_contains_pointer(cell_rect) {
                 is_hovered = true;
             }
-
-            // Use consistent background colors for all columns
-            let bg_color = if is_selected {
-                colors.row_bg_selected
-            } else if is_hovered {
-                colors.row_bg_hover
-            } else if row_idx.is_multiple_of(2) {
-                colors.row_bg_even // Darker for even rows
-            } else {
-                colors.row_bg_odd // Lighter for odd rows - more contrast
-            };
-
-            // Draw background
-            ui.painter().rect_filled(cell_rect, 0.0, bg_color);
+            paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
 
             // Draw selection/hover effects
             if is_selected {
-                // Left edge highlight for selected row
                 let highlight_rect =
                     egui::Rect::from_min_size(cell_rect.min, egui::vec2(4.0, cell_rect.height()));
-                ui.painter()
-                    .rect_filled(highlight_rect, 0.0, ui.visuals().selection.stroke.color);
+                ui.painter().rect_filled(
+                    highlight_rect,
+                    0.0,
+                    egui::Color32::from_rgb(100, 150, 255),
+                );
             } else if is_hovered {
-                // Subtle left edge highlight for hover
                 let highlight_rect =
                     egui::Rect::from_min_size(cell_rect.min, egui::vec2(2.0, cell_rect.height()));
                 ui.painter().rect_filled(
                     highlight_rect,
                     0.0,
-                    ui.visuals().selection.stroke.color.gamma_multiply(0.35),
+                    egui::Color32::from_rgba_unmultiplied(100, 150, 255, 60),
                 );
             }
 
-            ui.add_space(12.0); // Increased padding inside block
+            ui.add_space(12.0);
             if !row_data.is_clone {
                 if let Some(index) = game_index {
                     if index.has_clones(&game.name) {
@@ -625,9 +621,7 @@ impl GameList {
 
                         let arrow_response = ui.add(
                             egui::Button::new(
-                                egui::RichText::new(arrow)
-                                    .color(colors.status_unknown)
-                                    .size(12.0),
+                                egui::RichText::new(arrow).color(secondary_text).size(12.0),
                             )
                             .fill(egui::Color32::TRANSPARENT)
                             .stroke(egui::Stroke::NONE)
@@ -651,28 +645,17 @@ impl GameList {
 
         // Favorite star with animation
         row.col(|ui| {
-            // Check hover and draw background
             let cell_rect = ui.max_rect();
             if ui.rect_contains_pointer(cell_rect) {
                 is_hovered = true;
             }
+            paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
 
-            let bg_color = if is_selected {
-                colors.row_bg_selected
-            } else if is_hovered {
-                colors.row_bg_hover
-            } else if row_idx.is_multiple_of(2) {
-                colors.row_bg_even // Darker for even rows
-            } else {
-                colors.row_bg_odd // Lighter for odd rows - more contrast
-            };
-
-            ui.painter().rect_filled(cell_rect, 0.0, bg_color);
             let star = if is_favorite { "★" } else { "☆" };
             let star_color = if is_favorite {
                 colors.favorite_active
             } else {
-                colors.favorite_inactive
+                ensure_contrast(colors.favorite_inactive, base_bg)
             };
 
             ui.add_space(4.0);
@@ -686,12 +669,16 @@ impl GameList {
                 favorite_toggled = Some(game.name.clone());
             }
 
-            // Add glow effect on hover
             if star_response.hovered() && is_favorite {
                 ui.painter().circle(
                     star_response.rect.center(),
                     12.0,
-                    colors.favorite_active.gamma_multiply(0.12),
+                    egui::Color32::from_rgba_unmultiplied(
+                        colors.favorite_active.r(),
+                        colors.favorite_active.g(),
+                        colors.favorite_active.b(),
+                        30,
+                    ),
                     egui::Stroke::NONE,
                 );
             }
@@ -700,90 +687,57 @@ impl GameList {
         // Game icon with rounded corners
         if show_icons {
             row.col(|ui| {
-                // Check hover and draw background
                 let cell_rect = ui.max_rect();
                 if ui.rect_contains_pointer(cell_rect) {
                     is_hovered = true;
                 }
+                paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
 
-                let bg_color = if is_selected {
-                    colors.row_bg_selected
-                } else if is_hovered {
-                    colors.row_bg_hover
-                } else if row_idx.is_multiple_of(2) {
-                    colors.row_bg_even // Darker for even rows
-                } else {
-                    colors.row_bg_odd // Lighter for odd rows - more contrast
-                };
-
-                ui.painter().rect_filled(cell_rect, 0.0, bg_color);
-
-                // Add more padding around the icon for breathing room
                 ui.add_space(6.0);
 
                 if let Some(texture) = icons.get(&game.name).or(default_icon) {
-                    // Add padding container around the icon
                     ui.vertical_centered(|ui| {
-                        ui.add_space(2.0); // Top padding
+                        ui.add_space(2.0);
                         let _icon_response = ui.add(
                             egui::Image::new(texture)
-                                .fit_to_exact_size(egui::Vec2::splat((icon_size - 4) as f32)) // Slightly smaller to account for padding
+                                .fit_to_exact_size(egui::Vec2::splat((icon_size - 4) as f32))
                                 .corner_radius(4.0),
                         );
-                        ui.add_space(2.0); // Bottom padding
+                        ui.add_space(2.0);
                     });
                 } else {
-                    // Placeholder with background and padding
                     ui.vertical_centered(|ui| {
-                        ui.add_space(2.0); // Top padding
+                        ui.add_space(2.0);
                         let rect = ui
                             .allocate_space(egui::Vec2::splat((icon_size - 4) as f32))
                             .1;
-                        ui.painter()
-                            .rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
-                        ui.add_space(2.0); // Bottom padding
+                        ui.painter().rect_filled(rect, 4.0, colors.header_bg);
+                        ui.add_space(2.0);
                     });
                 }
 
-                ui.add_space(6.0); // Right padding
+                ui.add_space(6.0);
             });
         }
 
         // Status indicator with glow
         row.col(|ui| {
-            // Check hover and draw background
             let cell_rect = ui.max_rect();
             if ui.rect_contains_pointer(cell_rect) {
                 is_hovered = true;
             }
+            paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
 
-            let bg_color = if is_selected {
-                colors.row_bg_selected
-            } else if is_hovered {
-                colors.row_bg_hover
-            } else if row_idx.is_multiple_of(2) {
-                colors.row_bg_even // Darker for even rows
-            } else {
-                colors.row_bg_odd // Lighter for odd rows - more contrast
-            };
-
-            ui.painter().rect_filled(cell_rect, 0.0, bg_color);
-            let (icon, color) = if let Some(status) = game.verification_status {
-                let color = match status {
-                    crate::models::VerificationStatus::Verified => colors.status_available,
-                    crate::models::VerificationStatus::Failed => colors.status_missing,
-                    crate::models::VerificationStatus::Warning => ui.visuals().warn_fg_color,
-                    crate::models::VerificationStatus::NotFound
-                    | crate::models::VerificationStatus::NotVerified => colors.status_unknown,
-                };
-                (status.to_icon(), color)
+            let (icon, color) = if let Some(_verification_status) = &game.verification_status {
+                let (i, c) = game.get_verification_display();
+                (i, ensure_contrast(c, base_bg))
             } else {
                 (
                     game.status.to_icon(),
                     match game.status {
                         RomStatus::Available => colors.status_available,
                         RomStatus::Missing => colors.status_missing,
-                        _ => colors.status_unknown,
+                        _ => ensure_contrast(colors.status_unknown, base_bg),
                     },
                 )
             };
@@ -791,12 +745,16 @@ impl GameList {
             ui.add_space(4.0);
             let status_label = ui.label(egui::RichText::new(icon).color(color).size(16.0));
 
-            // Add glow effect for available games
             if matches!(game.status, RomStatus::Available) {
                 ui.painter().circle(
                     status_label.rect.center(),
                     8.0,
-                    colors.status_available.gamma_multiply(0.08),
+                    egui::Color32::from_rgba_unmultiplied(
+                        colors.status_available.r(),
+                        colors.status_available.g(),
+                        colors.status_available.b(),
+                        20,
+                    ),
                     egui::Stroke::NONE,
                 );
             }
@@ -804,35 +762,20 @@ impl GameList {
 
         // Game name with enhanced text styling
         row.col(|ui| {
-            // Check hover and draw background
             let cell_rect = ui.max_rect();
             if ui.rect_contains_pointer(cell_rect) {
                 is_hovered = true;
             }
-
-            let bg_color = if is_selected {
-                colors.row_bg_selected
-            } else if is_hovered {
-                colors.row_bg_hover
-            } else if row_idx.is_multiple_of(2) {
-                colors.row_bg_even // Darker for even rows
-            } else {
-                colors.row_bg_odd // Lighter for odd rows - more contrast
-            };
-
-            ui.painter().rect_filled(cell_rect, 0.0, bg_color);
+            paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
 
             ui.add_space(8.0);
 
-            let text_color = if is_selected {
-                ui.visuals().strong_text_color()
-            } else if is_hovered {
-                // Brighter text on hover for better readability
-                ui.visuals().strong_text_color()
+            let text_color = if is_selected || is_hovered {
+                primary_text
             } else if row_data.is_clone {
-                colors.clone_text
+                clone_text_color
             } else {
-                ui.visuals().text_color()
+                primary_text
             };
 
             let game_text = if row_data.is_clone {
@@ -886,35 +829,28 @@ impl GameList {
         // Play Count with badge styling
         if visible_columns.play_count {
             row.col(|ui| {
-                // Check hover and draw background
                 let cell_rect = ui.max_rect();
                 if ui.rect_contains_pointer(cell_rect) {
                     is_hovered = true;
                 }
+                paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
 
-                let bg_color = if is_selected {
-                    colors.row_bg_selected
-                } else if is_hovered {
-                    colors.row_bg_hover
-                } else if row_idx.is_multiple_of(2) {
-                    colors.row_bg_even // Darker for even rows
-                } else {
-                    colors.row_bg_odd // Lighter for odd rows - more contrast
-                };
-
-                ui.painter().rect_filled(cell_rect, 0.0, bg_color);
                 let play_count = game_stats
                     .get(&game.name)
                     .map(|stats| stats.play_count)
                     .unwrap_or(0);
 
                 if play_count > 0 {
-                    // Badge style for play count
                     let text = play_count.to_string();
+                    let badge_text_color = if is_light_color(base_bg) {
+                        egui::Color32::from_rgb(20, 60, 140)
+                    } else {
+                        egui::Color32::from_rgb(140, 180, 255)
+                    };
                     let galley = ui.painter().layout_no_wrap(
-                        text.clone(),
+                        text,
                         egui::FontId::new(12.0, egui::FontFamily::Proportional),
-                        ui.visuals().strong_text_color(),
+                        badge_text_color,
                     );
 
                     let rect = egui::Rect::from_min_size(
@@ -922,16 +858,20 @@ impl GameList {
                         galley.size() + egui::vec2(16.0, 4.0),
                     );
 
-                    ui.painter().rect_filled(rect, 12.0, colors.row_bg_selected);
+                    ui.painter().rect_filled(
+                        rect,
+                        12.0,
+                        egui::Color32::from_rgba_unmultiplied(100, 149, 255, 30),
+                    );
 
                     ui.painter().galley(
                         rect.center() - galley.size() / 2.0,
                         galley,
-                        ui.visuals().strong_text_color(),
+                        badge_text_color,
                     );
                     ui.allocate_rect(rect, egui::Sense::hover());
                 } else {
-                    ui.label("-");
+                    ui.label(egui::RichText::new("-").color(secondary_text));
                 }
             });
         }
@@ -939,27 +879,15 @@ impl GameList {
         // Manufacturer
         if visible_columns.manufacturer {
             row.col(|ui| {
-                // Check hover and draw background
                 let cell_rect = ui.max_rect();
                 if ui.rect_contains_pointer(cell_rect) {
                     is_hovered = true;
                 }
-
-                let bg_color = if is_selected {
-                    colors.row_bg_selected
-                } else if is_hovered {
-                    colors.row_bg_hover
-                } else if row_idx.is_multiple_of(2) {
-                    colors.row_bg_even // Darker for even rows
-                } else {
-                    colors.row_bg_odd // Lighter for odd rows - more contrast
-                };
-
-                ui.painter().rect_filled(cell_rect, 0.0, bg_color);
+                paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
                 let text_color = if is_hovered || is_selected {
-                    ui.visuals().text_color()
+                    primary_text
                 } else {
-                    ui.visuals().weak_text_color()
+                    secondary_text
                 };
                 ui.label(
                     egui::RichText::new(&game.manufacturer)
@@ -972,27 +900,15 @@ impl GameList {
         // Year
         if visible_columns.year {
             row.col(|ui| {
-                // Check hover and draw background
                 let cell_rect = ui.max_rect();
                 if ui.rect_contains_pointer(cell_rect) {
                     is_hovered = true;
                 }
-
-                let bg_color = if is_selected {
-                    colors.row_bg_selected
-                } else if is_hovered {
-                    colors.row_bg_hover
-                } else if row_idx.is_multiple_of(2) {
-                    colors.row_bg_even // Darker for even rows
-                } else {
-                    colors.row_bg_odd // Lighter for odd rows - more contrast
-                };
-
-                ui.painter().rect_filled(cell_rect, 0.0, bg_color);
+                paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
                 let text_color = if is_hovered || is_selected {
-                    ui.visuals().text_color()
+                    primary_text
                 } else {
-                    ui.visuals().weak_text_color()
+                    secondary_text
                 };
                 ui.label(egui::RichText::new(&game.year).color(text_color).size(13.0));
             });
@@ -1001,27 +917,15 @@ impl GameList {
         // Driver
         if visible_columns.driver {
             row.col(|ui| {
-                // Check hover and draw background
                 let cell_rect = ui.max_rect();
                 if ui.rect_contains_pointer(cell_rect) {
                     is_hovered = true;
                 }
-
-                let bg_color = if is_selected {
-                    colors.row_bg_selected
-                } else if is_hovered {
-                    colors.row_bg_hover
-                } else if row_idx.is_multiple_of(2) {
-                    colors.row_bg_even // Darker for even rows
-                } else {
-                    colors.row_bg_odd // Lighter for odd rows - more contrast
-                };
-
-                ui.painter().rect_filled(cell_rect, 0.0, bg_color);
+                paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
                 let text_color = if is_hovered || is_selected {
-                    ui.visuals().text_color()
+                    primary_text
                 } else {
-                    ui.visuals().weak_text_color()
+                    secondary_text
                 };
                 ui.label(
                     egui::RichText::new(&game.driver)
@@ -1034,28 +938,17 @@ impl GameList {
         // Driver Status
         if visible_columns.driver_status {
             row.col(|ui| {
-                // Check hover and draw background
                 let cell_rect = ui.max_rect();
                 if ui.rect_contains_pointer(cell_rect) {
                     is_hovered = true;
                 }
-
-                let bg_color = if is_selected {
-                    colors.row_bg_selected
-                } else if is_hovered {
-                    colors.row_bg_hover
-                } else if row_idx.is_multiple_of(2) {
-                    colors.row_bg_even // Darker for even rows
-                } else {
-                    colors.row_bg_odd // Lighter for odd rows - more contrast
-                };
-
-                ui.painter().rect_filled(cell_rect, 0.0, bg_color);
+                paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
                 let (icon, text) = game.get_driver_status_display();
                 let color = match game.driver_status.as_str() {
-                    "good" => colors.status_available,
-                    "imperfect" => ui.visuals().warn_fg_color,
-                    _ => colors.status_missing,
+                    "good" => ensure_contrast(colors.status_available, base_bg),
+                    "imperfect" => accent_highlight,
+                    "preliminary" => ensure_contrast(colors.status_missing, base_bg),
+                    _ => secondary_text,
                 };
                 let display = format!("{} {}", icon, text);
                 ui.colored_label(color, display);
@@ -1065,27 +958,15 @@ impl GameList {
         // Category
         if visible_columns.category {
             row.col(|ui| {
-                // Check hover and draw background
                 let cell_rect = ui.max_rect();
                 if ui.rect_contains_pointer(cell_rect) {
                     is_hovered = true;
                 }
-
-                let bg_color = if is_selected {
-                    colors.row_bg_selected
-                } else if is_hovered {
-                    colors.row_bg_hover
-                } else if row_idx.is_multiple_of(2) {
-                    colors.row_bg_even // Darker for even rows
-                } else {
-                    colors.row_bg_odd // Lighter for odd rows - more contrast
-                };
-
-                ui.painter().rect_filled(cell_rect, 0.0, bg_color);
+                paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
                 let text_color = if is_hovered || is_selected {
-                    ui.visuals().text_color()
+                    primary_text
                 } else {
-                    ui.visuals().weak_text_color()
+                    secondary_text
                 };
                 ui.label(
                     egui::RichText::new(&game.category)
@@ -1098,27 +979,15 @@ impl GameList {
         // ROM
         if visible_columns.rom {
             row.col(|ui| {
-                // Check hover and draw background
                 let cell_rect = ui.max_rect();
                 if ui.rect_contains_pointer(cell_rect) {
                     is_hovered = true;
                 }
-
-                let bg_color = if is_selected {
-                    colors.row_bg_selected
-                } else if is_hovered {
-                    colors.row_bg_hover
-                } else if row_idx.is_multiple_of(2) {
-                    colors.row_bg_even // Darker for even rows
-                } else {
-                    colors.row_bg_odd // Lighter for odd rows - more contrast
-                };
-
-                ui.painter().rect_filled(cell_rect, 0.0, bg_color);
+                paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
                 let text_color = if is_hovered || is_selected {
-                    ui.visuals().text_color()
+                    primary_text
                 } else {
-                    ui.visuals().weak_text_color()
+                    secondary_text
                 };
                 ui.label(egui::RichText::new(&game.name).color(text_color).size(13.0));
             });
@@ -1127,23 +996,11 @@ impl GameList {
         // CHD
         if visible_columns.chd {
             row.col(|ui| {
-                // Check hover and draw background
                 let cell_rect = ui.max_rect();
                 if ui.rect_contains_pointer(cell_rect) {
                     is_hovered = true;
                 }
-
-                let bg_color = if is_selected {
-                    colors.row_bg_selected
-                } else if is_hovered {
-                    colors.row_bg_hover
-                } else if row_idx.is_multiple_of(2) {
-                    colors.row_bg_even // Darker for even rows
-                } else {
-                    colors.row_bg_odd // Lighter for odd rows - more contrast
-                };
-
-                ui.painter().rect_filled(cell_rect, 0.0, bg_color);
+                paint_cell_background(ui, cell_rect, base_bg, is_hovered, colors);
                 let chd_text = if game.requires_chd {
                     if let Some(chd_name) = &game.chd_name {
                         chd_name.clone()
@@ -1155,9 +1012,9 @@ impl GameList {
                 };
 
                 let text_color = if is_hovered || is_selected {
-                    ui.visuals().text_color()
+                    primary_text
                 } else {
-                    ui.visuals().weak_text_color()
+                    secondary_text
                 };
 
                 ui.label(egui::RichText::new(chd_text).color(text_color).size(13.0));
@@ -1237,7 +1094,7 @@ impl GameList {
                     && let Some(index) = game_index
                 {
                     // O(1) clone lookup thanks to GameIndex!
-                    for clone_idx in index.get_clones(&game.name) {
+                    for &clone_idx in index.get_clone_indices(&game.name) {
                         if !games.get(clone_idx).is_some_and(|clone| {
                             filters.rom_requirement_matches(clone.requires_roms)
                         }) {
@@ -1258,8 +1115,8 @@ impl GameList {
 
         let elapsed = start.elapsed();
         if elapsed.as_millis() > 500 {
-            println!(
-                "Warning: Cache update took {}ms for {} games",
+            log::warn!(
+                "Cache update took {}ms for {} games",
                 elapsed.as_millis(),
                 self.expanded_rows_cache.len()
             );
@@ -1281,6 +1138,8 @@ impl GameList {
                 SortColumn::Year => game_a.year.cmp(&game_b.year),
                 SortColumn::Status => game_a.status.description().cmp(game_b.status.description()),
                 SortColumn::Category => game_a.category.cmp(&game_b.category),
+                SortColumn::Set => game_a.name.cmp(&game_b.name),
+                SortColumn::PlayCount => game_a.play_count.cmp(&game_b.play_count),
             };
 
             if sort_ascending {
@@ -1297,23 +1156,15 @@ impl GameList {
         games: &[Game],
         filters: &FilterSettings,
         favorites: &HashSet<String>,
-        index: &GameIndex,
+        _index: &GameIndex,
         _category: FilterCategory,
         hardware_filter: Option<&HardwareFilter>,
     ) -> Vec<usize> {
-        // Check search cache first
-        if !filters.search_text.is_empty()
-            && let Some(cached) = index.get_cached_search(&filters.search_text)
-        {
-            // Cached text matches are candidates; exclusions still apply.
-            return self.apply_categorized_filters(games, filters, favorites, cached.to_vec());
-        }
-
         // Start with all games
         let mut result: Vec<usize> = (0..games.len()).collect();
 
         // Apply new multi-selection filters
-        result = self.apply_categorized_filters(games, filters, favorites, result);
+        result = self.apply_categorized_filters(games, filters, favorites, hardware_filter, result);
 
         // Apply catver category filter if set
         if let Some(ref catver_category) = filters.catver_category {
@@ -1329,6 +1180,8 @@ impl GameList {
         // Apply text search last
         if !filters.search_text.is_empty() {
             let search_lower = filters.search_text.to_lowercase();
+            let (compiled_regex, fuzzy_matcher) =
+                super::game_list_view::GameListView::compile_search_matchers(filters);
 
             // Use parallel search untuk large datasets
             if result.len() > 1000 {
@@ -1336,114 +1189,32 @@ impl GameList {
                 result = result
                     .into_par_iter()
                     .filter(|&idx| {
-                        if let Some(game) = games.get(idx) {
-                            match filters.search_mode {
-                                crate::models::filters::SearchMode::GameTitle => {
-                                    game.description.to_lowercase().contains(&search_lower)
-                                }
-                                crate::models::filters::SearchMode::Manufacturer => {
-                                    game.manufacturer.to_lowercase().contains(&search_lower)
-                                }
-                                crate::models::filters::SearchMode::RomFileName => {
-                                    game.name.to_lowercase().contains(&search_lower)
-                                }
-                                crate::models::filters::SearchMode::Year => {
-                                    game.year.to_lowercase().contains(&search_lower)
-                                }
-                                crate::models::filters::SearchMode::Status => game
-                                    .status
-                                    .description()
-                                    .to_lowercase()
-                                    .contains(&search_lower),
-                                crate::models::filters::SearchMode::Cpu => {
-                                    // Use hardware filter if available
-                                    if let Some(hw_filter) = hardware_filter {
-                                        hw_filter.game_uses_cpu(&game.name, &search_lower)
-                                    } else {
-                                        false
-                                    }
-                                }
-                                crate::models::filters::SearchMode::Device => {
-                                    if let Some(hw_filter) = hardware_filter {
-                                        hw_filter.game_uses_device(&game.name, &search_lower)
-                                    } else {
-                                        false
-                                    }
-                                }
-                                crate::models::filters::SearchMode::Sound => {
-                                    if let Some(hw_filter) = hardware_filter {
-                                        hw_filter.game_uses_sound(&game.name, &search_lower)
-                                    } else {
-                                        false
-                                    }
-                                }
-                                // Enhanced search modes are handled by GameIndexManager
-                                crate::models::filters::SearchMode::FuzzySearch
-                                | crate::models::filters::SearchMode::FullText
-                                | crate::models::filters::SearchMode::Regex => {
-                                    // These are handled by enhanced search in GameIndexManager
-                                    game.description.to_lowercase().contains(&search_lower)
-                                }
-                            }
-                        } else {
-                            false
-                        }
+                        games.get(idx).is_some_and(|game| {
+                            super::game_list_view::GameListView::matches_search_fallback(
+                                game,
+                                &filters.search_text,
+                                &search_lower,
+                                &filters.search_mode,
+                                hardware_filter,
+                                compiled_regex.as_ref(),
+                                fuzzy_matcher.as_ref(),
+                            )
+                        })
                     })
                     .collect();
             } else {
                 result.retain(|&idx| {
-                    if let Some(game) = games.get(idx) {
-                        match filters.search_mode {
-                            crate::models::filters::SearchMode::GameTitle => {
-                                game.description.to_lowercase().contains(&search_lower)
-                            }
-                            crate::models::filters::SearchMode::Manufacturer => {
-                                game.manufacturer.to_lowercase().contains(&search_lower)
-                            }
-                            crate::models::filters::SearchMode::RomFileName => {
-                                game.name.to_lowercase().contains(&search_lower)
-                            }
-                            crate::models::filters::SearchMode::Year => {
-                                game.year.to_lowercase().contains(&search_lower)
-                            }
-                            crate::models::filters::SearchMode::Status => game
-                                .status
-                                .description()
-                                .to_lowercase()
-                                .contains(&search_lower),
-                            crate::models::filters::SearchMode::Cpu => {
-                                // Use hardware filter if available
-                                if let Some(hw_filter) = hardware_filter {
-                                    hw_filter.game_uses_cpu(&game.name, &search_lower)
-                                } else {
-                                    false
-                                }
-                            }
-                            crate::models::filters::SearchMode::Device => {
-                                if let Some(hw_filter) = hardware_filter {
-                                    hw_filter.game_uses_device(&game.name, &search_lower)
-                                } else {
-                                    false
-                                }
-                            }
-                            crate::models::filters::SearchMode::Sound => {
-                                if let Some(hw_filter) = hardware_filter {
-                                    hw_filter.game_uses_sound(&game.name, &search_lower)
-                                } else {
-                                    false
-                                }
-                            }
-                            // Enhanced search modes are handled by GameIndexManager
-                            crate::models::filters::SearchMode::FuzzySearch
-                            | crate::models::filters::SearchMode::FullText
-                            | crate::models::filters::SearchMode::Regex => {
-                                // These are handled by enhanced search in GameIndexManager
-                                game.description.to_lowercase().contains(&search_lower)
-                            }
-                        }
-                    } else {
-                        false
-                    }
+                    games.get(idx).is_some_and(|game| {
+                        super::game_list_view::GameListView::matches_search_fallback(
+                            game,
+                            &filters.search_text,
+                            &search_lower,
+                            &filters.search_mode,
+                            hardware_filter,
+                            compiled_regex.as_ref(),
+                            fuzzy_matcher.as_ref(),
+                        )
+                    })
                 });
             }
         }
@@ -1457,8 +1228,13 @@ impl GameList {
         games: &[Game],
         filters: &FilterSettings,
         favorites: &HashSet<String>,
+        hardware_filter: Option<&HardwareFilter>,
         indices: Vec<usize>,
     ) -> Vec<usize> {
+        let hardware_fields_active = !filters.cpu_filter.is_empty()
+            || !filters.device_filter.is_empty()
+            || !filters.sound_filter.is_empty();
+
         indices
             .into_iter()
             .filter(|&idx| {
@@ -1466,7 +1242,6 @@ impl GameList {
                     // AVAILABILITY check (OR within category)
                     let availability_match = {
                         let avail = &filters.availability_filters;
-                        // If no filters selected, show all
                         if !avail.show_available && !avail.show_unavailable {
                             true
                         } else {
@@ -1479,7 +1254,6 @@ impl GameList {
                     // STATUS check (OR within category)
                     let status_match = {
                         let status = &filters.status_filters;
-                        // If no filters selected, show all
                         if !status.show_working && !status.show_not_working {
                             true
                         } else {
@@ -1490,20 +1264,25 @@ impl GameList {
                         }
                     };
 
-                    // OTHERS check (OR within category)
+                    // OTHERS check (AND across active predicates)
                     let others_match = {
                         let others = &filters.other_filters;
-                        // If no filters selected, show all
-                        if !others.show_favorites
-                            && !others.show_parents_only
-                            && !others.show_chd_games
-                        {
-                            true
-                        } else {
-                            (others.show_favorites && favorites.contains(&game.name))
-                                || (others.show_parents_only && !game.is_clone)
-                                || (others.show_chd_games && game.requires_chd)
-                        }
+                        (!others.show_favorites || favorites.contains(&game.name))
+                            && (!others.show_parents_only || !game.is_clone)
+                            && (!others.show_chd_games || game.requires_chd)
+                    };
+
+                    let hardware_match = if !hardware_fields_active {
+                        true
+                    } else if let Some(hw) = hardware_filter {
+                        hw.matches_hardware_filters(
+                            &game.name,
+                            &filters.cpu_filter,
+                            &filters.device_filter,
+                            &filters.sound_filter,
+                        )
+                    } else {
+                        false
                     };
 
                     // AND logic between categories
@@ -1511,7 +1290,9 @@ impl GameList {
                         && availability_match
                         && status_match
                         && others_match
+                        && hardware_match
                         && filters.manufacturer_matches(&game.manufacturer)
+                        && filters.year_matches(&game.year)
                 } else {
                     false
                 }
@@ -1702,6 +1483,8 @@ impl GameList {
         hardware_filter: Option<&HardwareFilter>,
     ) -> Vec<usize> {
         let search_lower = filters.search_text.to_lowercase();
+        let (compiled_regex, fuzzy_matcher) =
+            super::game_list_view::GameListView::compile_search_matchers(filters);
 
         games
             .iter()
@@ -1709,7 +1492,13 @@ impl GameList {
             .filter(|(idx, game)| {
                 // Apply new categorized filters
                 let indices = vec![*idx];
-                let filtered = self.apply_categorized_filters(games, filters, favorites, indices);
+                let filtered = self.apply_categorized_filters(
+                    games,
+                    filters,
+                    favorites,
+                    hardware_filter,
+                    indices,
+                );
                 if filtered.is_empty() {
                     return false;
                 }
@@ -1722,61 +1511,16 @@ impl GameList {
                 }
 
                 // Search filter
-                if !search_lower.is_empty() {
-                    let matches = match filters.search_mode {
-                        crate::models::filters::SearchMode::GameTitle => {
-                            game.description.to_lowercase().contains(&search_lower)
-                        }
-                        crate::models::filters::SearchMode::Manufacturer => {
-                            game.manufacturer.to_lowercase().contains(&search_lower)
-                        }
-                        crate::models::filters::SearchMode::RomFileName => {
-                            game.name.to_lowercase().contains(&search_lower)
-                        }
-                        crate::models::filters::SearchMode::Year => {
-                            game.year.to_lowercase().contains(&search_lower)
-                        }
-                        crate::models::filters::SearchMode::Status => game
-                            .status
-                            .description()
-                            .to_lowercase()
-                            .contains(&search_lower),
-                        crate::models::filters::SearchMode::Cpu => {
-                            // Use hardware filter if available
-                            if let Some(hw_filter) = hardware_filter {
-                                hw_filter.game_uses_cpu(&game.name, &search_lower)
-                            } else {
-                                false
-                            }
-                        }
-                        crate::models::filters::SearchMode::Device => {
-                            if let Some(hw_filter) = hardware_filter {
-                                hw_filter.game_uses_device(&game.name, &search_lower)
-                            } else {
-                                false
-                            }
-                        }
-                        crate::models::filters::SearchMode::Sound => {
-                            if let Some(hw_filter) = hardware_filter {
-                                hw_filter.game_uses_sound(&game.name, &search_lower)
-                            } else {
-                                false
-                            }
-                        }
-                        // Enhanced search modes are handled by GameIndexManager
-                        crate::models::filters::SearchMode::FuzzySearch
-                        | crate::models::filters::SearchMode::FullText
-                        | crate::models::filters::SearchMode::Regex => {
-                            // These are handled by enhanced search in GameIndexManager
-                            game.description.to_lowercase().contains(&search_lower)
-                        }
-                    };
-                    if !matches {
-                        return false;
-                    }
-                }
-
-                true
+                search_lower.is_empty()
+                    || super::game_list_view::GameListView::matches_search_fallback(
+                        game,
+                        &filters.search_text,
+                        &search_lower,
+                        &filters.search_mode,
+                        hardware_filter,
+                        compiled_regex.as_ref(),
+                        fuzzy_matcher.as_ref(),
+                    )
             })
             .map(|(idx, _)| idx)
             .collect()
@@ -1814,25 +1558,52 @@ impl GameList {
 
         let mut hasher = DefaultHasher::new();
 
-        // Hash semua filter state
         category.hash(&mut hasher);
         filters.show_favorites_only.hash(&mut hasher);
         filters.hide_romless_systems.hash(&mut hasher);
-        // Clone filtering removed from hash
+        filters
+            .availability_filters
+            .show_available
+            .hash(&mut hasher);
+        filters
+            .availability_filters
+            .show_unavailable
+            .hash(&mut hasher);
+        filters.status_filters.show_working.hash(&mut hasher);
+        filters.status_filters.show_not_working.hash(&mut hasher);
+        filters.other_filters.show_favorites.hash(&mut hasher);
+        filters.other_filters.show_parents_only.hash(&mut hasher);
+        filters.other_filters.show_chd_games.hash(&mut hasher);
+        filters.year_from.hash(&mut hasher);
+        filters.year_to.hash(&mut hasher);
+        std::mem::discriminant(&filters.search_mode).hash(&mut hasher);
+        filters.rom_set_type.hash(&mut hasher);
+        filters.show_clones_in_split.hash(&mut hasher);
+        filters.auto_expand_clones.hash(&mut hasher);
+        filters.apply_hidden_categories.hash(&mut hasher);
 
-        // Hash catver category filter - CRITICAL for cache invalidation
         if let Some(ref catver_category) = filters.catver_category {
             catver_category.hash(&mut hasher);
         } else {
-            // Hash None state to distinguish from Some("")
             "NONE".hash(&mut hasher);
         }
 
-        // Hash ukuran collections (cheaper than hashing contents)
-        favorites.len().hash(&mut hasher);
-        expanded.len().hash(&mut hasher);
+        let mut favs: Vec<_> = favorites.iter().collect();
+        favs.sort_unstable();
+        favs.len().hash(&mut hasher);
+        for fav in favs {
+            fav.hash(&mut hasher);
+        }
+        let mut exp: Vec<_> = expanded
+            .iter()
+            .filter_map(|(k, v)| (*v).then_some(k))
+            .collect();
+        exp.sort_unstable();
+        exp.len().hash(&mut hasher);
+        for parent in exp {
+            parent.hash(&mut hasher);
+        }
 
-        // Hash sort state
         self.sort_column.hash(&mut hasher);
         self.sort_ascending.hash(&mut hasher);
 
@@ -1845,49 +1616,218 @@ impl GameList {
             m.hash(&mut hasher);
         }
 
-        // Hash INI filter state - CRITICAL for cache invalidation
-        // INI filter removed from hash
-
         hasher.finish()
     }
+}
 
-    /// Show column width management context menu
-    fn show_column_width_menu(
-        &self,
-        ui: &mut egui::Ui,
-        column_widths: &mut crate::models::ColumnWidths,
-    ) {
-        ui.label("Adjust Column Widths:");
-        ui.separator();
+impl Default for GameList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-        let columns = [
-            ("Game", &mut column_widths.game, 100.0, 500.0),
-            ("Manufacturer", &mut column_widths.manufacturer, 80.0, 400.0),
-            ("Year", &mut column_widths.year, 40.0, 100.0),
-            ("Driver", &mut column_widths.driver, 60.0, 200.0),
-            (
-                "Driver Status",
-                &mut column_widths.driver_status,
-                80.0,
-                200.0,
-            ),
-            ("Category", &mut column_widths.category, 80.0, 300.0),
-            ("ROM", &mut column_widths.rom, 80.0, 300.0),
-            ("Play Count", &mut column_widths.play_count, 40.0, 100.0),
-            ("Status", &mut column_widths.status, 60.0, 200.0),
-        ];
-
-        for (name, width, min, max) in columns {
-            ui.horizontal(|ui| {
-                ui.label(format!("{}:", name));
-                ui.add(egui::Slider::new(width, min..=max).text("px"));
-            });
+pub(crate) fn relative_luminance(c: egui::Color32) -> f32 {
+    fn linearize(v: u8) -> f32 {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
         }
+    }
+    0.2126 * linearize(c.r()) + 0.7152 * linearize(c.g()) + 0.0722 * linearize(c.b())
+}
 
-        ui.separator();
-        if ui.button("Reset All to Default").clicked() {
-            column_widths.reset_to_defaults();
+pub(crate) fn is_light_color(c: egui::Color32) -> bool {
+    relative_luminance(c) > 0.35
+}
+
+pub(crate) fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub(crate) fn contrast_text_colors(bg: egui::Color32) -> (egui::Color32, egui::Color32) {
+    if is_light_color(bg) {
+        (
+            egui::Color32::from_rgb(24, 24, 34),
+            egui::Color32::from_rgb(72, 72, 92),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(230, 232, 246),
+            egui::Color32::from_rgb(185, 190, 210),
+        )
+    }
+}
+
+pub(crate) fn ensure_contrast(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+    if contrast_ratio(fg, bg) >= 4.5 {
+        fg
+    } else {
+        contrast_text_colors(bg).0
+    }
+}
+
+pub(crate) fn resolve_clone_text_color(
+    clone_color: Option<[f32; 3]>,
+    colors: &crate::models::GameListColors,
+    bg: egui::Color32,
+) -> egui::Color32 {
+    let candidate = if let Some([r, g, b]) = clone_color {
+        egui::Color32::from_rgb(
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        )
+    } else {
+        colors.clone_text
+    };
+    ensure_contrast(candidate, bg)
+}
+
+pub(crate) fn paint_cell_background(
+    ui: &egui::Ui,
+    cell_rect: egui::Rect,
+    base_bg: egui::Color32,
+    is_hovered: bool,
+    colors: &crate::models::GameListColors,
+) {
+    ui.painter().rect_filled(cell_rect, 0.0, base_bg);
+    if is_hovered {
+        ui.painter()
+            .rect_filled(cell_rect, 0.0, colors.row_bg_hover);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{GameListColors, Theme};
+
+    fn sample_game(name: &str, desc: &str, year: &str) -> Game {
+        Game {
+            name: name.to_string(),
+            description: desc.to_string(),
+            year: year.to_string(),
+            driver_status: "good".to_string(),
+            status: RomStatus::Available,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn light_classic_theme_produces_high_contrast_text_and_clone_colors() {
+        let light = GameListColors::for_theme(Theme::LightClassic);
+        let (primary, secondary) = contrast_text_colors(light.row_bg_even);
+        assert!(contrast_ratio(primary, light.row_bg_even) >= 4.5);
+        assert!(contrast_ratio(secondary, light.row_bg_even) >= 4.5);
+
+        let header_fg = ensure_contrast(light.header_text, light.header_bg);
+        assert!(contrast_ratio(header_fg, light.header_bg) >= 4.5);
+
+        // Even default light lavender clone_color [0.7, 0.7, 1.0] must remain readable on LightClassic
+        let clone_fg = resolve_clone_text_color(Some([0.7, 0.7, 1.0]), &light, light.row_bg_even);
+        assert!(contrast_ratio(clone_fg, light.row_bg_even) >= 4.5);
+
+        // Dark theme keeps bright text
+        let dark = GameListColors::for_theme(Theme::MidnightBlack);
+        let (dark_primary, _) = contrast_text_colors(dark.row_bg_even);
+        assert!(contrast_ratio(dark_primary, dark.row_bg_even) >= 4.5);
+    }
+
+    #[test]
+    fn fallback_filter_ands_others_and_applies_year_matches() {
+        let mut fav_chd = sample_game("fav_chd", "Fav CHD", "1996");
+        fav_chd.requires_chd = true;
+        let mut fav_only = sample_game("fav_only", "Fav Only", "1982");
+        fav_only.requires_chd = false;
+        let mut chd_old = sample_game("chd_old", "CHD Old", "1985");
+        chd_old.requires_chd = true;
+        let games = vec![fav_chd, fav_only, chd_old];
+
+        let mut favs = HashSet::new();
+        favs.insert("fav_chd".to_string());
+        favs.insert("fav_only".to_string());
+
+        let mut filters = FilterSettings::default();
+        filters.other_filters.show_favorites = true;
+        filters.other_filters.show_chd_games = true;
+        filters.year_from = "1990".to_string();
+        filters.year_to = "1999".to_string();
+
+        let list = GameList::new();
+        let idx = GameIndex::build_from_slice(&games, favs.clone());
+        let res = list.filter_with_index(&games, &filters, &favs, &idx, FilterCategory::All, None);
+        assert_eq!(res, vec![0]);
+
+        let manual = list.filter_manual(&games, &filters, &favs, FilterCategory::All, None);
+        assert_eq!(manual, vec![0]);
+    }
+
+    #[test]
+    fn fallback_search_supports_fuzzy_fulltext_and_regex_modes() {
+        let mut g0 = sample_game("pacman", "Pac-Man (Midway)", "1980");
+        g0.manufacturer = "Midway".to_string();
+        g0.category = "Maze".to_string();
+        let mut g1 = sample_game("sf2", "Street Fighter II", "1991");
+        g1.manufacturer = "Capcom".to_string();
+        g1.category = "Fighter".to_string();
+        let games = vec![g0, g1];
+        let favs = HashSet::new();
+        let list = GameList::new();
+        let idx = GameIndex::build_from_slice(&games, favs.clone());
+
+        // FuzzySearch matches ROM name or description
+        let mut filters = FilterSettings {
+            search_mode: crate::models::filters::SearchMode::FuzzySearch,
+            search_text: "pcmn".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            list.filter_with_index(&games, &filters, &favs, &idx, FilterCategory::All, None),
+            vec![0]
+        );
+        assert_eq!(
+            list.filter_manual(&games, &filters, &favs, FilterCategory::All, None),
+            vec![0]
+        );
+
+        // FullText matches multi-term query spanning description, manufacturer, year, and category
+        filters.search_mode = crate::models::filters::SearchMode::FullText;
+        filters.search_text = "capcom 1991 fighter".to_string();
+        assert_eq!(
+            list.filter_with_index(&games, &filters, &favs, &idx, FilterCategory::All, None),
+            vec![1]
+        );
+        assert_eq!(
+            list.filter_manual(&games, &filters, &favs, FilterCategory::All, None),
+            vec![1]
+        );
+
+        // Regex matches case-insensitively and invalid regex returns empty without panic
+        filters.search_mode = crate::models::filters::SearchMode::Regex;
+        filters.search_text = "^pac-man".to_string();
+        assert_eq!(
+            list.filter_with_index(&games, &filters, &favs, &idx, FilterCategory::All, None),
+            vec![0]
+        );
+        assert_eq!(
+            list.filter_manual(&games, &filters, &favs, FilterCategory::All, None),
+            vec![0]
+        );
+
+        filters.search_text = "[unclosed".to_string();
+        assert!(
+            list.filter_with_index(&games, &filters, &favs, &idx, FilterCategory::All, None)
+                .is_empty()
+        );
+        assert!(
+            list.filter_manual(&games, &filters, &favs, FilterCategory::All, None)
+                .is_empty()
+        );
     }
 }
 
@@ -1908,15 +1848,8 @@ mod interaction_tests {
             status: RomStatus::Available,
             parent: None,
             category: String::new(),
-            play_count: 0,
-            is_clone: false,
-            is_device: false,
-            is_bios: false,
-            controls: String::new(),
             requires_roms: true,
-            requires_chd: false,
-            chd_name: None,
-            verification_status: None,
+            ..Default::default()
         }
     }
 
@@ -1959,7 +1892,7 @@ mod interaction_tests {
             games[1].is_clone = true;
             games[1].parent = Some("alpha".into());
         }
-        let index = GameIndex::build(games.clone(), HashSet::new());
+        let index = GameIndex::build_from_slice(&games, HashSet::new());
         let mut config = AppConfig::default();
         config.filter_settings.rom_set_type = RomSetType::Merged;
         let mut table = GameList::new();
@@ -2112,7 +2045,7 @@ mod interaction_tests {
         games[4].requires_roms = false;
         games[5].is_clone = true;
         games[5].parent = Some("emptyparent".into());
-        let mut index = GameIndex::build(games.clone(), HashSet::new());
+        let mut index = GameIndex::build_from_slice(&games, HashSet::new());
         // A legacy text cache may contain every matching row, including hidden systems.
         index.cache_search("Audit".into(), vec![0, 1, 2, 3, 4, 5]);
         let mut config = AppConfig::default();
@@ -2251,7 +2184,7 @@ mod interaction_tests {
         games[1].manufacturer = "Child Maker".into();
         games[1].is_clone = true;
         games[1].parent = Some("emptyparent".into());
-        let index = GameIndex::build(games.clone(), HashSet::new());
+        let index = GameIndex::build_from_slice(&games, HashSet::new());
         let table = GameList::new();
         let mut filters = FilterSettings {
             rom_set_type: RomSetType::Merged,

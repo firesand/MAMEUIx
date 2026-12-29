@@ -18,6 +18,10 @@ impl ArtworkPanel {
         }
     }
 
+    pub fn clear_caches(&mut self) {
+        self.artwork_loader.clear_cache();
+    }
+
     /// Display the artwork panel
     /// This is now a method (takes &mut self) so it can be called on an instance
     /// The selected_game parameter is an Option<usize> representing the index
@@ -135,5 +139,11 @@ impl ArtworkPanel {
                 ui.label("Select a game to view artwork");
             });
         }
+    }
+}
+
+impl Default for ArtworkPanel {
+    fn default() -> Self {
+        Self::new()
     }
 }

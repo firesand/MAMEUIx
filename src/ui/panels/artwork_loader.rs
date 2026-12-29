@@ -8,11 +8,10 @@
 //! meanwhile.
 
 use crate::models::config::AppConfig;
-use crate::utils::zip_pack::PackedFolder;
+use crate::utils::zip_pack::{PackedFolder, ZipPack, read_capped};
 use eframe::egui;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 
@@ -22,9 +21,12 @@ const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "bmp", "gif"];
 /// flyers, are scaled down on the loading thread.
 const MAX_ARTWORK_SIDE: usize = 2048;
 
-/// Memory given to decoded artwork. The images loaded longest ago are
+/// Memory given to decoded artwork. The images shown longest ago are
 /// released first.
 const TEXTURE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+/// Pieces of decoded artwork kept, however small they are.
+const MAX_CACHED_TEXTURES: usize = 128;
 
 /// A request stays wanted while it was asked for in one of this many most
 /// recent UI passes. One pass of slack covers a request being picked up while
@@ -51,15 +53,16 @@ impl ArtworkType {
         Self::Pcb,
     ];
 
-    /// The name the MAME EXTRAs give the pack of this artwork, without `.zip`.
-    fn pack_name(self) -> &'static str {
+    /// The names a pack of this artwork goes by, without `.zip`. The one the
+    /// MAME EXTRAs use is first.
+    fn pack_names(self) -> &'static [&'static str] {
         match self {
-            Self::Screenshot => "snap",
-            Self::Cabinet => "cabinets",
-            Self::Marquee => "marquees",
-            Self::Title => "titles",
-            Self::Flyer => "flyers",
-            Self::Pcb => "pcb",
+            Self::Screenshot => &["snap", "snaps", "snapshot", "snapshots"],
+            Self::Cabinet => &["cabinets", "cabinet"],
+            Self::Marquee => &["marquees", "marquee"],
+            Self::Title => &["titles", "title"],
+            Self::Flyer => &["flyers", "flyer"],
+            Self::Pcb => &["pcb", "pcbs"],
         }
     }
 
@@ -80,12 +83,18 @@ fn cache_key(game_name: &str, artwork_type: ArtworkType) -> String {
     format!("{game_name}-{artwork_type:?}")
 }
 
+struct CachedTexture {
+    handle: egui::TextureHandle,
+    /// When it was last asked for, counted in answers given.
+    last_used: u64,
+}
+
 pub struct ArtworkLoader {
-    textures: HashMap<String, egui::TextureHandle>,
-    /// Keys of `textures`, oldest first, for releasing memory.
-    loaded_order: VecDeque<String>,
+    textures: HashMap<String, CachedTexture>,
+    answers: u64,
     texture_bytes: usize,
     texture_budget: usize,
+    max_textures: usize,
     /// Artwork known not to exist, so it is not looked for again.
     misses: HashSet<String>,
     /// Artwork asked for and not yet answered.
@@ -99,11 +108,16 @@ pub struct ArtworkLoader {
 
 impl ArtworkLoader {
     pub fn new() -> Self {
+        Self::with_max_cached_textures(MAX_CACHED_TEXTURES)
+    }
+
+    pub fn with_max_cached_textures(max_textures: usize) -> Self {
         Self {
             textures: HashMap::new(),
-            loaded_order: VecDeque::new(),
+            answers: 0,
             texture_bytes: 0,
             texture_budget: TEXTURE_BUDGET_BYTES,
+            max_textures: max_textures.max(1),
             misses: HashSet::new(),
             pending: HashSet::new(),
             locations: Default::default(),
@@ -127,8 +141,10 @@ impl ArtworkLoader {
         self.receive_results(ctx, pass);
 
         let key = cache_key(game_name, artwork_type);
-        if let Some(texture) = self.textures.get(&key) {
-            return Some(texture.clone());
+        if let Some(texture) = self.textures.get_mut(&key) {
+            self.answers += 1;
+            texture.last_used = self.answers;
+            return Some(texture.handle.clone());
         }
         if self.misses.contains(&key) {
             return None;
@@ -163,10 +179,18 @@ impl ArtworkLoader {
         self.pending.contains(&cache_key(game_name, artwork_type))
     }
 
+    /// Whether this artwork was looked for and does not exist.
+    pub fn is_missed(&self, game_name: &str, artwork_type: ArtworkType) -> bool {
+        self.misses.contains(&cache_key(game_name, artwork_type))
+    }
+
+    pub fn cached_texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
     /// Forget everything loaded, including what was found not to exist.
     pub fn clear_cache(&mut self) {
         self.textures.clear();
-        self.loaded_order.clear();
         self.texture_bytes = 0;
         self.misses.clear();
         self.pending.clear();
@@ -225,19 +249,39 @@ impl ArtworkLoader {
     }
 
     fn store(&mut self, ctx: &egui::Context, key: String, image: egui::ColorImage) {
-        self.texture_bytes += image.width() * image.height() * 4;
-        let texture = ctx.load_texture(key.clone(), image, egui::TextureOptions::default());
-        self.loaded_order.push_back(key.clone());
-        self.textures.insert(key, texture);
+        let [width, height] = image.size;
+        let max_side = ctx.input(|input| input.max_texture_side);
+        if width == 0 || height == 0 || width > max_side || height > max_side {
+            log::warn!("Artwork {key} can't be shown: it is {width}x{height}");
+            self.misses.insert(key);
+            return;
+        }
+        let bytes = |texture: &egui::TextureHandle| {
+            let [width, height] = texture.size();
+            width * height * 4
+        };
+        let handle = ctx.load_texture(key.clone(), image, egui::TextureOptions::default());
+        self.answers += 1;
+        self.texture_bytes += bytes(&handle);
+        let last_used = self.answers;
+        let replaced = self
+            .textures
+            .insert(key, CachedTexture { handle, last_used });
+        if let Some(old) = replaced {
+            self.texture_bytes -= bytes(&old.handle);
+        }
 
-        while self.texture_bytes > self.texture_budget && self.loaded_order.len() > 1 {
-            let Some(oldest) = self.loaded_order.pop_front() else {
+        while self.textures.len() > 1
+            && (self.texture_bytes > self.texture_budget || self.textures.len() > self.max_textures)
+        {
+            let oldest = self.textures.iter().min_by_key(|(_, t)| t.last_used);
+            let Some(texture) = oldest
+                .map(|(key, _)| key.clone())
+                .and_then(|key| self.textures.remove(&key))
+            else {
                 break;
             };
-            if let Some(texture) = self.textures.remove(&oldest) {
-                let [width, height] = texture.size();
-                self.texture_bytes = self.texture_bytes.saturating_sub(width * height * 4);
-            }
+            self.texture_bytes -= bytes(&texture.handle);
         }
     }
 }
@@ -367,7 +411,7 @@ fn run_worker(shared: &Shared, results: &mpsc::Sender<LoadResult>, ctx: &egui::C
             let source = sources
                 .entry((request.location.clone(), request.artwork_type))
                 .or_insert_with(|| {
-                    PackedFolder::new(request.location.clone(), request.artwork_type.pack_name())
+                    PackedFolder::new(request.location.clone(), request.artwork_type.pack_names())
                 });
             load_image(&request, source)
         } else {
@@ -410,19 +454,15 @@ fn load_image(request: &Request, source: &PackedFolder) -> Outcome {
 
 fn read_artwork(request: &Request, source: &PackedFolder) -> Option<Vec<u8>> {
     let game_name = &request.game_name;
-    if source.pack_path().is_some() {
-        // A pack, or the folder that holds the packs. Other archives in that
-        // folder are packs of other artwork, and some are named like a game
-        // (`versus.zip`), so none is opened as one game's archive.
-        return IMAGE_EXTENSIONS
-            .iter()
-            .find_map(|extension| source.read(&format!("{game_name}.{extension}")));
-    }
-
-    // A folder with a file, an archive or a subfolder for each game.
     let directory = &request.location;
+    let pack = source.pack();
+
+    // In a folder of packs, other archives are packs of other artwork, and
+    // some are named like a game (`versus.zip`), so none is opened as one
+    // game's archive.
     let archive = directory.join(format!("{game_name}.zip"));
-    if archive.is_file()
+    if pack.is_none()
+        && archive.is_file()
         && let Some(bytes) = extract_from_zip(&archive, game_name)
     {
         return Some(bytes);
@@ -432,10 +472,42 @@ fn read_artwork(request: &Request, source: &PackedFolder) -> Option<Vec<u8>> {
             return Some(bytes);
         }
     }
-    if request.artwork_type == ArtworkType::Screenshot {
-        return read_snapshot_folder(&directory.join(game_name), game_name);
+    if request.artwork_type == ArtworkType::Screenshot
+        && let Some(bytes) = read_snapshot_folder(&directory.join(game_name), game_name)
+    {
+        return Some(bytes);
     }
-    None
+    read_from_pack(pack?, game_name, request.artwork_type)
+}
+
+/// A pack holds `<game>.png` or, like MAME's own snapshots, a folder for each
+/// game.
+fn read_from_pack(pack: &ZipPack, game_name: &str, artwork_type: ArtworkType) -> Option<Vec<u8>> {
+    let named = |extension| pack.read(&format!("{game_name}.{extension}"));
+    if let Some(bytes) = IMAGE_EXTENSIONS.into_iter().find_map(named) {
+        return Some(bytes);
+    }
+    let is_image = |name: &str| {
+        let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+        extension.is_some_and(|extension| IMAGE_EXTENSIONS.contains(&extension))
+    };
+    let images = pack.folder(game_name).iter();
+    let mut images = images.filter(|(name, _)| is_image(name));
+    let newest = images
+        .clone()
+        .filter_map(|(name, entry)| Some((snapshot_number(name)?, entry)))
+        .max_by_key(|(number, _)| *number)
+        .filter(|_| artwork_type == ArtworkType::Screenshot)
+        .map(|(_, entry)| entry);
+    let entry = newest.or_else(|| images.next().map(|(_, entry)| entry))?;
+    pack.read_entry(*entry)
+}
+
+/// The number of a snapshot that MAME saved, from its file name.
+fn snapshot_number(file_name: &str) -> Option<u32> {
+    let (number, extension) = file_name.rsplit_once('.')?;
+    let number = number.parse().ok()?;
+    extension.eq_ignore_ascii_case("png").then_some(number)
 }
 
 /// MAME saves its own snapshots as `<game>/0000.png`, `<game>/0001.png`, ...
@@ -450,12 +522,7 @@ fn read_snapshot_folder(folder: &Path, game_name: &str) -> Option<Vec<u8>> {
         .ok()?
         .flatten()
         .filter_map(|entry| {
-            let number = entry
-                .file_name()
-                .to_str()?
-                .strip_suffix(".png")?
-                .parse::<u32>()
-                .ok()?;
+            let number = snapshot_number(entry.file_name().to_str()?)?;
             Some((number, entry.path()))
         })
         .max_by_key(|(number, _)| *number)?;
@@ -467,9 +534,10 @@ fn extract_from_zip(zip_path: &Path, game_name: &str) -> Option<Vec<u8>> {
     let file = File::open(zip_path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
     let archive_len = archive.len();
+    let game_name = game_name.to_lowercase();
 
     for index in 0..archive_len {
-        let Ok(mut file) = archive.by_index(index) else {
+        let Ok(file) = archive.by_index(index) else {
             continue;
         };
         // An entry whose name cannot be decoded cannot match a game.
@@ -482,12 +550,10 @@ fn extract_from_zip(zip_path: &Path, game_name: &str) -> Option<Vec<u8>> {
         // The image may be named after the game, be MAME's first snapshot, or
         // simply be the only file.
         if is_image
-            && (file_name.contains(game_name) || file_name == "0000.png" || archive_len == 1)
+            && (file_name.contains(&game_name) || file_name == "0000.png" || archive_len == 1)
+            && let Some(bytes) = read_capped(file)
         {
-            let mut buffer = Vec::new();
-            if file.read_to_end(&mut buffer).is_ok() {
-                return Some(buffer);
-            }
+            return Some(bytes);
         }
     }
     None
@@ -496,8 +562,9 @@ fn extract_from_zip(zip_path: &Path, game_name: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{ImageBuffer, ImageFormat, Rgba};
     use std::io::Write;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// A PNG of the given size, as artwork files are.
     fn png(width: u32, height: u32) -> Vec<u8> {
@@ -888,5 +955,389 @@ mod tests {
             &config,
         );
         assert_eq!(second.unwrap().size(), [4, 3]);
+    }
+
+    fn make_png_bytes(color: [u8; 4]) -> Vec<u8> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(4, 4, |_, _| Rgba(color));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .expect("encode png");
+        cursor.into_inner()
+    }
+
+    fn poll_until_loaded(
+        loader: &mut ArtworkLoader,
+        ctx: &egui::Context,
+        game: &str,
+        art_type: ArtworkType,
+        config: &AppConfig,
+    ) -> Option<egui::TextureHandle> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(tex) = loader.load_artwork(ctx, game, art_type, config) {
+                return Some(tex);
+            }
+            if loader.is_missed(game, art_type) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    #[test]
+    fn async_load_artwork_decodes_loose_and_packed_zips_off_thread() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // snap.zip with direct entry and nested numbered subdir
+        {
+            let file = File::create(dir.path().join("snap.zip")).unwrap();
+            let mut w = zip::ZipWriter::new(file);
+            w.start_file("pacman.png", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(&make_png_bytes([255, 255, 0, 255])).unwrap();
+            w.start_file("galaga/0000.png", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(&make_png_bytes([0, 0, 255, 255])).unwrap();
+            w.finish().unwrap();
+        }
+        // flyers.zip, titles.zip, cabinet.zip, marquee.zip, pcb.zip
+        for (zip_name, entry) in [
+            ("flyers.zip", "flyers/pacman.png"),
+            ("titles.zip", "pacman.png"),
+            ("cabinet.zip", "pacman.png"),
+            ("marquee.zip", "pacman.png"),
+            ("pcb.zip", "pacman.png"),
+        ] {
+            let file = File::create(dir.path().join(zip_name)).unwrap();
+            let mut w = zip::ZipWriter::new(file);
+            w.start_file(entry, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(&make_png_bytes([100, 150, 200, 255])).unwrap();
+            w.finish().unwrap();
+        }
+
+        let config = AppConfig {
+            snap_path: Some(dir.path().to_path_buf()),
+            flyer_path: Some(dir.path().to_path_buf()),
+            title_path: Some(dir.path().to_path_buf()),
+            cabinet_path: Some(dir.path().to_path_buf()),
+            marquee_path: Some(dir.path().to_path_buf()),
+            pcb_path: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        let mut loader = ArtworkLoader::new();
+        let ctx = egui::Context::default();
+
+        // First call is non-blocking and returns None while queued off-thread
+        assert!(
+            loader
+                .load_artwork(&ctx, "pacman", ArtworkType::Screenshot, &config)
+                .is_none()
+        );
+        assert!(loader.is_loading("pacman", ArtworkType::Screenshot));
+
+        assert!(
+            poll_until_loaded(
+                &mut loader,
+                &ctx,
+                "pacman",
+                ArtworkType::Screenshot,
+                &config
+            )
+            .is_some()
+        );
+        assert!(
+            poll_until_loaded(
+                &mut loader,
+                &ctx,
+                "galaga",
+                ArtworkType::Screenshot,
+                &config
+            )
+            .is_some()
+        );
+        for art_type in [
+            ArtworkType::Flyer,
+            ArtworkType::Title,
+            ArtworkType::Cabinet,
+            ArtworkType::Marquee,
+            ArtworkType::Pcb,
+        ] {
+            assert!(
+                poll_until_loaded(&mut loader, &ctx, "pacman", art_type, &config).is_some(),
+                "Expected {:?} to load from packed zip",
+                art_type
+            );
+        }
+
+        // Missing entry is remembered
+        assert!(
+            poll_until_loaded(
+                &mut loader,
+                &ctx,
+                "no_such_rom",
+                ArtworkType::Screenshot,
+                &config
+            )
+            .is_none()
+        );
+        assert!(loader.is_missed("no_such_rom", ArtworkType::Screenshot));
+
+        loader.clear_cache();
+        assert_eq!(loader.cached_texture_count(), 0);
+        assert!(!loader.is_missed("no_such_rom", ArtworkType::Screenshot));
+    }
+
+    #[test]
+    fn bounded_lru_evicts_oldest_unused_textures() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(
+                dir.path().join(format!("{}.png", name)),
+                make_png_bytes([10, 20, 30, 255]),
+            )
+            .unwrap();
+        }
+
+        let config = AppConfig {
+            snap_path: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        let mut loader = ArtworkLoader::with_max_cached_textures(2);
+        let ctx = egui::Context::default();
+
+        assert!(
+            poll_until_loaded(&mut loader, &ctx, "a", ArtworkType::Screenshot, &config).is_some()
+        );
+        assert!(
+            poll_until_loaded(&mut loader, &ctx, "b", ArtworkType::Screenshot, &config).is_some()
+        );
+        assert_eq!(loader.cached_texture_count(), 2);
+
+        // Touch "a" so "b" becomes LRU
+        assert!(
+            loader
+                .load_artwork(&ctx, "a", ArtworkType::Screenshot, &config)
+                .is_some()
+        );
+
+        // Load "c", which must evict "b" while keeping "a" and "c"
+        assert!(
+            poll_until_loaded(&mut loader, &ctx, "c", ArtworkType::Screenshot, &config).is_some()
+        );
+        assert_eq!(loader.cached_texture_count(), 2);
+        assert!(
+            loader
+                .textures
+                .contains_key(&cache_key("a", ArtworkType::Screenshot))
+        );
+        assert!(
+            loader
+                .textures
+                .contains_key(&cache_key("c", ArtworkType::Screenshot))
+        );
+        assert!(
+            !loader
+                .textures
+                .contains_key(&cache_key("b", ArtworkType::Screenshot))
+        );
+    }
+
+    #[test]
+    fn concurrent_multi_category_initialization_loads_all_six_types() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["marquee", "title", "snap", "flyer", "cabinet", "pcb"] {
+            let sub_dir = dir.path().join(sub);
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            std::fs::write(
+                sub_dir.join("pacman.png"),
+                make_png_bytes([10, 200, 30, 255]),
+            )
+            .unwrap();
+        }
+
+        let config = AppConfig {
+            marquee_path: Some(dir.path().join("marquee")),
+            title_path: Some(dir.path().join("title")),
+            snap_path: Some(dir.path().join("snap")),
+            flyer_path: Some(dir.path().join("flyer")),
+            cabinet_path: Some(dir.path().join("cabinet")),
+            pcb_path: Some(dir.path().join("pcb")),
+            ..Default::default()
+        };
+
+        let mut loader = ArtworkLoader::new();
+        let ctx = egui::Context::default();
+
+        // Simulate Detail view first frame: queue all 6 ArtworkType categories in the same frame
+        // (each transitions its location from None -> Some).
+        let all_types = [
+            ArtworkType::Marquee,
+            ArtworkType::Title,
+            ArtworkType::Screenshot,
+            ArtworkType::Flyer,
+            ArtworkType::Cabinet,
+            ArtworkType::Pcb,
+        ];
+        for art_type in all_types {
+            assert!(
+                loader
+                    .load_artwork(&ctx, "pacman", art_type, &config)
+                    .is_none()
+            );
+        }
+
+        // Wait until all 6 worker jobs complete and verify none were dropped by another type's generation bump
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            loader.receive_results(&ctx, 0);
+            if all_types
+                .iter()
+                .all(|&t| loader.textures.contains_key(&cache_key("pacman", t)))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        for art_type in all_types {
+            assert!(
+                !loader.is_loading("pacman", art_type),
+                "{:?} should not remain waiting",
+                art_type
+            );
+            assert!(
+                loader
+                    .load_artwork(&ctx, "pacman", art_type, &config)
+                    .is_some(),
+                "{:?} must be loaded and cached after concurrent first-frame init",
+                art_type
+            );
+        }
+        assert_eq!(loader.cached_texture_count(), 6);
+    }
+
+    #[test]
+    fn oversized_non_square_artwork_downscales_preserving_aspect_ratio() {
+        let dir = tempfile::tempdir().unwrap();
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(4096, 1024, Rgba([40, 120, 220, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .unwrap();
+        std::fs::write(dir.path().join("wide.png"), cursor.into_inner()).unwrap();
+
+        let config = AppConfig {
+            snap_path: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut loader = ArtworkLoader::new();
+        let ctx = egui::Context::default();
+        let max_side = ctx.input(|i| i.max_texture_side).max(1);
+
+        let tex = poll_until_loaded(&mut loader, &ctx, "wide", ArtworkType::Screenshot, &config)
+            .expect("oversized wide image should downscale and load");
+        let size = tex.size();
+        assert!(size[0] >= 1 && size[0] <= max_side);
+        assert!(size[1] >= 1 && size[1] <= max_side);
+        // 4:1 aspect ratio -> max_side x (max_side / 4)
+        assert_eq!(size, [max_side, max_side / 4]);
+    }
+
+    /// A loader whose answers come from the test.
+    fn answered_by_hand() -> (ArtworkLoader, mpsc::Sender<LoadResult>) {
+        let (sender, results) = mpsc::channel();
+        let mut loader = ArtworkLoader::new();
+        loader.worker = Some(Worker {
+            shared: Arc::default(),
+            results,
+        });
+        (loader, sender)
+    }
+
+    fn answer(game_name: &str, generation: u64, size: Option<[usize; 2]>) -> LoadResult {
+        LoadResult {
+            generation,
+            key: cache_key(game_name, ArtworkType::Screenshot),
+            outcome: size.map_or(Outcome::Missing, |size| {
+                Outcome::Loaded(egui::ColorImage::filled(size, egui::Color32::WHITE))
+            }),
+        }
+    }
+
+    #[test]
+    fn stale_generation_result_is_discarded_without_clearing_newer_in_flight() {
+        let ctx = egui::Context::default();
+        let (mut loader, sender) = answered_by_hand();
+        loader.clear_cache();
+        for game in ["pacman", "galaga"] {
+            let key = cache_key(game, ArtworkType::Screenshot);
+            loader.pending.insert(key);
+        }
+
+        // Answers to what was asked before the cache was cleared.
+        sender.send(answer("pacman", 0, Some([2, 2]))).unwrap();
+        sender.send(answer("galaga", 0, None)).unwrap();
+        loader.receive_results(&ctx, 0);
+        assert!(loader.is_loading("pacman", ArtworkType::Screenshot));
+        assert!(loader.is_loading("galaga", ArtworkType::Screenshot));
+        assert_eq!(loader.cached_texture_count(), 0);
+        assert!(!loader.is_missed("galaga", ArtworkType::Screenshot));
+
+        sender.send(answer("pacman", 1, Some([2, 2]))).unwrap();
+        loader.receive_results(&ctx, 0);
+        assert!(!loader.is_loading("pacman", ArtworkType::Screenshot));
+        assert_eq!(loader.cached_texture_count(), 1);
+        assert!(loader.is_loading("galaga", ArtworkType::Screenshot));
+    }
+
+    #[test]
+    fn oversized_or_empty_results_are_rejected_without_panic() {
+        let ctx = egui::Context::default();
+        let (mut loader, sender) = answered_by_hand();
+        let max_side = ctx.input(|input| input.max_texture_side);
+        for (game, size) in [("oversized", [max_side + 1, 1]), ("zero", [0, 10])] {
+            let key = cache_key(game, ArtworkType::Screenshot);
+            loader.pending.insert(key);
+            sender.send(answer(game, 0, Some(size))).unwrap();
+        }
+        loader.receive_results(&ctx, 0);
+        assert_eq!(loader.cached_texture_count(), 0);
+        for game in ["oversized", "zero"] {
+            assert!(!loader.is_loading(game, ArtworkType::Screenshot));
+            assert!(loader.is_missed(game, ArtworkType::Screenshot));
+        }
+    }
+
+    #[test]
+    fn snapshots_that_mame_saved_beside_a_pack_are_shown() {
+        let snaps = tempfile::tempdir().unwrap();
+        write_zip(
+            &snaps.path().join("snap.zip"),
+            &[
+                ("pacman.png", &png(4, 3)),
+                ("snap/ket/0000.png", &png(1, 1)),
+                ("snap/ket/0003.png", &png(3, 3)),
+                ("snap/ket/notes.txt", b"text"),
+            ],
+        );
+        std::fs::create_dir(snaps.path().join("dkong")).unwrap();
+        std::fs::write(snaps.path().join("dkong/0001.png"), png(6, 6)).unwrap();
+        let config = AppConfig {
+            snap_path: Some(snaps.path().to_path_buf()),
+            ..Default::default()
+        };
+        let (ctx, wake) = context();
+        let mut loader = ArtworkLoader::new();
+        for (game_name, size) in [("pacman", [4, 3]), ("dkong", [6, 6]), ("ket", [3, 3])] {
+            let kind = ArtworkType::Screenshot;
+            let texture = ask_until_answered(&ctx, &wake, &mut loader, game_name, kind, &config);
+            assert_eq!(texture.unwrap().size(), size, "{game_name}");
+        }
     }
 }

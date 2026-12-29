@@ -1,40 +1,42 @@
 use super::super::fonts;
-use super::super::state::SettingsSection;
+use super::super::state::{RedesignState, SettingsSection};
 use super::super::tokens::RedesignTokens;
 use super::super::topbar::legacy_shell_switcher;
 use super::super::widgets::{card_frame, secondary_button, section_header, sidebar_row};
 use crate::app::MameApp;
-use crate::models::{MameExecutable, Theme, UI_SCALE_PRESETS, UiShellMode, VideoMode};
+use crate::mame::discover_bgfx_chains;
+use crate::models::{AppConfig, MameExecutable, Theme, UI_SCALE_PRESETS, VideoMode};
 use crate::ui::components::mame_finder::MameFinderDialog;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
+#[derive(Default)]
 pub struct SettingsAction {
     pub style_changed: bool,
+    pub shell_changed: bool,
     pub save_config: bool,
     pub rescan_needed: bool,
+    pub force_rescan: bool,
+    pub artwork_changed: bool,
+    pub history_changed: bool,
 }
 
 const COMPACT_SETTINGS_WIDTH: f32 = 680.0;
 
-pub fn show(ui: &mut egui::Ui, app: &mut MameApp, section: &mut SettingsSection) -> SettingsAction {
-    let mut action = SettingsAction {
-        style_changed: false,
-        save_config: false,
-        rescan_needed: false,
-    };
+pub fn show(ui: &mut egui::Ui, app: &mut MameApp, state: &mut RedesignState) -> SettingsAction {
+    let mut action = SettingsAction::default();
 
     if uses_compact_settings_layout(ui.available_width()) {
         egui::Frame::new()
             .fill(RedesignTokens::BG_ROOT)
             .inner_margin(egui::Margin::same(RedesignTokens::PAGE_PADDING as i8))
             .show(ui, |ui| {
-                show_compact_section_switcher(ui, section);
+                show_compact_section_switcher(ui, &mut state.settings_section);
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(12.0);
 
-                show_scrollable_section(ui, app, *section, &mut action);
+                show_scrollable_section(ui, app, state, &mut action);
             });
     } else {
         ui.horizontal_top(|ui| {
@@ -56,7 +58,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut MameApp, section: &mut SettingsSection)
                     );
                     ui.set_min_height(available_height);
                     ui.set_width(sidebar_w);
-                    show_desktop_sidebar(ui, section);
+                    show_desktop_sidebar(ui, &mut state.settings_section);
                 },
             );
 
@@ -67,7 +69,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut MameApp, section: &mut SettingsSection)
                     egui::Frame::new()
                         .inner_margin(egui::Margin::same(RedesignTokens::PAGE_PADDING as i8))
                         .show(ui, |ui| {
-                            show_scrollable_section(ui, app, *section, &mut action);
+                            show_scrollable_section(ui, app, state, &mut action);
                         });
                 },
             );
@@ -84,17 +86,18 @@ fn uses_compact_settings_layout(available_width: f32) -> bool {
 fn show_scrollable_section(
     ui: &mut egui::Ui,
     app: &mut MameApp,
-    section: SettingsSection,
+    state: &mut RedesignState,
     action: &mut SettingsAction,
 ) {
     let viewport_height = ui.available_height().max(0.0);
+    let section = state.settings_section;
     egui::ScrollArea::vertical()
         .id_salt(settings_scroll_id(section))
         .max_height(viewport_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            show_section_content(ui, app, section, action);
+            show_section_content(ui, app, state, action);
             ui.add_space(RedesignTokens::PAGE_PADDING);
         });
 }
@@ -176,10 +179,10 @@ fn show_compact_section_switcher(ui: &mut egui::Ui, section: &mut SettingsSectio
 fn show_section_content(
     ui: &mut egui::Ui,
     app: &mut MameApp,
-    section: SettingsSection,
+    state: &mut RedesignState,
     action: &mut SettingsAction,
 ) {
-    let max_width = match section {
+    let max_width = match state.settings_section {
         SettingsSection::Directories => 720.0,
         SettingsSection::Appearance => 700.0,
         SettingsSection::Performance => 640.0,
@@ -187,15 +190,20 @@ fn show_section_content(
     };
     ui.set_max_width(ui.available_width().min(max_width));
 
-    match section {
-        SettingsSection::Directories => show_directories(ui, app, action),
+    match state.settings_section {
+        SettingsSection::Directories => show_directories(ui, app, state, action),
         SettingsSection::Appearance => show_appearance(ui, app, action),
         SettingsSection::Performance => show_performance(ui, app, action),
-        SettingsSection::Shaders => show_shaders(ui, app, action),
+        SettingsSection::Shaders => show_shaders(ui, app, state, action),
     }
 }
 
-fn show_directories(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsAction) {
+fn show_directories(
+    ui: &mut egui::Ui,
+    app: &mut MameApp,
+    state: &mut RedesignState,
+    action: &mut SettingsAction,
+) {
     ui.label(
         egui::RichText::new("Directories")
             .font(fonts::bold(18.0))
@@ -212,14 +220,39 @@ fn show_directories(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsA
 
     section_header(ui, "MAME");
     ui.add_space(8.0);
-    mame_executable_row(ui, app, action);
+    mame_executable_row(ui, app, state, action);
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if secondary_button(ui, "Rescan MAME Database").clicked() {
+            action.save_config = true;
+            action.force_rescan = true;
+        }
+        if let Some(mame) = app
+            .config
+            .mame_executables
+            .get(app.config.selected_mame_index)
+        {
+            ui.label(
+                egui::RichText::new(format!("Version: {}", mame.version))
+                    .size(12.0)
+                    .color(RedesignTokens::TEXT_MUTED),
+            );
+        }
+    });
+    if let Some(ref err) = state.mame_validation_error {
+        ui.label(
+            egui::RichText::new(format!("Validation error: {err}"))
+                .size(12.0)
+                .color(RedesignTokens::STATUS_MISSING),
+        );
+    }
     ui.add_space(10.0);
 
     path_list_row(
         ui,
         "ROMs",
         &mut app.config.rom_paths,
-        Some(&mut app.config.rom_dirs),
+        None,
         "Select ROM Directory",
         action,
         true,
@@ -235,66 +268,82 @@ fn show_directories(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsA
         action,
         true,
     );
+    ui.add_space(10.0);
+
+    path_list_row(
+        ui,
+        "Software ROMs",
+        &mut app.config.software_rom_paths,
+        None,
+        "Select Software ROM Directory",
+        action,
+        true,
+    );
+    ui.add_space(10.0);
+
+    if optional_folder_row(
+        ui,
+        "Hash XML",
+        &mut app.config.hash_path,
+        "Select MAME Hash Directory",
+        action,
+    ) {
+        app.software_list_panel.invalidate();
+    }
+    ui.add_space(10.0);
+
+    if optional_folder_row(
+        ui,
+        "BGFX root",
+        &mut app.config.bgfx_path,
+        "Select MAME BGFX Directory",
+        action,
+    ) {
+        state.invalidate_bgfx_cache();
+    }
     ui.add_space(18.0);
 
     section_header(ui, "ARTWORK");
     ui.add_space(8.0);
-    optional_folder_row(
-        ui,
-        "Artwork root",
-        &mut app.config.artwork_path,
-        "Select Artwork Directory",
-        action,
-    );
-    ui.add_space(10.0);
-    optional_folder_row(
-        ui,
-        "Snapshots",
-        &mut app.config.snap_path,
-        "Select Snapshot Directory",
-        action,
-    );
-    ui.add_space(10.0);
-    optional_folder_row(
-        ui,
-        "Marquees",
-        &mut app.config.marquee_path,
-        "Select Marquee Directory",
-        action,
-    );
-    ui.add_space(10.0);
-    optional_folder_row(
-        ui,
-        "Title screens",
-        &mut app.config.title_path,
-        "Select Title Screen Directory",
-        action,
-    );
-    ui.add_space(10.0);
-    optional_folder_row(
-        ui,
-        "Flyers",
-        &mut app.config.flyer_path,
-        "Select Flyer Directory",
-        action,
-    );
-    ui.add_space(10.0);
-    optional_folder_row(
-        ui,
-        "Cabinets",
-        &mut app.config.cabinet_path,
-        "Select Cabinet Directory",
-        action,
-    );
-    ui.add_space(10.0);
-    optional_folder_row(
-        ui,
-        "PCB",
-        &mut app.config.pcb_path,
-        "Select PCB Directory",
-        action,
-    );
-    ui.add_space(18.0);
+    for (label, path_opt, title) in [
+        (
+            "Artwork root",
+            &mut app.config.artwork_path,
+            "Select Artwork Directory",
+        ),
+        (
+            "Snapshots",
+            &mut app.config.snap_path,
+            "Select Snapshot Directory",
+        ),
+        (
+            "Marquees",
+            &mut app.config.marquee_path,
+            "Select Marquee Directory",
+        ),
+        (
+            "Title screens",
+            &mut app.config.title_path,
+            "Select Title Screen Directory",
+        ),
+        (
+            "Flyers",
+            &mut app.config.flyer_path,
+            "Select Flyer Directory",
+        ),
+        (
+            "Cabinets",
+            &mut app.config.cabinet_path,
+            "Select Cabinet Directory",
+        ),
+        ("PCB", &mut app.config.pcb_path, "Select PCB Directory"),
+    ] {
+        if optional_folder_row(ui, label, path_opt, title, action) {
+            action.artwork_changed = true;
+        }
+        ui.add_space(10.0);
+    }
+    ui.add_space(8.0);
 
     section_header(ui, "DATA FILES");
     ui.add_space(8.0);
@@ -308,58 +357,102 @@ fn show_directories(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsA
         true,
     );
     ui.add_space(10.0);
-    optional_file_row(
-        ui,
-        "history.xml",
-        &mut app.config.history_path,
-        "Select history.xml",
-        &[("XML files", &["xml"])],
-        action,
-        false,
-    );
-    ui.add_space(10.0);
-    optional_file_row(
-        ui,
-        "mameinfo.dat",
-        &mut app.config.mameinfo_dat_path,
-        "Select mameinfo.dat",
-        &[("DAT files", &["dat"])],
-        action,
-        false,
-    );
-    ui.add_space(10.0);
-    optional_file_row(
-        ui,
-        "command.dat",
-        &mut app.config.command_dat_path,
-        "Select command.dat",
-        &[("DAT files", &["dat"])],
-        action,
-        false,
-    );
-    ui.add_space(10.0);
-    optional_file_row(
-        ui,
-        "hiscore.dat",
-        &mut app.config.hiscore_dat_path,
-        "Select hiscore.dat",
-        &[("DAT files", &["dat"])],
-        action,
-        false,
-    );
-    ui.add_space(10.0);
-    optional_file_row(
-        ui,
-        "gameinit.dat",
-        &mut app.config.gameinit_dat_path,
-        "Select gameinit.dat",
-        &[("DAT files", &["dat"])],
-        action,
-        false,
-    );
+    for (label, path_opt, title, ext_label, exts) in [
+        (
+            "history.xml",
+            &mut app.config.history_path,
+            "Select history.xml",
+            "XML files",
+            &["xml"][..],
+        ),
+        (
+            "mameinfo.dat",
+            &mut app.config.mameinfo_dat_path,
+            "Select mameinfo.dat",
+            "DAT files",
+            &["dat"][..],
+        ),
+        (
+            "command.dat",
+            &mut app.config.command_dat_path,
+            "Select command.dat",
+            "DAT files",
+            &["dat"][..],
+        ),
+        (
+            "hiscore.dat",
+            &mut app.config.hiscore_dat_path,
+            "Select hiscore.dat",
+            "DAT files",
+            &["dat"][..],
+        ),
+        (
+            "gameinit.dat",
+            &mut app.config.gameinit_dat_path,
+            "Select gameinit.dat",
+            "DAT files",
+            &["dat"][..],
+        ),
+    ] {
+        if optional_file_row(
+            ui,
+            label,
+            path_opt,
+            title,
+            &[(ext_label, exts)],
+            action,
+            false,
+        ) {
+            action.history_changed = true;
+        }
+        ui.add_space(10.0);
+    }
 }
 
-fn mame_executable_row(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsAction) {
+pub(crate) fn apply_selected_mame_executable(
+    config: &mut AppConfig,
+    resolved: &str,
+    validation_error: &mut Option<String>,
+) -> bool {
+    let (version, total_games) = match MameFinderDialog::validate_mame_executable(resolved) {
+        Ok((ver, count)) => {
+            *validation_error = None;
+            (ver, count)
+        }
+        Err(err) => {
+            *validation_error = Some(err);
+            return false;
+        }
+    };
+
+    if config.mame_executables.is_empty() {
+        config.mame_executables.push(MameExecutable {
+            name: "MAME".to_string(),
+            path: resolved.to_string(),
+            version,
+            total_games,
+            working_games: 0,
+        });
+        config.selected_mame_index = 0;
+    } else {
+        let idx = config
+            .selected_mame_index
+            .min(config.mame_executables.len() - 1);
+        config.selected_mame_index = idx;
+        config.mame_executables[idx].name = "MAME".to_string();
+        config.mame_executables[idx].path = resolved.to_string();
+        config.mame_executables[idx].version = version;
+        config.mame_executables[idx].total_games = total_games;
+    }
+    true
+}
+
+fn mame_executable_row(
+    ui: &mut egui::Ui,
+    app: &mut MameApp,
+    state: &mut RedesignState,
+    action: &mut SettingsAction,
+) {
     let current_path = app
         .config
         .mame_executables
@@ -392,24 +485,14 @@ fn mame_executable_row(ui: &mut egui::Ui, app: &mut MameApp, action: &mut Settin
 
         if let Some(path) = dialog.pick_file() {
             let resolved = MameFinderDialog::resolve_executable_path(&path.display().to_string());
-            if app.config.mame_executables.is_empty() {
-                app.config.mame_executables.push(MameExecutable {
-                    name: "MAME".to_string(),
-                    path: resolved,
-                    version: "Not validated".to_string(),
-                    total_games: 0,
-                    working_games: 0,
-                });
-                app.config.selected_mame_index = 0;
-            } else {
-                let idx = app
-                    .config
-                    .selected_mame_index
-                    .min(app.config.mame_executables.len() - 1);
-                app.config.selected_mame_index = idx;
-                app.config.mame_executables[idx].path = resolved;
+            if apply_selected_mame_executable(
+                &mut app.config,
+                &resolved,
+                &mut state.mame_validation_error,
+            ) {
+                state.invalidate_bgfx_cache();
+                mark_config_saved(action, true);
             }
-            mark_config_saved(action, true);
         }
     }
 }
@@ -452,14 +535,16 @@ fn optional_folder_row(
     path: &mut Option<PathBuf>,
     title: &str,
     action: &mut SettingsAction,
-) {
+) -> bool {
     let display = optional_path_text(path, "not set");
     if path_row(ui, label, &display, "Browse...")
         && let Some(folder) = pick_folder(title, path.as_ref())
     {
         *path = Some(folder);
         mark_config_saved(action, false);
+        return true;
     }
+    false
 }
 
 fn optional_file_row(
@@ -470,14 +555,16 @@ fn optional_file_row(
     filters: &[(&str, &[&str])],
     action: &mut SettingsAction,
     rescan_needed: bool,
-) {
+) -> bool {
     let display = optional_path_text(path, "not set");
     if path_row(ui, label, &display, "Browse...")
         && let Some(file) = pick_file(title, path.as_ref(), filters)
     {
         *path = Some(file);
         mark_config_saved(action, rescan_needed);
+        return true;
     }
+    false
 }
 
 fn optional_path_text(path: &Option<PathBuf>, fallback: &str) -> String {
@@ -621,8 +708,8 @@ fn show_appearance(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsAc
         egui::RichText::new(
             "Themes apply when using a legacy UI shell. The redesign preview keeps its fixed palette.",
         )
-            .size(12.0)
-            .color(RedesignTokens::TEXT_MUTED),
+        .size(12.0)
+        .color(RedesignTokens::TEXT_MUTED),
     );
     ui.add_space(16.0);
 
@@ -654,14 +741,17 @@ fn show_appearance(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsAc
     });
 
     ui.add_space(16.0);
-    section_header(ui, "UI SHELL (EXPERIMENTAL)");
+    section_header(ui, "UI SHELL");
     ui.add_space(4.0);
+    let active_shell = app.active_ui_shell();
     legacy_shell_switcher(
         ui,
+        active_shell,
         &mut app.config.preferences.ui_shell,
-        &mut action.style_changed,
+        &mut action.shell_changed,
     );
-    if action.style_changed && app.config.preferences.ui_shell != UiShellMode::RedesignPreview {
+    if action.shell_changed {
+        action.style_changed = true;
         action.save_config = true;
     }
 }
@@ -949,14 +1039,56 @@ fn perf_control_row(
     ui.separator();
 }
 
-fn show_shaders(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsAction) {
+pub(crate) fn refresh_bgfx_chains_if_needed(
+    config: &AppConfig,
+    state: &mut RedesignState,
+    force: bool,
+) {
+    let selected_mame = config
+        .mame_executables
+        .get(config.selected_mame_index)
+        .map(|m| m.path.clone());
+    let key = (config.bgfx_path.clone(), selected_mame);
+    if force || state.bgfx_cache_key.as_ref() != Some(&key) {
+        state.discovered_bgfx_chains = discover_bgfx_chains(config);
+        state.bgfx_cache_key = Some(key);
+    }
+}
+
+pub(crate) fn select_bgfx_chain(config: &mut AppConfig, chain_id: &str) {
+    config.default_game_properties.display.video_mode = VideoMode::BGFX;
+    config
+        .default_game_properties
+        .advanced
+        .bgfx_settings
+        .screen_chains = chain_id.to_string();
+}
+
+fn video_mode_label(mode: VideoMode) -> &'static str {
+    match mode {
+        VideoMode::Auto => "Auto",
+        VideoMode::BGFX => "BGFX",
+        VideoMode::OpenGL => "OpenGL",
+        VideoMode::Software => "Software",
+        VideoMode::Direct3D => "Direct3D",
+    }
+}
+
+fn show_shaders(
+    ui: &mut egui::Ui,
+    app: &mut MameApp,
+    state: &mut RedesignState,
+    action: &mut SettingsAction,
+) {
+    refresh_bgfx_chains_if_needed(&app.config, state, false);
+
     ui.label(
         egui::RichText::new("Shaders")
             .font(fonts::bold(18.0))
             .color(RedesignTokens::TEXT_BRIGHT),
     );
     ui.label(
-        egui::RichText::new("Default launch profile · experimental redesign preview")
+        egui::RichText::new("Default MAME video backend & discovered BGFX screen chains.")
             .size(12.0)
             .color(RedesignTokens::TEXT_MUTED),
     );
@@ -974,28 +1106,48 @@ fn show_shaders(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsActio
     let embedded_shader = app.config.graphics_config.current_shader.as_deref();
     let reset_available = has_shader_override(video_mode, screen_chain, embedded_shader);
 
-    section_header(ui, "MAME BGFX SCREEN CHAIN");
+    section_header(ui, "MAME VIDEO & BGFX PROFILE");
     ui.add_space(8.0);
     card_frame().show(ui, |ui| {
-        ui.label(
-            egui::RichText::new("Configured launch setting")
-                .font(fonts::semibold(13.0))
-                .color(RedesignTokens::TEXT_PRIMARY),
-        );
-        let mode_text = if matches!(video_mode, VideoMode::BGFX) {
-            "Video mode: BGFX"
-        } else {
-            "Video mode: not BGFX"
-        };
-        ui.label(
-            egui::RichText::new(mode_text)
-                .size(12.0)
-                .color(RedesignTokens::TEXT_MUTED),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Video backend:")
+                    .font(fonts::semibold(13.0))
+                    .color(RedesignTokens::TEXT_PRIMARY),
+            );
+            for mode in [
+                VideoMode::Auto,
+                VideoMode::BGFX,
+                VideoMode::OpenGL,
+                VideoMode::Software,
+                VideoMode::Direct3D,
+            ] {
+                let selected = video_mode == mode;
+                let mut btn = egui::Button::new(
+                    egui::RichText::new(video_mode_label(mode))
+                        .font(fonts::medium(12.0))
+                        .color(if selected {
+                            RedesignTokens::TEXT_BRIGHT
+                        } else {
+                            RedesignTokens::TEXT_SECONDARY
+                        }),
+                )
+                .selected(selected);
+                if selected {
+                    btn = btn.stroke(egui::Stroke::new(1.0_f32, RedesignTokens::ACCENT));
+                }
+                if ui.add(btn).clicked() {
+                    app.config.default_game_properties.display.video_mode = mode;
+                    action.save_config = true;
+                }
+            }
+        });
+        ui.add_space(8.0);
+
         match custom_chain {
             Some(chain) => {
                 ui.label(
-                    egui::RichText::new(format!("Screen chain: {chain}"))
+                    egui::RichText::new(format!("Active screen chain: {chain}"))
                         .monospace()
                         .size(12.0)
                         .color(if matches!(video_mode, VideoMode::BGFX) {
@@ -1007,7 +1159,7 @@ fn show_shaders(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsActio
                 if !matches!(video_mode, VideoMode::BGFX) {
                     ui.label(
                         egui::RichText::new(
-                            "The saved chain is inactive until BGFX video mode is selected.",
+                            "Select BGFX above (or click a chain below) to activate this chain at launch.",
                         )
                         .size(12.0)
                         .color(RedesignTokens::TEXT_MUTED),
@@ -1016,7 +1168,7 @@ fn show_shaders(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsActio
             }
             None => {
                 ui.label(
-                    egui::RichText::new("Screen chain: MAME default")
+                    egui::RichText::new("Active screen chain: MAME default")
                         .monospace()
                         .size(12.0)
                         .color(RedesignTokens::TEXT_SECONDARY),
@@ -1027,26 +1179,110 @@ fn show_shaders(ui: &mut egui::Ui, app: &mut MameApp, action: &mut SettingsActio
 
     ui.add_space(12.0);
     card_frame().show(ui, |ui| {
-        ui.label(
-            egui::RichText::new("Preset selection is unavailable in this preview")
-                .font(fonts::semibold(13.0))
-                .color(RedesignTokens::STATUS_WARN),
-        );
-        ui.label(
-            egui::RichText::new(
-                "MAMEUIx's bundled GLSL effect names are not MAME BGFX screen-chain names. Applying them here could make MAME fail at launch.",
-            )
-            .size(12.0)
-            .color(RedesignTokens::TEXT_SECONDARY),
-        );
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(
-                "Use the classic Game Properties editor to enter a chain installed by your MAME package. Presets will return here after installed chains can be discovered and validated.",
-            )
-            .size(12.0)
-            .color(RedesignTokens::TEXT_MUTED),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "DISCOVERED BGFX CHAINS ({})",
+                    state.discovered_bgfx_chains.len()
+                ))
+                .font(fonts::bold(11.0))
+                .color(RedesignTokens::TEXT_FAINT)
+                .extra_letter_spacing(0.8),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if secondary_button(ui, "Refresh chains").clicked() {
+                    refresh_bgfx_chains_if_needed(&app.config, state, true);
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        if state.discovered_bgfx_chains.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "No BGFX chain JSON files found. Configure BGFX root in Settings → Directories or install MAME BGFX shaders.",
+                )
+                .size(12.0)
+                .color(RedesignTokens::TEXT_MUTED),
+            );
+        } else {
+            let active_chain_id = app
+                .config
+                .default_game_properties
+                .advanced
+                .bgfx_settings
+                .screen_chains
+                .clone();
+            let mut chosen_chain: Option<String> = None;
+
+            egui::ScrollArea::vertical()
+                .id_salt("redesign_bgfx_chains_scroll")
+                .max_height(280.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for chain in &state.discovered_bgfx_chains {
+                        let is_selected = matches!(video_mode, VideoMode::BGFX)
+                            && active_chain_id == chain.id;
+                        let fill = if is_selected {
+                            RedesignTokens::BG_RAISED
+                        } else {
+                            RedesignTokens::BG_SURFACE
+                        };
+                        let stroke = if is_selected {
+                            egui::Stroke::new(1.0_f32, RedesignTokens::ACCENT)
+                        } else {
+                            egui::Stroke::new(1.0_f32, RedesignTokens::BORDER)
+                        };
+                        let resp = egui::Frame::new()
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(egui::CornerRadius::same(RedesignTokens::RADIUS_MD))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&chain.name)
+                                            .font(fonts::semibold(13.0))
+                                            .color(RedesignTokens::TEXT_BRIGHT),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&chain.id)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(if is_selected {
+                                                        RedesignTokens::ACCENT
+                                                    } else {
+                                                        RedesignTokens::TEXT_MUTED
+                                                    }),
+                                            );
+                                        },
+                                    );
+                                });
+                                if let Some(author) = &chain.author {
+                                    ui.label(
+                                        egui::RichText::new(format!("Author: {author}"))
+                                            .size(11.0)
+                                            .color(RedesignTokens::TEXT_SECONDARY),
+                                    );
+                                }
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.clicked() {
+                            chosen_chain = Some(chain.id.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+
+            if let Some(chain_id) = chosen_chain {
+                select_bgfx_chain(&mut app.config, &chain_id);
+                action.save_config = true;
+            }
+        }
     });
 
     ui.add_space(12.0);
@@ -1095,6 +1331,7 @@ fn adaptive_column_count(available_width: f32, min_column_width: f32, maximum: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn compact_settings_layout_uses_expected_breakpoint() {
@@ -1157,5 +1394,113 @@ mod tests {
         assert!(narrow_elided);
         assert!(!wide_elided);
         assert!(narrow_width <= 81.0);
+    }
+
+    #[test]
+    fn bgfx_chain_discovery_and_selection_wire_to_default_game_properties() {
+        let temp = tempfile::tempdir().unwrap();
+        let chains_dir = temp.path().join("bgfx").join("chains");
+        fs::create_dir_all(chains_dir.join("xbr")).unwrap();
+        fs::write(
+            chains_dir.join("xbr").join("super-xbr-2p.json"),
+            r#"{"name": "Super xBR 2P", "author": "Hyllian"}"#,
+        )
+        .unwrap();
+
+        let mut config = AppConfig {
+            bgfx_path: Some(temp.path().join("bgfx")),
+            ..Default::default()
+        };
+        let mut state = RedesignState::default();
+
+        refresh_bgfx_chains_if_needed(&config, &mut state, false);
+        assert!(
+            state
+                .discovered_bgfx_chains
+                .iter()
+                .any(|c| c.id == "xbr/super-xbr-2p" && c.name == "Super xBR 2P")
+        );
+
+        select_bgfx_chain(&mut config, "xbr/super-xbr-2p");
+        assert_eq!(
+            config.default_game_properties.display.video_mode,
+            VideoMode::BGFX
+        );
+        assert_eq!(
+            config
+                .default_game_properties
+                .advanced
+                .bgfx_settings
+                .screen_chains,
+            "xbr/super-xbr-2p"
+        );
+    }
+
+    #[test]
+    fn apply_selected_mame_executable_validates_version_or_reports_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_mame = temp.path().join("mock_mame.sh");
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let tmp_script = temp.path().join("mock_mame.sh.tmp");
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat > \"$1\" && chmod 755 \"$1\" && mv -f \"$1\" \"$2\"")
+                .arg("sh")
+                .arg(&tmp_script)
+                .arg(&fake_mame)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"#!/bin/sh\necho '0.289 (mock-test)'\n")
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&fake_mame, "#!/bin/sh\necho '0.289 (mock-test)'\n").unwrap();
+        }
+
+        let missing = temp.path().join("nonexistent_mame");
+        let mut empty_config = AppConfig::default();
+        let mut empty_err = None;
+        assert!(!apply_selected_mame_executable(
+            &mut empty_config,
+            &missing.display().to_string(),
+            &mut empty_err,
+        ));
+        assert!(empty_err.is_some());
+        assert!(empty_config.mame_executables.is_empty());
+
+        let mut config = AppConfig::default();
+        let mut err = None;
+        let expected_path = fake_mame.display().to_string();
+        assert!(apply_selected_mame_executable(
+            &mut config,
+            &expected_path,
+            &mut err,
+        ));
+        assert_eq!(err, None);
+        assert_eq!(config.mame_executables.len(), 1);
+        assert_eq!(config.mame_executables[0].version, "0.289 (mock-test)");
+        config.mame_executables[0].total_games = 42;
+
+        // Invalid selection must preserve pre-existing valid entry intact.
+        assert!(!apply_selected_mame_executable(
+            &mut config,
+            &missing.display().to_string(),
+            &mut err,
+        ));
+        assert!(err.is_some());
+        assert_eq!(config.mame_executables.len(), 1);
+        assert_eq!(config.mame_executables[0].path, expected_path);
+        assert_eq!(config.mame_executables[0].version, "0.289 (mock-test)");
+        assert_eq!(config.mame_executables[0].total_games, 42);
     }
 }
