@@ -37,6 +37,10 @@ jobs:
             libwayland-dev \
             libssl-dev \
             libasound2-dev libudev-dev
+          # A test opens the MAMEUIx window on a virtual screen. These are
+          # loaded only then, so no -dev package above brings them all in.
+          sudo apt-get install -y \
+            libxkbcommon-x11-0 libegl1 libgl1 libgl1-mesa-dri
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
